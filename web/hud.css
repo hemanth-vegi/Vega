@@ -110,11 +110,66 @@
   font-weight: 600;
 }
 
+.hud-brain-selector {
+  appearance: none;
+  max-width: 150px;
+  padding: 0 2px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: #fb7185;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.hud-brain-selector option {
+  background: #181214;
+  color: #fff;
+}
+
 .compact-hud-actions {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.compact-hud-tools {
+  position: relative;
+}
+
+.compact-hud-tools > summary {
+  list-style: none;
+}
+
+.compact-hud-tools > summary::-webkit-details-marker {
+  display: none;
+}
+
+.compact-hud-tools-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 40;
+  display: grid;
+  gap: 6px;
+  min-width: 190px;
+  padding: 8px;
+  border: 1px solid rgba(244, 63, 94, 0.3);
+  border-radius: 12px;
+  background: rgba(14, 10, 13, 0.98);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.compact-hud-tools:not([open]) .compact-hud-tools-menu {
+  display: none;
+}
+
+.compact-hud-tools-menu .compact-hud-btn {
+  justify-content: flex-start;
+  width: 100%;
+  box-sizing: border-box;
 }
 
 .compact-hud-btn {
@@ -224,12 +279,13 @@
   display: flex !important;
   flex-direction: column !important;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  justify-content: flex-start;
+  gap: 12px;
   padding: 14px 20px 14px;
   flex: 1 1 auto;
   width: 100%;
-  height: 100%;
+  height: auto;
+  min-height: 0;
   max-height: calc(100vh - 64px);
   position: relative;
   z-index: 20;
@@ -261,7 +317,7 @@
   z-index: 1;
   flex: 1;
   width: 100%;
-  min-height: 0;
+  min-height: clamp(264px, calc(35vh + 24px), 344px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -495,29 +551,6 @@
   color: #a5b4fc;
 }
 
-/* Prominent Interrupt / Stop Button */
-.hud-interrupt-btn {
-  font-family: 'Segoe UI', system-ui, sans-serif;
-  font-size: 12px;
-  font-weight: 700;
-  padding: 5px 14px;
-  border-radius: 16px;
-  background: rgba(225, 29, 72, 0.2);
-  border: 1px solid rgba(225, 29, 72, 0.6);
-  color: #fda4af;
-  cursor: pointer;
-  transition: all 0.15s ease;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.hud-interrupt-btn:hover {
-  background: rgba(225, 29, 72, 0.4);
-  border-color: #f43f5e;
-  color: #ffffff;
-  box-shadow: 0 0 12px rgba(244, 63, 94, 0.5);
-}
-
 /* Quick Action Pills */
 .hud-quick-pills {
   position: relative;
@@ -528,6 +561,10 @@
   justify-content: center;
   z-index: 20;
   max-width: 760px;
+}
+
+.hud-quick-pills > button:not(.hud-pill-persona-btn) {
+  display: none;
 }
 
 .hud-bottom-stack {
@@ -666,33 +703,33 @@
   animation: ring-rotate-cw var(--orb-ring-inner-speed, 12s) linear infinite, ring-gentle-pulse var(--orb-ring-pulse-duration, 6s) ease-in-out infinite;
 }
 
-/* Offline State (Indigo pulse) */
+/* Offline and sleep states stay in the shared crimson-rose spectrum. */
 #hud-view.offline .reactor-core {
-  background: radial-gradient(circle, #ffffff 0%, #6366f1 40%, #3b82f6 70%, transparent 100%);
-  box-shadow: 0 0 50px #6366f1, 0 0 100px rgba(59, 130, 246, 0.6);
+  background: radial-gradient(circle, var(--orb-core-highlight) 0%, var(--orb-core-start) 42%, var(--orb-core-end) 74%, transparent 100%);
+  box-shadow: 0 0 calc(var(--orb-glow-blur) - 8px) var(--orb-bloom);
 }
 
-/* Silent / Sleep State (Deep Ambient Violet Slow Breathe) */
+/* Silent / Sleep State: slower, dimmer crimson-rose pulse. */
 #hud-view.sleeping .reactor-core {
-  background: radial-gradient(circle, #ddd6fe 0%, #8b5cf6 40%, #4c1d95 75%, transparent 100%);
-  box-shadow: 0 0 30px rgba(139, 92, 246, 0.4), 0 0 60px rgba(76, 29, 149, 0.3);
+  background: radial-gradient(circle, var(--orb-core-highlight) 0%, var(--orb-core-start) 42%, var(--orb-core-end) 74%, transparent 100%);
+  box-shadow: 0 0 calc(var(--orb-glow-blur) - 12px) var(--orb-bloom);
   animation: orb-gentle-breathe 6s ease-in-out infinite;
 }
 
 #hud-view.sleeping .reactor-ring-outer {
-  border-color: rgba(139, 92, 246, 0.3);
-  box-shadow: 0 0 15px rgba(139, 92, 246, 0.15);
+  border-color: var(--orb-ring-dashed);
+  box-shadow: 0 0 15px rgba(225, 29, 72, 0.2);
   animation-duration: 60s;
 }
 
 #hud-view.sleeping .reactor-ring-mid {
-  border-top-color: #8b5cf6;
-  border-bottom-color: #4c1d95;
+  border-top-color: var(--orb-ring-solid);
+  border-bottom-color: var(--orb-ring-dashed);
   animation-duration: 35s;
 }
 
 #hud-view.sleeping .reactor-ring-inner {
-  border-color: rgba(167, 139, 250, 0.3);
+  border-color: var(--orb-ring-dashed);
   animation-duration: 25s;
 }
 

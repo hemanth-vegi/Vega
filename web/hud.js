@@ -44,6 +44,26 @@ const ORB_STATE_PROFILES = {
     '--orb-core-pulse-duration': '2s',
     '--orb-core-pulse-scale': '1.09',
     '--orb-glow-blur': '72px'
+  },
+  offline: {
+    '--orb-ring-outer-speed': '46s',
+    '--orb-ring-mid-speed': '25s',
+    '--orb-ring-inner-speed': '14s',
+    '--orb-ring-pulse-duration': '5s',
+    '--orb-pulse-scale': '1.018',
+    '--orb-core-pulse-duration': '4s',
+    '--orb-core-pulse-scale': '1.035',
+    '--orb-glow-blur': '30px'
+  },
+  sleeping: {
+    '--orb-ring-outer-speed': '60s',
+    '--orb-ring-mid-speed': '35s',
+    '--orb-ring-inner-speed': '25s',
+    '--orb-ring-pulse-duration': '6s',
+    '--orb-pulse-scale': '1.012',
+    '--orb-core-pulse-duration': '6s',
+    '--orb-core-pulse-scale': '1.025',
+    '--orb-glow-blur': '24px'
   }
 };
 
@@ -56,6 +76,7 @@ class VegaAudioManager {
     this.lastSpokenText = "";
     this.lastSpokenTs = 0;
     this.currentAudio = null;
+    this.speechEpoch = 0;
     this.bindGlobalUnlock();
     this.bindTeardown();
   }
@@ -80,6 +101,28 @@ class VegaAudioManager {
         window.speechSynthesis.cancel();
       } catch (e) {}
     }
+  }
+
+  invalidateSpeech() {
+    this.speechEpoch += 1;
+    this.cancelAudio();
+    return this.speechEpoch;
+  }
+
+  beginSpeechRequest() {
+    this.invalidateSpeech();
+    return this.speechEpoch;
+  }
+
+  isSpeechCurrent(epoch) {
+    return epoch === this.speechEpoch;
+  }
+
+  stopAllSpeech(cancelGeneration = false) {
+    this.invalidateSpeech();
+    const fetchFunc = window.apiFetch || window.fetch;
+    const endpoint = cancelGeneration ? '/api/stop' : '/api/voice/stop';
+    return fetchFunc(endpoint, { method: 'POST' }).catch(() => null);
   }
 
   shouldPlaySpeech(text, turnId = null) {
@@ -265,6 +308,9 @@ class ArcReactorHUD {
 
     this.initElements();
     this.bindEvents();
+    this.lastTelemetryData = null;
+    if (window.vegaSelectedModel) this.updateSelectedModelLabel(window.vegaSelectedModel);
+    window.addEventListener('vega:model-mode', (event) => this.updateSelectedModelLabel(event.detail || {}));
     this.fetchPersona();
   }
 
@@ -285,6 +331,7 @@ class ArcReactorHUD {
 
     // Phase 10: State Badge & Stop Buttons
     this.stateBadge = document.getElementById('hud-state-badge');
+    this.compactInterruptBtn = document.getElementById('hud-interrupt-compact-btn');
     this.interruptBtn = document.getElementById('hud-interrupt-btn');
     this.bottomStopBtn = document.getElementById('hud-bottom-stop-btn');
 
@@ -312,10 +359,11 @@ class ArcReactorHUD {
     this.compactStatus = document.getElementById('hud-compact-status');
     this.compactStatusText = document.getElementById('hud-compact-status-text');
     this.compactEngine = document.getElementById('hud-compact-engine');
+    this.actualBrain = document.getElementById('hud-actual-brain');
     this.compactCpu = document.getElementById('hud-compact-cpu');
     this.compactRam = document.getElementById('hud-compact-ram');
     this.compactVram = document.getElementById('hud-compact-vram');
-    this.compactBrain = document.getElementById('hud-compact-brain');
+    this.compactBrain = document.getElementById('hud-brain-select');
     this.btnFocusOrb = document.getElementById('hud-btn-focus-orb');
     this.btnBackToChat = document.getElementById('hud-btn-back-to-chat');
     this.pillSleep = document.getElementById('hud-pill-sleep');
@@ -334,6 +382,14 @@ class ArcReactorHUD {
   }
 
   bindEvents() {
+    window.addEventListener('vega:model-mode', (event) => {
+      const model = event.detail;
+      if (this.compactBrain && model) this.compactBrain.value = model.id;
+    });
+    window.addEventListener('vega:test-voice', (event) => {
+      const voice = event.detail && event.detail.voice;
+      this.synthesizeSpeech('Hello. This is Vega. Can you hear me?', null, voice || null);
+    });
     // Focus Orb & Return to Chat Handlers
     if (this.btnFocusOrb) {
       this.btnFocusOrb.addEventListener('click', () => this.toggleFocusMode(!this.isFocusActive));
@@ -371,6 +427,9 @@ class ArcReactorHUD {
     }
 
     // Stop / Interrupt Handlers
+    if (this.compactInterruptBtn) {
+      this.compactInterruptBtn.addEventListener('click', () => this.abortAll());
+    }
     if (this.interruptBtn) {
       this.interruptBtn.addEventListener('click', () => this.abortAll());
     }
@@ -534,8 +593,26 @@ class ArcReactorHUD {
             this.setListeningState(true);
           } else if (type === 'voice_sleep') {
             this.isSleeping = !!(data && data.sleeping);
+            if (this.isSleeping) window.VegaAudioManager.invalidateSpeech();
             if (this.isSleeping) this.setState('sleeping');
             else if (this.state === 'sleeping') this.setState('idle');
+          } else if (type === 'speech_start') {
+            window.VegaAudioManager.invalidateSpeech();
+            this.isSpeaking = true;
+            this.pauseMediaRecording();
+            if (this.state !== 'sleeping') this.setState('speaking');
+          } else if (type === 'speech_stop') {
+            if (!data || data.source !== 'hud-start') {
+              window.VegaAudioManager.invalidateSpeech();
+              this.isSpeaking = false;
+              if (this.state === 'speaking') this.setState(this.isSleeping ? 'sleeping' : 'idle');
+              if (this.isActive) this.micArbiter('hud'); else this.micArbiter('background');
+            }
+          } else if (type === 'speech_engine') {
+            const engine = data && data.engine ? data.engine : 'Edge-TTS';
+            const statEngine = document.getElementById('hud-stat-voice-engine');
+            if (statEngine) statEngine.textContent = engine;
+            if (this.compactEngine) this.compactEngine.textContent = engine;
           } else if (type === 'listening') {
             if (data && typeof data.on === 'boolean') {
               this.setListeningState(data.on);
@@ -669,6 +746,7 @@ class ArcReactorHUD {
 
   updateTelemetry(data) {
     if (!data) return;
+    this.lastTelemetryData = data;
 
     // Header Pill (preserve inner label structure)
     const pillTarget = this.telemetryPillText || document.getElementById('telemetry-pill-text');
@@ -695,9 +773,6 @@ class ArcReactorHUD {
         this.compactVram.textContent = 'VRAM --';
       }
     }
-    if (this.compactBrain && data.model && data.model.name) {
-      this.compactBrain.textContent = data.model.name;
-    }
 
     // Inside HUD View
     if (this.hudCpu) this.hudCpu.textContent = `${data.cpu_percent}%`;
@@ -715,6 +790,14 @@ class ArcReactorHUD {
       const speedStr = data.model.tok_per_sec > 0 ? ` · ${data.model.tok_per_sec} tok/s` : '';
       const vramStr = data.model.vram_mb > 0 ? ` (${data.model.vram_mb} MB VRAM)` : '';
       this.hudModel.textContent = `${data.model.name}${vramStr} · ${data.model.status}${speedStr}`;
+    }
+    if (this.actualBrain && (!this.actualBrain.textContent || this.actualBrain.textContent === 'Ready' || this.actualBrain.textContent.startsWith('Waiting') || this.actualBrain.textContent.startsWith('Auto'))) {
+      if (data.model && data.model.status === 'UNLOADED') {
+        const cloudName = data.model.name || 'Cloud';
+        const autoBadge = cloudName.startsWith('Auto ·') ? cloudName : `Auto · ${cloudName}`;
+        this.actualBrain.textContent = autoBadge;
+        window.vegaLastActiveBrain = autoBadge;
+      }
     }
 
     // Live Side Strip Telemetry
@@ -738,12 +821,20 @@ class ArcReactorHUD {
 
     // Voice Engine badge sync
     const statVoiceEngine = document.getElementById('hud-stat-voice-engine');
-    const isOffline = !!(data.offline_mode || data.private_mode);
-    const engineLabel = data.voice_engine || (isOffline ? 'Browser Fallback' : 'Edge-TTS (Neural)');
+    const isOffline = data.offline_mode === true;
+    const engineLabel = data.voice_engine || (isOffline ? 'Windows SAPI (Offline)' : 'Edge-TTS (Neural)');
     if (!this.isSpeaking) {
       if (statVoiceEngine) statVoiceEngine.textContent = engineLabel;
       if (this.compactEngine) this.compactEngine.textContent = engineLabel;
     }
+  }
+
+  updateSelectedModelLabel(selected, activeModel = null) {
+    const mode = selected && (selected.label || selected.title) || 'Auto';
+    const actual = activeModel || window.vegaLastActiveBrain || '';
+    if (activeModel && window.updateVegaBrainTelemetry) window.updateVegaBrainTelemetry(activeModel);
+    if (this.compactBrain) this.compactBrain.title = actual ? `Selected: ${mode} · Last used: ${actual}` : `Selected: ${mode}`;
+    if (this.actualBrain) this.actualBrain.title = actual ? `Last provider used: ${actual}` : 'Provider used by the latest completed reply';
   }
 
   async micArbiter(owner) {
@@ -807,9 +898,7 @@ class ArcReactorHUD {
       if (typeof window.stopChatMic === 'function') {
         window.stopChatMic();
       }
-      if (window.VegaAudioManager && typeof window.VegaAudioManager.cancelAudio === 'function') {
-        window.VegaAudioManager.cancelAudio();
-      }
+      if (window.VegaAudioManager) await window.VegaAudioManager.stopAllSpeech(false);
       try {
         const arbOk = await this.micArbiter('hud');
         if (!arbOk) {
@@ -845,9 +934,7 @@ class ArcReactorHUD {
         this.btnFocusOrb.classList.remove('primary-glow');
         this.btnFocusOrb.textContent = '🔮 Focus Orb';
       }
-      if (window.VegaAudioManager && typeof window.VegaAudioManager.cancelAudio === 'function') {
-        window.VegaAudioManager.cancelAudio();
-      }
+      if (window.VegaAudioManager) await window.VegaAudioManager.stopAllSpeech(false);
       try {
         this.stopAudioVisualizer();
         this.pauseMediaRecording();
@@ -1518,17 +1605,10 @@ class ArcReactorHUD {
 
   // Phase 10: Stop / Interrupt
   abortAll() {
-    if (window.speechSynthesis) {
-      window.speechSynthesis.cancel();
-    }
-    if (window.__vegaAudioPlayer) {
-      try {
-        window.__vegaAudioPlayer.pause();
-      } catch (e) {}
-      window.__vegaAudioPlayer = null;
-    }
+    this.isSpeaking = false;
     this.stopVoiceCapture();
-    fetch('/api/stop', { method: 'POST' }).catch(() => {});
+    if (window.VegaAudioManager) window.VegaAudioManager.stopAllSpeech(true);
+    else fetch('/api/stop', { method: 'POST' }).catch(() => {});
     this.setState('idle');
     if (this.hudTranscript) {
       this.hudTranscript.textContent = 'Voice playback and reasoning stopped.';
@@ -1597,8 +1677,8 @@ class ArcReactorHUD {
     }
   }
 
-  // Phase 10 & 12: Speech Synthesis via Edge-TTS Neural Voice with Browser Fallback
-  async synthesizeSpeech(text, turnId = null) {
+  // Phase 10 & 12: Shared Edge-TTS Neural Voice with offline SAPI fallback
+  async synthesizeSpeech(text, turnId = null, voiceName = null) {
     if (!text || typeof text !== 'string') return;
 
     // Defensively strip coaching tip from spoken TTS audio
@@ -1611,12 +1691,14 @@ class ArcReactorHUD {
     this._recentSpokenReplies = this._recentSpokenReplies.filter(r => Date.now() - r.time < 30000).slice(-10);
 
     // Deduplication check via VegaAudioManager
+    let speechEpoch = null;
     if (window.VegaAudioManager) {
       if (!window.VegaAudioManager.shouldPlaySpeech(cleanSpeech, turnId)) {
         console.log('[TTS] Deduplicated playback suppressed for:', cleanSpeech.slice(0, 40));
         return;
       }
-      window.VegaAudioManager.cancelAudio();
+      await window.VegaAudioManager.stopAllSpeech(false);
+      speechEpoch = window.VegaAudioManager.beginSpeechRequest();
     }
 
     // Strict half-duplex mute: halt recording and pause background wake listener
@@ -1629,9 +1711,10 @@ class ArcReactorHUD {
       const res = await fetch('/api/voice/speak', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: cleanSpeech, turn_id: turnId || undefined })
+        body: JSON.stringify({ text: cleanSpeech, turn_id: turnId || undefined, voice: voiceName || undefined })
       });
       const data = await res.json();
+      if (window.VegaAudioManager && !window.VegaAudioManager.isSpeechCurrent(speechEpoch)) return;
 
       if (data && data.ok && data.audio_base64) {
         if (window.__vegaAudioPlayer) {
@@ -1644,7 +1727,7 @@ class ArcReactorHUD {
         for (let i = 0; i < binaryStr.length; i++) {
           bytes[i] = binaryStr.charCodeAt(i);
         }
-        const blob = new Blob([bytes], { type: 'audio/mpeg' });
+        const blob = new Blob([bytes], { type: data.format || 'audio/mpeg' });
         const blobUrl = URL.createObjectURL(blob);
         const audio = new Audio(blobUrl);
         window.__vegaAudioPlayer = audio;
@@ -1653,8 +1736,9 @@ class ArcReactorHUD {
         }
 
         const statEngine = document.getElementById('hud-stat-voice-engine');
-        if (statEngine) statEngine.textContent = `Edge-TTS (${data.voice || 'Neural'})`;
-        if (this.compactEngine) this.compactEngine.textContent = `Edge-TTS (${data.voice || 'Neural'})`;
+        const engineName = data.sapi ? 'Windows SAPI' : `Edge-TTS (${data.voice || 'Neural'})`;
+        if (statEngine) statEngine.textContent = engineName;
+        if (this.compactEngine) this.compactEngine.textContent = engineName;
 
         const finalizeSpeech = (isError = false) => {
           URL.revokeObjectURL(blobUrl);
@@ -1668,9 +1752,9 @@ class ArcReactorHUD {
           this.setState('idle');
           if (this.isActive) this.micArbiter('hud'); else this.micArbiter('background');
           if (isError) {
-            if (statEngine) statEngine.textContent = 'Browser Fallback';
-            if (this.compactEngine) this.compactEngine.textContent = 'Browser Fallback';
-            this.fallbackBrowserSpeech(cleanSpeech, 'Audio playback error', turnId);
+            if (statEngine) statEngine.textContent = 'Voice unavailable';
+            if (this.compactEngine) this.compactEngine.textContent = 'Voice unavailable';
+            if (this.hudTranscript) this.hudTranscript.textContent = 'Audio playback failed. Try again.';
           }
         };
 
@@ -1679,42 +1763,59 @@ class ArcReactorHUD {
         await audio.play();
         return;
       } else {
+        if (data && data.browser_fallback_allowed) {
+          const fallbackLang = String(data.lang || data.language || '').toLowerCase().startsWith('te') ? 'te-IN' : 'en-IN';
+          this.fallbackBrowserSpeech(cleanSpeech, data.notice || 'Network unavailable', turnId,
+            fallbackLang);
+          return;
+        }
+        if (data && data.muted) {
+          this.isSpeaking = false;
+          this.setState('idle');
+          return;
+        }
         const reason = this.ttsFallbackNotice(data && (data.notice || data.error));
         console.warn('[VOICE ENGINE] Edge-TTS synthesis failed:', reason);
         if (this.hudTranscript) {
           this.hudTranscript.textContent = reason;
         }
-        this.fallbackBrowserSpeech(cleanSpeech, reason, turnId);
+        this.isSpeaking = false;
+        this.setState('idle');
+        if (this.isActive) this.micArbiter('hud'); else this.micArbiter('background');
         return;
       }
     } catch (err) {
-      console.warn('[VOICE ENGINE] Edge-TTS HTTP/fetch failed, falling back:', err);
+      console.warn('[VOICE ENGINE] Edge-TTS request failed:', err);
       const notice = this.ttsFallbackNotice(err && err.message);
       if (this.hudTranscript) this.hudTranscript.textContent = notice;
-      this.fallbackBrowserSpeech(cleanSpeech, notice, turnId);
+      if (navigator.onLine === false) {
+        this.fallbackBrowserSpeech(cleanSpeech, 'Network unavailable', turnId, 'en-IN');
+      } else {
+        this.isSpeaking = false;
+        this.setState('idle');
+        if (this.isActive) this.micArbiter('hud'); else this.micArbiter('background');
+      }
       return;
     }
-
-    this.fallbackBrowserSpeech(cleanSpeech, "", turnId);
   }
 
   ttsFallbackNotice(reason) {
     const status = String(reason || '').match(/\bHTTP(?:\s+Error)?\s*[:=]?\s*(\d{3})\b|\b(\d{3})\s+(?:Client|Server)\s+Error\b/i);
     const code = status && (status[1] || status[2]);
     if (code === '403') {
-      return 'Edge-TTS unavailable (HTTP 403 — check system clock/network). Using browser voice.';
+      return 'Edge-TTS unavailable (HTTP 403).';
     }
-    return code ? `Edge-TTS unavailable (HTTP ${code}). Using browser voice.`
-      : 'Edge-TTS unavailable. Using browser voice.';
+    return code ? `Edge-TTS unavailable (HTTP ${code}).`
+      : 'Edge-TTS unavailable.';
   }
 
-  fallbackBrowserSpeech(text, reason = "", turnId = null) {
+  fallbackBrowserSpeech(text, reason = "", turnId = null, lang = 'en-IN') {
     if (window.VegaAudioManager) {
       window.VegaAudioManager.cancelAudio();
     }
     const statEngine = document.getElementById('hud-stat-voice-engine');
-    if (statEngine) statEngine.textContent = 'Browser Fallback';
-    if (this.compactEngine) this.compactEngine.textContent = 'Browser Fallback';
+    if (statEngine) statEngine.textContent = 'Offline Voice';
+    if (this.compactEngine) this.compactEngine.textContent = 'Offline Voice';
     if (reason) console.warn('[VOICE ENGINE] Using browser SpeechSynthesis fallback due to:', reason);
 
     this.isSpeaking = true;
@@ -1729,6 +1830,7 @@ class ArcReactorHUD {
     }
     window.speechSynthesis.cancel();
     const utt = new SpeechSynthesisUtterance(text);
+    utt.lang = lang;
     utt.rate = 1.05;
     const finalizeFallback = () => {
       this._postSpeechCooldownUntil = Date.now() + 1000;
@@ -1883,7 +1985,7 @@ class ArcReactorHUD {
         this.updatePersonaUI();
         if (this.hudTranscript) {
           const modeMsg = this.personaMode === 'friend'
-            ? '₹0 Friend Persona Active (Warm, playful Telugu/Tenglish encouragement).'
+            ? 'Friend Persona Active (Warm, playful Telugu/Tenglish encouragement).'
             : 'Professional AI Persona Active (Direct, concise engineering tone).';
           const coachMsg = this.englishCoachEnabled ? ' English Coach ON.' : '';
           this.hudTranscript.textContent = modeMsg + coachMsg;
@@ -1897,7 +1999,7 @@ class ArcReactorHUD {
   updatePersonaUI() {
     if (this.stripPersona) {
       this.stripPersona.textContent = this.personaMode === 'friend'
-        ? '₹0 Friend (Telugu/Tenglish)'
+        ? 'Friend (Telugu/Tenglish)'
         : 'Professional AI';
     }
     if (this.stripCoach) {
@@ -1943,12 +2045,14 @@ class ArcReactorHUD {
         if (data.online) {
           this.statOrchestrator.textContent = 'Online (Port 8765)';
           this.statOrchestrator.classList.add('highlight');
-          if (this.compactBrain) this.compactBrain.textContent = 'Orchestrator (Port 8765)';
+          if (window.updateVegaBrainTelemetry && window.vegaLastActiveBrain) {
+            window.updateVegaBrainTelemetry(window.vegaLastActiveBrain);
+          }
         } else {
           this.statOrchestrator.textContent = 'Offline (Direct Fallback)';
           this.statOrchestrator.classList.remove('highlight');
-          if (this.compactBrain && this.compactBrain.textContent.includes('Orchestrator')) {
-            this.compactBrain.textContent = 'Qwen / Gemini';
+          if (window.updateVegaBrainTelemetry && window.vegaLastActiveBrain) {
+            window.updateVegaBrainTelemetry(window.vegaLastActiveBrain);
           }
         }
       }
@@ -1968,7 +2072,9 @@ class ArcReactorHUD {
     this.setState('thinking');
 
     try {
+      if (window.VegaAudioManager) await window.VegaAudioManager.stopAllSpeech(false);
       const activeChatId = (typeof window.getActiveChatId === 'function') ? window.getActiveChatId() : (window.activeChatId || "");
+      const selectedModel = window.vegaSelectedModel || { provider: 'auto', model: 'auto' };
       const res = await (window.apiFetch || fetch)('/api/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1977,7 +2083,9 @@ class ArcReactorHUD {
           spoken: spoken,
           surface: "orb",
           chat_id: activeChatId,
-          mode: "chat"
+          mode: "chat",
+          provider: selectedModel.provider,
+          model: selectedModel.model
         })
       });
 
@@ -1986,6 +2094,7 @@ class ArcReactorHUD {
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let fullText = '';
+      let fullModel = '';
 
       while (true) {
         const { done, value } = await reader.read();
@@ -2001,6 +2110,7 @@ class ArcReactorHUD {
                 if (this.hudTranscript) this.hudTranscript.textContent = fullText;
               } else if (payload.done) {
                 fullText = payload.text || fullText;
+                fullModel = payload.model || fullModel;
               }
             } catch (e) {
               fullText += line.substring(6);
@@ -2011,7 +2121,8 @@ class ArcReactorHUD {
       }
 
       if (this.hudTranscript) this.hudTranscript.textContent = fullText || 'Done.';
-      if (window.appendMessage) window.appendMessage('assistant', fullText, 'Vega');
+      if (window.appendMessage) window.appendMessage('assistant', fullText, 'Vega', fullModel || null);
+      if (fullModel && window.updateVegaBrainTelemetry) window.updateVegaBrainTelemetry(fullModel);
       if (window.refreshChatList) window.refreshChatList();
       const turnId = 'turn_' + Date.now();
       await this.synthesizeSpeech(fullText, turnId);

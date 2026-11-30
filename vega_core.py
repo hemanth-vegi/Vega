@@ -20,6 +20,7 @@ if hasattr(sys, "stderr") and hasattr(sys.stderr, "reconfigure"):
 
 
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from typing import Dict, Optional, Any, List, Tuple
 import time
 import urllib.parse
 import webbrowser
@@ -39,6 +41,8 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 IS_WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 USER_AGENT = "VegaPersonalAssistant/2.0 (personal use)"
+CLOUD_REQUEST_TIMEOUT = (4, 10)
+PROVIDER_HEALTH_TIMEOUT = (2, 3)
 
 
 def here(*parts):
@@ -185,13 +189,72 @@ def write_json_file(path, data):
             json.dump(data, f, ensure_ascii=False, indent=1)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, target)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, target)
+                break
+            except (PermissionError, OSError):
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
     except Exception:
         try:
             os.remove(tmp)
         except OSError:
             pass
         raise
+
+
+PERSONAL_DATA_FILES = {"personal.json", "contacts.json", "voiceprint.npy", "voiceprint_samples.npy"}
+
+
+def personal_data_path(name, for_write=False):
+    """Resolve private profile data from local_data, with a legacy root fallback."""
+    if name not in PERSONAL_DATA_FILES:
+        raise ValueError("Unsupported personal data file")
+    local_path = here("local_data", name)
+    legacy_path = here(name)
+    if for_write:
+        os.makedirs(os.path.dirname(local_path), exist_ok=True)
+        if not os.path.exists(local_path) and os.path.isfile(legacy_path):
+            try:
+                os.replace(legacy_path, local_path)
+            except OSError:
+                pass
+        return local_path
+    if not for_write:
+        if os.path.isfile(local_path):
+            return local_path
+        if os.path.isfile(legacy_path):
+            return legacy_path
+    return local_path
+
+
+def read_personal_json(name, default):
+    if name not in ("personal.json", "contacts.json"):
+        raise ValueError("Unsupported personal JSON file")
+    for path in (here("local_data", name), here(name)):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            continue
+    return default
+
+
+def write_personal_json(name, data):
+    if name not in ("personal.json", "contacts.json"):
+        raise ValueError("Unsupported personal JSON file")
+    write_json_file(personal_data_path(name, for_write=True), data)
+
+
+def get_user_name(default=""):
+    profile = read_personal_json("personal.json", {})
+    saved_name = profile.get("name", "") if isinstance(profile, dict) else ""
+    raw = str(saved_name or os.environ.get("VEGA_USER_NAME") or "").strip()
+    if not raw or raw.lower() == "user":
+        return default if str(default).lower() != "user" else ""
+    return raw
 
 
 def _read_config_for_update():
@@ -284,12 +347,12 @@ def strip_thinking(text):
     return t.lstrip()
 
 
-# Backup free brains (all OpenAI-compatible). Vega asks Gemini first, then these in order, then the laptop model.
-# Model names change often, so Vega asks each provider which models it has right now and picks the best match.
+# OpenAI-compatible cloud providers. Auto prefers Groq, then Gemini and NVIDIA before local fallback.
+# Except for the pinned Groq primary/fallback pair, model names are discovered and cached per provider.
 EXTRA_PROVIDERS = {
     "groq": {"label": "Groq", "env": "GROQ_API_KEY", "base": "https://api.groq.com/openai/v1",
-             "easy": ["llama-3.1-8b", "llama-3.3-70b", "gpt-oss-20b"],
-             "hard": ["llama-3.3-70b", "gpt-oss-120b", "qwen", "llama-4"],
+             "easy": ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"],
+             "hard": ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"],
              "skip": ["whisper", "guard", "tts", "playai", "orpheus", "compound", "safeguard", "embed"]},
     "cerebras": {"label": "Cerebras", "env": "CEREBRAS_API_KEY", "base": "https://api.cerebras.ai/v1",
                  "easy": ["llama3.1-8b", "llama-3.3-70b", "gpt-oss"],
@@ -308,8 +371,22 @@ EXTRA_PROVIDERS = {
                "hard": ["deepseek", "llama-3.3-70b", "qwen", "mistral-large", "nemotron"],
                "skip": ["embed", "vision", "vl", "guard", "reward", "rerank", "parse", "clip", "safety", "retriev",
                         "translate", "riva", "diffusion", "image", "whisper", "tts", "asr", "code"]},
+    "cohere": {"label": "Cohere", "env": "COHERE_API_KEY", "base": "https://api.cohere.ai/compatibility/v1",
+               "easy": ["command-a-plus-05-2026", "command-r-plus", "command-r"],
+               "hard": ["command-a-plus-05-2026", "command-r-plus"],
+               "skip": ["embed"]},
+    "cloudflare": {"label": "Cloudflare", "env": "CLOUDFLARE_API_KEY", "base": "",
+                   "easy": ["@cf/meta/llama-4-scout-17b-16e-instruct"],
+                   "hard": ["@cf/meta/llama-4-scout-17b-16e-instruct"],
+                   "skip": ["embed"]},
+    "zai": {"label": "Z.ai", "env": "ZAI_API_KEY", "base": "https://api.z.ai/api/paas/v4",
+            "easy": ["glm-5.2", "glm-4.7-flash"],
+            "hard": ["glm-5.2", "glm-4.7-flash"],
+            "skip": ["embed"]},
 }
-EXTRA_ENV_KEYS = {p["env"] for p in EXTRA_PROVIDERS.values()}
+EXTRA_ENV_KEYS = {p["env"] for p in EXTRA_PROVIDERS.values()} | {
+    "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN", "GLM_API_KEY", "GOOGLE_API_KEY"
+}
 
 
 def log_debug_brain(text):
@@ -336,48 +413,81 @@ def load_env():
                     line = line.strip()
                     if line and not line.startswith("#") and "=" in line:
                         k, v = line.split("=", 1)
-                        k, v = k.strip(), v.strip()
+                        k, v = k.strip(), v.strip().strip('"').strip("'")
                         if k in ("TELEGRAM_TOKEN", "GEMINI_API_KEY") or k in EXTRA_ENV_KEYS:
                             os.environ[k] = v
         except Exception:
             pass
 
 
-def _save_env_value_unlocked(key, value):
-    """Save API keys into .env instead of config.json, preserving .gitignore security."""
-    env_file = os.environ.get("VEGA_ENV_FILE", here(".env"))
-    if not os.path.exists(env_file):
-        alt = os.path.join(os.getcwd(), ".env")
-        if os.path.exists(alt):
-            env_file = alt
-    current = {}
-    if os.path.exists(env_file):
+def update_env_file_inplace(updates: Dict[str, str], env_path: Optional[str] = None) -> None:
+    """Updates targeted keys in .env in-place, preserving comments, blank lines,
+    unrelated keys, and formatting. Uses atomic replace."""
+    if not env_path:
+        env_path = os.environ.get("VEGA_ENV_FILE", here(".env"))
+        if not os.path.exists(env_path):
+            alt = os.path.join(os.getcwd(), ".env")
+            if os.path.exists(alt):
+                env_path = alt
+
+    lines = []
+    found_keys = set()
+    if os.path.exists(env_path):
         try:
-            with open(env_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith("#") and "=" in line:
-                        k, v = line.split("=", 1)
-                        current[k.strip()] = v.strip()
+            with open(env_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
         except OSError:
             raise
-    current[key] = str(value).strip()
-    folder = os.path.dirname(os.path.abspath(env_file))
+
+    new_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k, _ = stripped.split("=", 1)
+            k = k.strip()
+            if k in updates:
+                val = str(updates[k]).strip()
+                quoted = f'"{val}"' if (' ' in val or (val and not val.replace('_', '').replace('-', '').isalnum())) else val
+                new_lines.append(f"{k}={quoted}\n")
+                found_keys.add(k)
+                continue
+        new_lines.append(line)
+
+    for k, v in updates.items():
+        if k not in found_keys:
+            val = str(v).strip()
+            quoted = f'"{val}"' if (' ' in val or (val and not val.replace('_', '').replace('-', '').isalnum())) else val
+            new_lines.append(f"{k}={quoted}\n")
+
+    folder = os.path.dirname(os.path.abspath(env_path))
     fd, tmp = tempfile.mkstemp(prefix=".env.", suffix=".tmp", dir=folder)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            for k, v in current.items():
-                f.write(f"{k}={v}\n")
+            f.writelines(new_lines)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, env_file)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, env_path)
+                break
+            except (PermissionError, OSError):
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
     except Exception:
         try:
             os.remove(tmp)
         except OSError:
             pass
         raise
-    os.environ[key] = str(value).strip()
+
+    for k, v in updates.items():
+        os.environ[k] = str(v).strip()
+
+
+def _save_env_value_unlocked(key, value):
+    """Save API keys into .env in-place, preserving all comments and other keys."""
+    update_env_file_inplace({key: str(value).strip()})
 
 
 def save_env_value(key, value):
@@ -955,7 +1065,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             return []
         if len(recent) < 2:
             return reply("There's nothing in this chat to remember yet. Or tell me directly: remember that …")
-        user_name = os.environ.get("VEGA_USER_NAME", "User")
+        user_name = get_user_name("") or "User"
         convo = "\n".join(f"{user_name if m['role'] == 'user' else 'Vega'}: {str(m['content'])[:600]}" for m in recent)
         known = self.facts()[-40:]
         prompt = (("Already in memory (don't repeat these, only write NEW facts):\n- " + "\n- ".join(known) + "\n\n" if known else "") +
@@ -964,7 +1074,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                   f"Vega should behave. 1 to 6 short lines, each starting with '- ', written like '{user_name} ...'. Skip small talk, "
                   "never include passwords, phone numbers, OTPs or bank details. If nothing is worth keeping, write only NONE.\n\n" + convo)
         try:
-            r = ollama.chat(model=self.smart_model(), keep_alive="15m", options={"temperature": 0.2},
+            r = ollama.chat(model=self.smart_model(), keep_alive="2m", options={"temperature": 0.2},
                             messages=[{"role": "user", "content": prompt}])
             text = strip_thinking((r["message"]["content"] if isinstance(r, dict) else r.message.content) or "")
         except Exception as e:
@@ -1030,9 +1140,11 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                     log_debug_brain(f"screen analysis capture failed: {e}")
                     return reply("I couldn't capture the screen. Please try again, or attach a screenshot.")
                 self.prev_user_raw = raw
+                user_name = get_user_name("")
+                user_label = f"{user_name}'s" if user_name else "the user's"
                 return self.chat(
                     raw, source, on_token,
-                    instruction=(f"Analyze the attached screenshot of {os.environ.get('VEGA_USER_NAME', 'user')}'s active desktop. Describe only what is visible. "
+                    instruction=(f"Analyze the attached screenshot of {user_label} active desktop. Describe only what is visible. "
                                  "For errors or code, identify the visible message and give a concrete next step. "
                                  "If the text is too small or obscured, say what you can read and ask for a closer screenshot."),
                     images=[screenshot],
@@ -1073,7 +1185,8 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             cand_new, cand_old = m.group(1).strip(" ,."), m.group(2).strip(" ,.")
             norm_cand_new = re.sub(r"[^a-z']+", "", cand_new.lower())
             if norm_cand_new in ("heyvega", "vega", "heyrekha", "rekha", "wake") or not clean_command(cand_new):
-                user_suffix = f", {os.environ.get('VEGA_USER_NAME', '')}" if os.environ.get('VEGA_USER_NAME') else ""
+                owner = get_user_name("")
+                user_suffix = f", {owner}" if owner else ""
                 return reply(f"Got it{user_suffix}! I understand you were saying “Hey Vega”, not “{cand_old}”. I'm right here listening!")
             if cand_old and re.search(r"\b" + re.escape(cand_old) + r"\b", p) and not re.search(r"\bnot\b", p):
                 new, old = cand_new, cand_old
@@ -1192,9 +1305,10 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                 if out:
                     return out
             self.diary_append(raw)
-            user_name = os.environ.get("VEGA_USER_NAME", "User")
+            user_name = get_user_name("")
+            user_label = user_name if user_name else "The user"
             return self.chat(raw, source, on_token,
-                             instruction=f"{user_name} is writing a diary and just told you this. "
+                             instruction=f"{user_label} is writing a diary and just told you this. "
                                          "Listen like a caring friend. Reply in 1 or 2 short sentences "
                                          "and ask one gentle question about their day. Don't give advice unless asked.",
                              save=False)
@@ -1220,6 +1334,13 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         out = self.run_skills(t, raw, source, on_token)
         if out is not None and not out.get("unknown"):
             return out
+        from vega_control import is_system_command
+        if is_system_command(t):
+            if out is not None:
+                if isinstance(out, dict):
+                    out["unknown"] = False
+                return out
+            return reply("I couldn't perform that system action on this laptop.", unknown=False)
         unknown = out
         # Not a clear command. If it sounds like one (or speech may have misheard), ask the AI what was meant.
         if self.cfg.get("smart_commands", True) and self.sounds_like_command(t, spoken):
@@ -1241,7 +1362,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         return out
 
     def speech_hotwords(self):
-        user_name = os.environ.get("VEGA_USER_NAME", "")
+        user_name = get_user_name("")
         words = ["Vega", "Brave", "WhatsApp", "YouTube", "Instagram", "Coursera", "Linux", "OpenShift", "Lab Log", "lablog", "tabs", "all apps"]
         if user_name:
             words.append(user_name)
@@ -1251,7 +1372,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
 
     def speech_hint(self):
         """Words Whisper should expect: helps it hear names and app names in an Indian accent."""
-        user_name = os.environ.get("VEGA_USER_NAME", "")
+        user_name = get_user_name("")
         words = ["Hey Vega", "open Brave", "Google Chrome", "WhatsApp", "Instagram", "YouTube", "Spotify",
                  "Coursera", "PowerShell", "Terminal", "VS Code", "VirtualBox", "Rocky Linux", "OpenShift", "Kubernetes",
                  "Docker", "AWS", "Python", "Linux", "Lab Log", "open Lab Log", "today's Lab Log", "close all tabs",
@@ -1343,9 +1464,10 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         import ollama
         names = sorted(set(list(self.cfg["apps"]) + list(self.cfg["sites"]) + [a["name"].lower() for a in self.app_index()]))[:150]
         contacts = [c["name"] for c in self.load_contacts().values()][:40]
-        user_name = os.environ.get("VEGA_USER_NAME", "User")
+        user_name = get_user_name("")
+        target_label = f"{user_name}'s" if user_name else "the user's"
         prompt = (
-            f"You turn {user_name}'s message into ONE exact command for the assistant program. They may write in English, Telugu or "
+            f"You turn {target_label} message into ONE exact command for the assistant program. They may write in English, Telugu or "
             "Tenglish (Telugu in English letters, e.g. 'youtube open cheyyi' = 'open youtube', 'repu 7 ki amma ki call cheyyamani "
             "gurthu cheyyi' = 'remind me at 7 pm tomorrow to call amma'). Messages often come from "
             "speech-to-text with an Indian English accent, so words may be misheard (for example 'Oh, better Apple Music' "
@@ -1383,7 +1505,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                     content = ""
             if not re.search(r'"command"', content or ""):
                 router = self.smart_model() if self.cfg.get("one_brain", True) else self.cfg["model"]
-                r = ollama.chat(model=router, format="json", keep_alive="15m", options={"temperature": 0},
+                r = ollama.chat(model=router, format="json", keep_alive="2m", options={"temperature": 0},
                                 messages=[{"role": "system", "content": prompt}, {"role": "user", "content": raw}])
                 content = r["message"]["content"] if isinstance(r, dict) else r.message.content
             clean_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", (content or "").strip(), flags=re.I).strip()
@@ -1402,7 +1524,8 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             return reply("Okay, I'm listening for “Hey Vega” again.", "Okay, I'm listening again.", wake=True)
         if re.match(r"^(?:are you|can you)?\s*(?:listening|hear me|hearing me|there|still there)\??$", t) or \
            re.match(r"^(?:you there|listening)\??$", t):
-            user_suffix = f", {os.environ.get('VEGA_USER_NAME', '')}" if os.environ.get('VEGA_USER_NAME') else ""
+            owner = get_user_name("")
+            user_suffix = f", {owner}" if owner else ""
             return reply(f"I'm right here and listening{user_suffix}! What can I help you with?",
                          f"I'm listening{user_suffix}! What's up?")
         return None
@@ -1518,7 +1641,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         facts = self.facts()
         if facts:
             notes.append("Things I asked you to remember about me:\n- " + "\n- ".join(facts))
-        pers = read_json("personal.json", {}) or {}
+        pers = read_personal_json("personal.json", {}) or {}
         if str(pers.get("about", "")).strip():
             notes.append("About me (from my personal settings): " + str(pers["about"]).strip()[:1500])
         if str(pers.get("style", "")).strip():
@@ -1531,7 +1654,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         if self.active_doc:
             name, text = self.active_doc
             notes.append(f"I opened the document '{name}'. Its text (maybe cut short):\n\"\"\"\n{text}\n\"\"\"")
-        user_name = os.environ.get("VEGA_USER_NAME", "the user")
+        user_name = get_user_name("the user")
         notes.append(
             f"You are Vega chatting directly with {user_name}. Answer naturally, warmly, and concisely. "
             f"Never say 'Sorry, I didn't open Chrome' or apologize about apps unless {user_name} specifically asked you to open an app. "
@@ -1719,32 +1842,35 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
 
     def personality(self):
         """Vega's personal assistant and engineering tutor guidance."""
-        user_name = os.environ.get("VEGA_USER_NAME", "User")
+        user_name = get_user_name("")
+        user_clause = f", {user_name}" if user_name else ""
+        partner_desc = f"{user_name}'s personal AI partner" if user_name else "a personal AI partner"
+        user_label = user_name if user_name else "the user"
         facts_list = self.facts()
         facts_text = ("- " + "\n- ".join(facts_list)) if facts_list else "None recorded yet."
-        my_prompt = str((read_json("personal.json", {}) or {}).get("prompt", "")).strip()[:4000]
+        my_prompt = str((read_personal_json("personal.json", {}) or {}).get("prompt", "")).strip()[:4000]
         user_bio = os.environ.get("VEGA_USER_BIO", "").strip()
         bio_section = f"\n\nUser Bio:\n{user_bio}" if user_bio else ""
-        extra = f"\n\n{user_name}\'s custom instructions:\n{my_prompt}" if my_prompt else ""
+        extra = f"\n\n{user_name}\'s custom instructions:\n{my_prompt}" if my_prompt and user_name else (f"\n\nCustom instructions:\n{my_prompt}" if my_prompt else "")
         return (
-            f"You are Vega, {user_name}'s personal AI partner on Windows: quick, dependable, warm, and technically sharp.\n"
+            f"You are Vega, {partner_desc} on Windows: quick, dependable, warm, and technically sharp.\n"
             "Help with everyday desktop tasks and act as an excellent computer science, Linux, Docker, Python, Cloud, and DevOps tutor.\n\n"
             "CORE RULES:\n"
             "1. Tone & Style: Be warm, adaptive, and concise for simple requests. For lessons, explain the idea first, use a familiar analogy, "
             "then build the steps from cause to effect. For engineering questions, include a small working example and explain how to verify it.\n"
-            f"2. Tutoring: Teach for understanding instead of dumping facts. Use Socratic questions when they help {user_name} reason through a problem, "
+            f"2. Tutoring: Teach for understanding instead of dumping facts. Use Socratic questions when they help {user_label} reason through a problem, "
             f"but answer direct questions fully before asking a follow-up. Scale depth to the request and define unfamiliar terms.\n"
             "3. Code: Put code inside Markdown code blocks with the correct language identifier (e.g., ```python, ```c, ```powershell). "
             "Explain important lines and mention assumptions that affect whether it runs.\n"
-            f"4. Language: Reply in clear English to English. When {user_name} uses Telugu script or Tenglish, understand the meaning and reply naturally "
+            f"4. Language: Reply in clear English to English. When {user_label} uses Telugu script or Tenglish, understand the meaning and reply naturally "
             "in the same register, keeping common technical terms in English. Prefer Latin letters for Tenglish unless written in Telugu script or requested.\n"
             "5. Honesty: Be clear about uncertainty and never invent facts.\n"
-            f"6. Emojis: Do NOT use emojis unless {user_name} uses them first in the message.\n"
-            f"7. Windows Environment: You run on {user_name}'s Windows laptop. NEVER give Linux or terminal commands for running on the Windows host. "
+            f"6. Emojis: Do NOT use emojis unless {user_label} uses them first in the message.\n"
+            f"7. Windows Environment: You run on {user_label}'s Windows laptop. NEVER give Linux or terminal commands for running on the Windows host. "
             "Never tell them to run `kill -9`, `rm -rf`, `sudo`, `cat`, or `grep` for Windows tasks. Use PowerShell commands when needed.\n"
-            f"8. Unsupported Actions: If {user_name} asks you for an action or automation that you cannot do, reply in exactly one line:\n"
-            f"\'I can\'t do that yet, {user_name}. Want me to learn it?\'\n"
-            f"9. Personal Facts: Use these facts about {user_name} naturally when relevant, without awkwardly reciting them:\n"
+            f"8. Unsupported Actions: If {user_label} asks you for an action or automation that you cannot do, reply in exactly one line:\n"
+            f"\'I can\'t do that yet{user_clause}. Want me to learn it?\'\n"
+            f"9. Personal Facts: Use these facts about {user_label} naturally when relevant, without awkwardly reciting them:\n"
             f"{facts_text}{bio_section}{extra}"
         )
 
@@ -1781,50 +1907,123 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             except Exception:
                 pass
 
-    def brain_status(self):
-        """For Settings: every online brain, and whether it is ready, out of free messages, or has no key."""
-        out = []
+    @staticmethod
+    def _key_fingerprint(key):
+        return hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+
+    def _provider_key(self, name):
+        if name == "gemini":
+            return (self.cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")).strip()
+        provider = EXTRA_PROVIDERS[name]
+        return (self.cfg.get(name + "_api_key") or os.environ.get(provider["env"], "")).strip()
+
+    def _provider_key_is_invalid(self, name, key):
+        invalid = self.__dict__.setdefault("_invalid_provider_keys", {})
+        return bool(key and invalid.get(name) == self._key_fingerprint(key))
+
+    def _remember_provider_status(self, name, key, status, text=None, ttl=None):
+        fingerprint = self._key_fingerprint(key)
         now = time.time()
-        gk = (self.cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")).strip()
-        kinds = self.__dict__.get("_limit_kind", {})
-        rows = [("Gemini", bool(gk), [k for k in self.__dict__.get("_cool_map", {})
-                                      if k.startswith("gemini") and kinds.get(k) == "limit"])]
-        for n, p in EXTRA_PROVIDERS.items():
-            rows.append((p["label"], bool((self.cfg.get(n + "_api_key") or os.environ.get(p["env"], "")).strip()), [n]))
-        for label, has_key, names in rows:
-            until = max([self._cool_until(k) for k in names] or [0])
-            if not has_key:
-                out.append({"name": label, "state": "nokey", "text": "no key yet"})
-            elif until > now:
-                out.append({"name": label, "state": "limit",
-                            "text": f"free limit used up, back about {time.strftime('%H:%M', time.localtime(until))}"})
+        if status in (401, 403):
+            state, message, ttl = "invalid", f"invalid key ({status})", ttl or 300
+            self.__dict__.setdefault("_invalid_provider_keys", {})[name] = fingerprint
+        elif status in (429, 502, 503, 504):
+            state, message, ttl = "busy", f"busy ({status})", ttl or (30 if status == 429 else 10)
+        elif status == 200:
+            state, message, ttl = "ready", "ready", ttl or 30
+            self.__dict__.setdefault("_invalid_provider_keys", {}).pop(name, None)
+        elif status is None:
+            state, message, ttl = "unavailable", text or "unreachable", ttl or 5
+        else:
+            state, message, ttl = "unavailable", text or f"unavailable (HTTP {status})", ttl or 15
+        self.__dict__.setdefault("_brain_probe_cache", {})[name] = (
+            fingerprint, now + ttl, state, message, status
+        )
+        return state, message, status
+
+    def _probe_provider(self, name, key):
+        """Check the provider's authenticated models endpoint without sending a prompt."""
+        key = (key or "").strip()
+        if not key:
+            return "nokey", "no key yet", None
+        fingerprint = self._key_fingerprint(key)
+        cache = self.__dict__.setdefault("_brain_probe_cache", {})
+        cached = cache.get(name)
+        now = time.time()
+        if cached and cached[0] == fingerprint and cached[1] > now:
+            return cached[2], cached[3], cached[4]
+
+        import requests
+        try:
+            if name == "gemini":
+                response = requests.get(
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    params={"key": key}, timeout=PROVIDER_HEALTH_TIMEOUT,
+                )
             else:
-                out.append({"name": label, "state": "ready", "text": "ready"})
+                provider = EXTRA_PROVIDERS[name]
+                response = requests.get(
+                    provider["base"] + "/models",
+                    headers={"Authorization": "Bearer " + key},
+                    timeout=PROVIDER_HEALTH_TIMEOUT,
+                )
+            return self._remember_provider_status(name, key, response.status_code)
+        except requests.exceptions.Timeout:
+            return self._remember_provider_status(name, key, None, text="timeout")
+        except requests.exceptions.ConnectionError:
+            return self._remember_provider_status(name, key, None, text="unreachable")
+        except Exception:
+            return self._remember_provider_status(name, key, None, text="probe failed")
+
+    def brain_status(self):
+        """Probe each configured provider and report the HTTP-backed readiness state."""
+        out = []
+        rows = [("gemini", "Gemini", self._provider_key("gemini"))]
+        rows.extend((name, provider["label"], self._provider_key(name))
+                    for name, provider in EXTRA_PROVIDERS.items())
+        for name, label, key in rows:
+            state, message, _status = self._probe_provider(name, key)
+            cool_key = "gemini:" + os.getenv("GEMINI_MODEL", "gemini-3.8-flash") if name == "gemini" else name
+            until = self._cool_until(cool_key)
+            if until > time.time() and state == "ready":
+                state, message = "limit", f"rate limited, retry after {time.strftime('%H:%M', time.localtime(until))}"
+            out.append({"name": label, "state": state, "text": message})
         out.append({"name": "Laptop (Qwen)", "state": "ready", "text": "always there, no limits"})
         return out
 
-    def gemini_chat(self, text, history, on_token=None, system_instruction=None, is_hard_or_code=False, images=None, model=None):
+    def gemini_chat(self, text, history, on_token=None, system_instruction=None, is_hard_or_code=False,
+                    images=None, model=None, allow_private=False):
         """Call Google Gemini REST API. Returns (answer, model_name) on success, or None on failure/offline."""
         import requests
-        api_key = self.cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")
-        if not api_key or self.cfg.get("private_mode", False):
+        api_key = self._provider_key("gemini")
+        self.__dict__["_last_gemini_error"] = "Gemini is not configured. Add an API key in Settings."
+        if not api_key:
+            return None
+        if self._provider_key_is_invalid("gemini", api_key):
+            self.__dict__["_last_gemini_error"] = "Gemini key is invalid (HTTP 401). Update it in Settings."
+            return None
+        if self.cfg.get("private_mode", False) and not allow_private:
+            self.__dict__["_last_gemini_error"] = "Private Mode blocks automatic cloud requests. Select Gemini Cloud to send this message online."
             return None
 
         # Preferred models verified to work on the user's key
         gemini_primary = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
         gemini_lite = os.getenv("GEMINI_LITE_MODEL", "gemini-3.5-flash-lite")
+        gemini_lite_alt = "gemini-3.1-flash-lite"
         if is_hard_or_code:
             models = [
                 gemini_primary,
-                self.cfg.get("cloud_smart_model") or gemini_primary,
                 gemini_lite,
+                gemini_lite_alt,
+                self.cfg.get("cloud_smart_model") or gemini_primary,
                 "gemini-flash-latest",
             ]
         else:
             models = [
                 gemini_primary,
-                self.cfg.get("cloud_model") or gemini_lite,
                 gemini_lite,
+                gemini_lite_alt,
+                self.cfg.get("cloud_model") or gemini_lite,
                 "gemini-flash-latest",
             ]
         models = list(dict.fromkeys(models))  # no model twice
@@ -1912,14 +2111,29 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                    f"?alt=sse&key={api_key}")
             answer = ""
             try:
-                with requests.post(url, json=payload, stream=True, timeout=(4, 9)) as r:
+                with requests.post(url, json=payload, stream=True, timeout=CLOUD_REQUEST_TIMEOUT) as r:
+                    if r.status_code == 200:
+                        self._remember_provider_status("gemini", api_key, 200)
                     if r.status_code == 429:
                         self._cool("gemini:" + model, r, default=90)
+                        self._remember_provider_status("gemini", api_key, 429)
+                        self.__dict__["_last_gemini_error"] = "Gemini rate limit reached (HTTP 429). Try again shortly."
+                        log_debug_brain(f"gemini {model}: rate limited (HTTP 429)")
                         continue
                     if r.status_code == 404:  # this model doesn't exist (any more): skip it for a day, quietly
                         self._cool("gemini:" + model, None, default=86400, quiet=True)
+                        self.__dict__["_last_gemini_error"] = f"Gemini model {model} is unavailable (HTTP 404)."
+                        continue
+                    if r.status_code in (401, 403):
+                        self._remember_provider_status("gemini", api_key, r.status_code)
+                        self.__dict__["_last_gemini_error"] = f"Gemini key is invalid (HTTP {r.status_code}). Update it in Settings."
+                        return None
+                    if r.status_code in (502, 503, 504):
+                        self._remember_provider_status("gemini", api_key, r.status_code)
+                        self.__dict__["_last_gemini_error"] = f"Gemini is busy (HTTP {r.status_code}); trying another cloud brain."
                         continue
                     if r.status_code != 200:
+                        self.__dict__["_last_gemini_error"] = f"Gemini returned HTTP {r.status_code}."
                         log_debug_brain(f"gemini {model}: HTTP {r.status_code}")
                         continue
                     r.encoding = "utf-8"
@@ -1940,42 +2154,58 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                             answer += " …(stopped)"
                             break
             except Exception as e:
-                log_debug_brain(f"gemini {model}: {e}")
+                if isinstance(e, requests.exceptions.Timeout):
+                    self.__dict__["_last_gemini_error"] = "Gemini request timed out. Check the network and retry."
+                    self._remember_provider_status("gemini", api_key, None, text="timeout")
+                    log_debug_brain(f"gemini {model}: network timeout")
+                elif isinstance(e, requests.exceptions.ConnectionError):
+                    self.__dict__["_last_gemini_error"] = "Gemini network connection failed. Check the network and retry."
+                    log_debug_brain(f"gemini {model}: network connection error")
+                else:
+                    self.__dict__["_last_gemini_error"] = "Gemini request failed. Check the Vega log for details."
+                    log_debug_brain(f"gemini {model}: {type(e).__name__}")
                 if isinstance(e, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
-                    return None  # hand a slow/unreachable cloud request to the backup providers immediately
+                    continue  # try a configured lite model before handing off to another cloud provider
             answer = _coerce_text(answer).strip()
             if answer:
                 return answer, model
         return None
 
     def extra_keys(self):
-        """The backup free providers that have a key saved."""
-        return [n for n, p in EXTRA_PROVIDERS.items()
-                if (self.cfg.get(n + "_api_key") or os.environ.get(p["env"], "")).strip()]
+        """Configured compatible cloud providers, excluding keys already rejected with HTTP 401/403."""
+        return [n for n in EXTRA_PROVIDERS if self._provider_key(n)
+                and not self._provider_key_is_invalid(n, self._provider_key(n))]
 
     def _provider_models(self, name):
         """Chat models this provider offers right now (asked once an hour, then remembered)."""
+        if name == "groq":
+            return ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
+        if name == "cloudflare":
+            return ["@cf/meta/llama-4-scout-17b-16e-instruct"]
         import requests
         cache = self.__dict__.setdefault("_pm_cache", {})
         hit = cache.get(name)
         if hit and time.time() - hit[0] < 3600:
             return hit[1]
         p = EXTRA_PROVIDERS[name]
-        key = (self.cfg.get(name + "_api_key") or os.environ.get(p["env"], "")).strip()
+        key = self._provider_key(name)
         ids = []
-        try:
-            r = requests.get(p["base"] + "/models", headers={"Authorization": "Bearer " + key}, timeout=5)
-            if r.status_code == 200:
-                for m in (r.json().get("data") or []):
-                    mid = str(m.get("id") or "")
-                    low = mid.lower()
-                    if not mid or any(w in low for w in p["skip"]):
-                        continue
-                    if p.get("free_only") and not low.endswith(":free"):
-                        continue
-                    ids.append(mid)
-        except Exception:
-            pass
+        if p.get("base"):
+            try:
+                r = requests.get(p["base"] + "/models", headers={"Authorization": "Bearer " + key}, timeout=PROVIDER_HEALTH_TIMEOUT)
+                if r.status_code == 200:
+                    for m in (r.json().get("data") or []):
+                        mid = str(m.get("id") or "")
+                        low = mid.lower()
+                        if not mid or any(w in low for w in p["skip"]):
+                            continue
+                        if p.get("free_only") and not low.endswith(":free"):
+                            continue
+                        ids.append(mid)
+            except Exception:
+                pass
+        if not ids and p.get("easy"):
+            ids = list(p["easy"])
         if ids:
             cache[name] = (time.time(), ids)
         return ids
@@ -2006,25 +2236,42 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         msgs.append({"role": "user", "content": text})
         errs = self.__dict__.setdefault("_why", {})
         for name in ([only] if only else self.extra_keys()):
+            key = self._provider_key(name)
+            if not key:
+                errs[name] = "no key yet"
+                continue
+            if self._provider_key_is_invalid(name, key):
+                errs[name] = "invalid key (401); update it in Settings"
+                continue
             if not only and self._cool_until(name) > time.time():
                 continue  # out of free messages for now
             errs.pop(name, None)
             p = EXTRA_PROVIDERS[name]
-            key = (self.cfg.get(name + "_api_key") or os.environ.get(p["env"], "")).strip()
             pref = self.cfg.get(name + "_model")
             ids = self._provider_models(name)
-            tries = ([pref] if pref else []) + self._rank_models(ids, p["hard"] if is_hard_or_code else p["easy"])[:3]
-            if model and model != "auto":
+            if name == "groq":
+                tries = ids[:]
+            else:
+                tries = ([pref] if pref else []) + self._rank_models(ids, p["hard"] if is_hard_or_code else p["easy"])[:3]
+            if model and model != "auto" and (name != "groq" or model in ids):
                 tries = [model] + [m for m in tries if m != model]
             if not tries:
                 errs[name] = "it didn't list any models (wrong key, or no internet)"
+            base_url = p.get("base") or ""
+            if name == "cloudflare":
+                acc_id = self.cfg.get("cloudflare_account_id") or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
+                base_url = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/ai/v1" if acc_id else ""
+            if not base_url:
+                errs[name] = "missing base URL or account ID"
+                continue
             for model in tries:
                 try:
-                    r = requests.post(p["base"] + "/chat/completions", stream=True, timeout=(4, 9),
+                    r = requests.post(base_url + "/chat/completions", stream=True, timeout=CLOUD_REQUEST_TIMEOUT,
                                       headers={"Authorization": "Bearer " + key},
                                       json={"model": model, "messages": msgs, "max_tokens": 2048, "stream": True,
                                             "temperature": 0.3 if is_hard_or_code else 0.5})
                     if r.status_code == 200:
+                        self._remember_provider_status(name, key, 200)
                         ans = ""
                         r.encoding = "utf-8"
                         for line in r.iter_lines(chunk_size=1, decode_unicode=True):
@@ -2055,43 +2302,61 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                     r.close()
                     if r.status_code == 429:
                         self._cool(name, r, default=300)
+                        self._remember_provider_status(name, key, 429)
                         errs[name] = "its free limit is used up right now"
                         break  # the limit is for the whole account: next provider
                     elif r.status_code in (401, 403):
-                        errs[name] = "it rejected the key (wrong or not activated)"
+                        self._remember_provider_status(name, key, r.status_code)
+                        errs[name] = f"invalid key ({r.status_code}); update it in Settings"
                         break  # wrong key: don't try this provider's other models
+                    elif r.status_code == 404:
+                        self._cool(name + ":" + model, default=86400, quiet=True)
+                        errs[name] = f"model unavailable (HTTP 404): {model}"
+                        continue
+                    elif r.status_code in (502, 503, 504):
+                        self._remember_provider_status(name, key, r.status_code)
+                        errs[name] = f"busy (HTTP {r.status_code})"
+                        continue  # try the provider's configured fallback model
                     else:
                         errs[name] = f"error {r.status_code} from that model"
-                except Exception:
-                    errs[name] = "no answer (internet, or too slow)"
-                    break  # offline or timed out: go to the next provider
+                except requests.exceptions.Timeout:
+                    self._remember_provider_status(name, key, None, text="timeout")
+                    errs[name] = "request timed out (connect 4s, read 10s)"
+                    continue  # try the provider's fallback model, then move on
+                except requests.exceptions.ConnectionError:
+                    self._remember_provider_status(name, key, None, text="unreachable")
+                    errs[name] = "provider is unreachable"
+                    break
+                except Exception as exc:
+                    errs[name] = f"request failed ({type(exc).__name__})"
+                    break
         return None
 
     def cloud_chat(self, text, history, on_token=None, system_instruction=None, is_hard_or_code=False, images=None):
-        """Online brains in order: Gemini, then the backup free providers. Returns (answer, model) or None."""
+        """Try available cloud brains in order, then let the caller use local Ollama."""
         self._limited_now = []
-        res = self.gemini_chat(text, history, on_token=on_token, system_instruction=system_instruction,
-                               is_hard_or_code=is_hard_or_code, images=images)
-        if res:
-            return res
         now = time.time()
-        kinds = self.__dict__.get("_limit_kind", {})
-        gemini_limited = any(u > now and kinds.get(k) == "limit"
-                             for k, u in self.__dict__.get("_cool_map", {}).items() if k.startswith("gemini"))
-        if gemini_limited:
-            self._tell("Gemini's free messages are used up for now" +
-                       (", switching to my backup brains." if self.extra_keys() else ". Add a backup brain in Settings → Keys to keep going online."))
-        res = self.extra_chat(text, history, on_token=on_token, system_instruction=system_instruction,
-                              is_hard_or_code=is_hard_or_code)
-        for n in self.extra_keys():
-            if self._cool_until(n) > now:
-                self._tell(f"{EXTRA_PROVIDERS[n]['label']}'s free messages are used up for now.")
-        if res:
-            if gemini_limited:
-                self._tell(f"{res[1]} is answering instead.")
-            return res
-        if gemini_limited or any(self._cool_until(n) > now for n in self.extra_keys()):
-            self._tell("Every free online brain is at its limit, so I'm using the laptop model. They reset by themselves (usually within a day).")
+        # Groq is the fast text-first path. Vision starts with Gemini; NIM is always next.
+        order = ["gemini", "nvidia"] if images else ["groq", "gemini", "nvidia"]
+        if not images:
+            order.extend(name for name in EXTRA_PROVIDERS if name not in order)
+        for name in order:
+            if name == "gemini":
+                key = self._provider_key("gemini")
+                if not key or self._provider_key_is_invalid("gemini", key):
+                    continue
+                res = self.gemini_chat(text, history, on_token=on_token, system_instruction=system_instruction,
+                                       is_hard_or_code=is_hard_or_code, images=images)
+            else:
+                key = self._provider_key(name)
+                if not key or self._provider_key_is_invalid(name, key) or self._cool_until(name) > now:
+                    continue
+                res = self.extra_chat(text, history, on_token=on_token, system_instruction=system_instruction,
+                                      is_hard_or_code=is_hard_or_code, only=name)
+            if res:
+                return res
+        if any(u > now for u in self.__dict__.get("_cool_map", {}).values()):
+            self._tell("Every cloud brain tried is busy or rate limited right now; using the laptop model.")
         return None
 
     def ask_brain(self, messages, model=None, temperature=0.3, hard=True, images=None):
@@ -2119,7 +2384,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                     break
         try:
             import ollama
-            r = ollama.chat(model=model or self.smart_model(), keep_alive="15m",
+            r = ollama.chat(model=model or self.smart_model(), keep_alive="2m",
                             options={"temperature": temperature, "num_ctx": 4096}, messages=messages)
             val = (r["message"]["content"] if isinstance(r, dict) else getattr(r, "message", {}).get("content", "")) or ""
             return _coerce_text(val)
@@ -2161,7 +2426,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         main_model = self.cfg.get("model") or "qwen2.5:3b"
         active_model = target_model
         try:
-            for part in ollama.chat(model=active_model, messages=msgs, stream=True, keep_alive="30m", options=opts):
+            for part in ollama.chat(model=active_model, messages=msgs, stream=True, keep_alive="2m", options=opts):
                 piece = part["message"]["content"] if isinstance(part, dict) else part.message.content
                 answer += piece or ""
                 if on_token:
@@ -2173,7 +2438,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             if active_model != main_model:
                 try:
                     active_model = main_model
-                    for part in ollama.chat(model=active_model, messages=msgs, stream=True, keep_alive="30m", options=opts):
+                    for part in ollama.chat(model=active_model, messages=msgs, stream=True, keep_alive="2m", options=opts):
                         piece = part["message"]["content"] if isinstance(part, dict) else part.message.content
                         answer += piece or ""
                         if on_token:
@@ -2217,12 +2482,14 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             is_hard_or_code = (self.question_kind(text) in ("code", "think")) or bool(images) or is_explain_req
             sys_prompt = self.personality()
             if bool(images):
-                user_name = os.environ.get("VEGA_USER_NAME", "user")
+                user_name = get_user_name("")
+                user_clause = f", {user_name}" if user_name else ""
+                user_label = user_name if user_name else "the user"
                 sys_prompt += (
                     "\n\nIMAGE & VISION INSTRUCTIONS:\n"
                     "An image, screenshot, or document is attached to this message. "
-                    f"Analyze, read, and extract information directly from the image to answer {user_name}'s question. "
-                    f"Never say 'I can't do that yet, {user_name}. Want me to learn it?' when an image is attached; "
+                    f"Analyze, read, and extract information directly from the image to answer {user_label}'s question. "
+                    f"Never say 'I can't do that yet{user_clause}. Want me to learn it?' when an image is attached; "
                     "inspect and describe what is visible, solve the question, or explain the diagram directly."
                 )
             if instruction:
@@ -2239,10 +2506,12 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                 pref_p = None
             if pref_m == "auto":
                 pref_m = None
-            if pref_p == "groq" and bool(images):
-                pref_p = "gemini"
 
-            if pref_p == "groq":
+            if pref_p == "groq" and bool(images):
+                answer = "The selected Groq route cannot process image attachments in Vega's current chat path. Select Gemini, NVIDIA, Auto, or Local Ollama for this image."
+                model_used = "Groq · image input unsupported"
+                source_label = "Provider Error"
+            elif pref_p == "groq":
                 groq_res = self.extra_chat(text, self.history[-keep:], on_token=on_token,
                                            system_instruction=sys_prompt, is_hard_or_code=is_hard_or_code,
                                            only="groq", model=pref_m)
@@ -2252,10 +2521,14 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             elif pref_p == "gemini":
                 gem_res = self.gemini_chat(text, self.history[-keep:], on_token=on_token,
                                           system_instruction=sys_prompt, is_hard_or_code=is_hard_or_code,
-                                          images=images, model=pref_m)
+                                          images=images, model=pref_m, allow_private=True)
                 if gem_res is not None:
                     answer, model_used = gem_res
                     source_label = "Online"
+                else:
+                    answer = self.__dict__.get("_last_gemini_error") or "Gemini Cloud did not return a response."
+                    model_used = pref_m or "gemini"
+                    source_label = "Cloud Error"
             elif pref_p in ("ollama", "local"):
                 local_m = pref_m if pref_m else self.pick_model(text)
                 ol_res = self.ollama_chat(text, self.history[-keep:], on_token=on_token,
@@ -2272,8 +2545,22 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                     answer, model_used = ex_res
                     source_label = "Online"
 
-            # 1. Try Google Gemini if online and not in private mode (when no answer yet and not explicitly local Ollama)
-            if not answer and pref_p not in ("ollama", "local") and not self.cfg.get("private_mode", False):
+            # A provider selection is a routing instruction: surface that provider's failure
+            # instead of silently changing the selected brain or loading Ollama.
+            if pref_p and not answer:
+                provider_labels = {"gemini": "Gemini", **{name: item["label"] for name, item in EXTRA_PROVIDERS.items()},
+                                   "ollama": "Local Ollama", "local": "Local Ollama"}
+                label = provider_labels.get(pref_p, pref_p)
+                why = (self.__dict__.get("_last_gemini_error") if pref_p == "gemini" else
+                       (self.__dict__.get("_why") or {}).get(pref_p, ""))
+                if self.cfg.get("private_mode", False) and pref_p not in ("ollama", "local"):
+                    why = "Private Mode blocks cloud requests."
+                answer = f"{label} did not return a response. {why or 'Check that provider’s key and try again.'}"
+                model_used = f"{label} · unavailable"
+                source_label = "Provider Error"
+
+            # Auto tries healthy cloud providers in order, then falls back to local Ollama.
+            if not answer and not pref_p and not self.cfg.get("private_mode", False):
                 gemini_res = self.cloud_chat(text, self.history[-keep:], on_token=on_token,
                                              system_instruction=sys_prompt, is_hard_or_code=is_hard_or_code,
                                              images=images)
@@ -2282,7 +2569,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                     source_label = "Online"
 
             # 2. Automatic Fallback to Local Ollama model if every online brain failed, offline, or private mode
-            if not answer:
+            if not answer and not pref_p:
                 source_label = "Offline"
                 local_model = self.pick_model(text)
                 answer, model_used = self.ollama_chat(text, self.history[-keep:], on_token=on_token,
@@ -2299,7 +2586,8 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                 answer = re.sub(r"[\U00010000-\U0010ffff]", "", _coerce_text(answer)).strip()
 
             if not answer:
-                user_suffix = f", {os.environ.get('VEGA_USER_NAME', '')}" if os.environ.get('VEGA_USER_NAME') else ""
+                owner = get_user_name("")
+                user_suffix = f", {owner}" if owner else ""
                 answer = f"I\'m right here and listening{user_suffix}! What can I help you with?"
 
             self.last_model = model_used
@@ -2450,7 +2738,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             return reply(f"Got it, I'll remember that {fact}.")
         if re.search(r"what do you (remember|know) about me|^what (?:do|did) you remember\??$|^what have you (?:remembered|saved)|^(?:show )?my memories$", t):
             facts = self.facts()
-            pers = read_json("personal.json", {}) or {}
+            pers = read_personal_json("personal.json", {}) or {}
             words = self.my_words()
             contacts = [c["name"] for c in self.load_contacts().values()]
             parts = []
@@ -3292,7 +3580,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
     # ---------------- morning briefing (free: all from your laptop + free sources)
     def morning_briefing(self):
         now = datetime.now()
-        user_name = os.environ.get("VEGA_USER_NAME", "")
+        user_name = get_user_name("")
         name_suffix = f", {user_name}" if user_name else ""
         lines = [f"Good morning{name_suffix}! It's {now.strftime('%A, %d %B')}.", ""]
         say = [f"Good morning{name_suffix}."]
@@ -3490,7 +3778,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
 
     # ---------------- contacts + WhatsApp (opens the chat; you press call yourself)
     def load_contacts(self):
-        c = read_json("contacts.json", {})
+        c = read_personal_json("contacts.json", {})
         return c if isinstance(c, dict) else {}
 
     def import_vcf(self, path):
@@ -3537,7 +3825,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                 continue
             contacts[key] = {"name": name, "phone": best}
             added += 1
-        write_json("contacts.json", contacts)
+        write_personal_json("contacts.json", contacts)
         return reply(f"Imported {added} contact{'s' if added != 1 else ''}"
                      + (f" ({skipped} skipped: no number, or already saved)" if skipped else "") +
                      f". You now have {len(contacts)} contacts.\nTry: call <name>, or chat with <name>. "
@@ -3550,8 +3838,40 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         key = re.sub(r"^(my|the)\s+", "", key)
         if key in contacts:
             return contacts[key]
+        alias_matches = []
+        for contact in contacts.values():
+            if not isinstance(contact, dict):
+                continue
+            aliases = contact.get("aliases", [])
+            if isinstance(aliases, str):
+                aliases = re.split(r"[,;\n]", aliases)
+            if not isinstance(aliases, list):
+                aliases = []
+            if str(contact.get("name", "")).strip().casefold() == key.casefold():
+                return contact
+            if any(str(alias).strip().casefold() == key.casefold() for alias in aliases if alias):
+                alias_matches.append(contact)
+        if len(alias_matches) == 1:
+            return alias_matches[0]
+        if len(alias_matches) > 1:
+            return None
         close = difflib.get_close_matches(key, list(contacts), n=1, cutoff=0.75)
-        return contacts[close[0]] if close else None
+        if close:
+            return contacts[close[0]]
+        alias_names = {}
+        for contact in contacts.values():
+            if not isinstance(contact, dict):
+                continue
+            aliases = contact.get("aliases", [])
+            if isinstance(aliases, str):
+                aliases = re.split(r"[,;\n]", aliases)
+            if isinstance(aliases, list):
+                for alias in aliases:
+                    alias = str(alias).strip().casefold()
+                    if alias:
+                        alias_names.setdefault(alias, []).append(contact)
+        close_alias = difflib.get_close_matches(key.casefold(), list(alias_names), n=1, cutoff=0.82)
+        return alias_names[close_alias[0]][0] if close_alias and len(alias_names[close_alias[0]]) == 1 else None
 
     def contacts(self, t, raw):
         m = re.match(r"^(?:add|save|new)\s+(?:a\s+)?contact\s+(.+?)\s+(\+?\d[\d\s-]{8,})$", t)
@@ -3564,7 +3884,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                 return reply("That number doesn't look right. Use the full number, like: add contact Amma 98765 43210")
             c = self.load_contacts()
             c[name.lower()] = {"name": name, "phone": digits}
-            write_json("contacts.json", c)
+            write_personal_json("contacts.json", c)
             return reply(f"Saved {name}. Now say: call {name} on WhatsApp", f"Saved {name}.")
         m = re.match(r"^(?:remove|delete|forget)\s+contact\s+(.+)$", t)
         if m:
@@ -3573,7 +3893,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             if not hit:
                 return reply(f"I don't have a contact called {m.group(1)}.")
             c.pop(hit["name"].lower(), None)
-            write_json("contacts.json", c)
+            write_personal_json("contacts.json", c)
             return reply(f"Removed {hit['name']} from your contacts.")
         if re.match(r"^(?:show |list )?(?:my |all )?contacts$", t):
             c = self.load_contacts()
@@ -3596,13 +3916,19 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         video = t.startswith("video")
         who = self.find_contact(name)
         if not who:
-            return reply(f"I don't have {name} in your contacts yet. Add them first:\n"
-                         f"add contact {name} 98765 43210   (use their real number)\n"
-                         "Numbers stay only on this laptop, in contacts.json.",
-                         f"I don't have {name} yet. Add them with: add contact, then the name and number.", unknown=True)
+            return reply(f"I don't have '{name}' saved yet — add them in Settings → Contacts. "
+                         "If you already saved that alias, give this contact a unique alias.",
+                         f"I don't have {name} saved yet. Add them in Settings, Contacts.", unknown=True)
         if not IS_WINDOWS:
             return reply("This only works on Windows with the WhatsApp app.")
-        subprocess.Popen(["cmd", "/c", "start", "", f"whatsapp://send?phone={who['phone']}"], creationflags=NO_WINDOW)
+        chat_uri = f"whatsapp://send?phone={who['phone']}"
+        try:
+            os.startfile(chat_uri)
+        except (OSError, AttributeError):
+            app = self.find_installed_app("whatsapp")
+            if not app:
+                return reply("WhatsApp isn't installed or its chat link isn't available on this laptop.")
+            subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + app["id"]], creationflags=NO_WINDOW)
         what = "call" if "call" in t else "chat"
         tip = f"Press the {'video' if video else 'phone'} button at the top to call." if what == "call" else "Type your message there."
         return reply(f"Opening your WhatsApp chat with {who['name']}. {tip}\n"
@@ -3771,7 +4097,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             return reply(f"Opening {site} in {nice}.")
         if self.open_in_browser(key):
             return reply(f"Opening {nice}.")
-        return reply(f"I couldn't find {nice} on this laptop.", unknown=True)
+        return reply(f"I couldn't find {nice} on this laptop.", unknown=False)
 
     def open_thing(self, t, raw):
         if getattr(self, "is_locked", False):
@@ -3782,47 +4108,98 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         m = re.match(r"^(?:open|launch|start|run)\s+(?:up\s+)?(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|application|website|site|page))?$", t)
         if not m:
             return None
-        name = m.group(1).strip()
-        if re.search(r"\bbrowser$", name) or re.search(r"\s(?:in|on|with|using)\s+(brave|chrome|google chrome|edge|microsoft edge|firefox)$", name):
-            out = self.open_with_browser(name)
+        raw_name = m.group(1).strip()
+        from vega_control import normalize_app_name, resolve_app_executable, launch_resolved_app
+        clean_name = normalize_app_name(raw_name)
+
+        if re.search(r"\bbrowser$", raw_name) or re.search(r"\s(?:in|on|with|using)\s+(brave|chrome|google chrome|edge|microsoft edge|firefox)$", raw_name):
+            out = self.open_with_browser(raw_name)
             if out:
                 return out
-        if re.search(r"\b(diary|journal|document|doc|file|pdf|to-?do|todo|reminders?)\b", name):
+        if re.search(r"\b(diary|journal|document|doc|file|pdf|to-?do|todo|reminders?)\b", clean_name):
             return None
-        if re.search(r"\b(lab ?log|lablog|black lock|applock|lag log|lap log|lab lock)\b", name):
+        if re.search(r"\b(lab ?log|lablog|black lock|applock|lag log|lap log|lab lock)\b", clean_name):
             # Always open the local Lab Log window (not the external website)
             return self.lablog_command(t, raw)
-        apps, sites = self.cfg["apps"], self.cfg["sites"]
-        if name not in apps and name not in sites:
-            close = difflib.get_close_matches(name, list(apps) + list(sites), n=1, cutoff=0.8)
+
+        # 1. Deterministic executable / protocol resolution
+        resolved = resolve_app_executable(clean_name) or resolve_app_executable(raw_name)
+        if resolved and launch_resolved_app(resolved):
+            return reply(f"Opening {resolved['name']}.")
+
+        # 2. Browser key / browser executable
+        b_key = self.browser_key(clean_name) or self.browser_key(raw_name)
+        if b_key and self.open_in_browser(b_key):
+            nice = "Brave" if b_key == "brave" else b_key.title()
+            return reply(f"Opening {nice}.")
+
+        # 3. Configured apps and sites
+        apps, sites = self.cfg.get("apps", {}), self.cfg.get("sites", {})
+        target = clean_name if (clean_name in apps or clean_name in sites) else raw_name
+        if target not in apps and target not in sites:
+            close = difflib.get_close_matches(target, list(apps) + list(sites), n=1, cutoff=0.8)
             if close:
-                name = close[0]
-        if name in sites:
-            webbrowser.open(sites[name])
-            return reply(f"Opening {name}.")
-        if name in apps:
+                target = close[0]
+        if target in sites:
+            webbrowser.open(sites[target])
+            return reply(f"Opening {target}.")
+        if target in apps:
             if not IS_WINDOWS:
                 return reply("Opening apps only works on Windows.")
-            target = apps[name]
-            subprocess.Popen(["cmd", "/c", "start", "", target], creationflags=NO_WINDOW)
-            return reply(f"Opening {name}.")
-        if re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$", name):
-            webbrowser.open("https://" + name)
-            return reply(f"Opening {name}.")
-        app = self.find_installed_app(name)
+            app_target = apps[target]
+            if self.launch_app_target(target, app_target):
+                return reply(f"Opening {target}.")
+
+        # 4. Direct web domain
+        if re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$", clean_name):
+            webbrowser.open("https://" + clean_name)
+            return reply(f"Opening {clean_name}.")
+
+        # 5. Installed app from app index
+        app = self.find_installed_app(clean_name) or self.find_installed_app(raw_name)
         if app and IS_WINDOWS:
             subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + app["id"]], creationflags=NO_WINDOW)
             return reply(f"Opening {app['name']}.")
-        if IS_WINDOWS and len(name) >= 3:  # maybe it's one of his files: "open my resume"
-            hits = self.search_files(name, limit=8)
+
+        # 6. Local file search
+        if IS_WINDOWS and len(clean_name) >= 3:
+            hits = self.search_files(clean_name, limit=8)
             if hits:
                 self.last_files = hits
                 if len(hits) == 1:
                     return self.open_path(hits[0])
-                return self.show_file_results(name, open_single=False)
-        return reply(f"I couldn't find an app, website or file called '{name}'. If it's a website, teach me with:  "
-                     f"add site {name} https://its-address\n(Say 'what can you open' to see everything I know.)",
-                     f"I couldn't find {name}. The way to teach me is on screen.", unknown=True)
+                return self.show_file_results(clean_name, open_single=False)
+
+        return reply(f"I couldn't find an app, website or file called '{raw_name}'.",
+                     f"I couldn't find {raw_name} on this laptop.", unknown=False)
+
+    def launch_app_target(self, name, target):
+        """Launch a configured app/protocol, then try its Windows AppsFolder entry."""
+        target = str(target or "").strip()
+        if not target or not IS_WINDOWS:
+            return False
+        is_protocol = bool(re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I) and
+                            not re.match(r"^[a-z]:[\\/]", target, re.I))
+        if is_protocol:
+            try:
+                os.startfile(target)
+                return True
+            except (OSError, AttributeError):
+                pass
+        else:
+            try:
+                subprocess.Popen([target], creationflags=NO_WINDOW)
+                return True
+            except OSError:
+                pass
+        app = self.find_installed_app(name)
+        if app:
+            try:
+                subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + app["id"]], creationflags=NO_WINDOW)
+                return True
+            except OSError:
+                pass
+        return False
 
     # ---------------- diary
     def diary_file(self, day):
@@ -3837,7 +4214,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             if not self.diary_mode:
                 return reply("Your diary isn't open. Say 'open my diary' to start.")
             self.diary_mode = False
-            user_name = os.environ.get("VEGA_USER_NAME", "")
+            user_name = get_user_name("")
             sleep_well = f" Sleep well, {user_name}." if user_name else " Sleep well."
             return reply(f"Saved in your diary for today.{sleep_well}" if datetime.now().hour >= 20
                          else "Saved in your diary for today.")

@@ -1,7 +1,7 @@
 """
 voice/friend_voice.py - ₹0 Neural Voice, Persona & Fluency Engine for Vega.
 Implements:
-1. Multi-voice Neural TTS via rany2/edge-tts with browser SpeechSynthesis fallback.
+1. Multi-voice Neural TTS via edge-tts with Windows SAPI as the offline fallback.
 2. Fast STT via Groq Whisper (whisper-large-v3-turbo) with Web Speech API fallback.
 3. Warm Friend (English/Telugu/Tenglish) vs Pro persona system prompts.
 4. Interview English Coach phrasing tips (excluded from spoken audio for natural flow).
@@ -60,6 +60,14 @@ VOICE_PRESETS = {
 }
 
 DEFAULT_VOICE_ID = "en-IN-NeerjaNeural"
+WINDOWS_SAPI_VOICE_ID = "windows-sapi"
+SUPPORTED_TTS_VOICES = {
+    DEFAULT_VOICE_ID,
+    "en-US-AriaNeural",
+    "en-US-JennyNeural",
+    "te-IN-ShrutiNeural",
+    WINDOWS_SAPI_VOICE_ID,
+}
 
 # Recent Spoken Replies Buffer (for Self-Echo Filtering)
 _RECENT_SPOKEN_REPLIES: List[Tuple[float, str]] = []
@@ -399,19 +407,76 @@ async def _synthesize_edge_tts(text: str, voice_id: str) -> bytes:
 
     # Force IPv4 TCPConnector to avoid Windows IPv6 connection timeouts to Microsoft Bing edge TTS
     connector = aiohttp.TCPConnector(family=socket.AF_INET)
-    communicate = edge_tts.Communicate(text, voice_id, connector=connector, connect_timeout=15)
-    audio_buffer = io.BytesIO()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            audio_buffer.write(chunk["data"])
-    return audio_buffer.getvalue()
+    try:
+        communicate = edge_tts.Communicate(text, voice_id, connector=connector, connect_timeout=8)
+        audio_buffer = io.BytesIO()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_buffer.write(chunk["data"])
+        return audio_buffer.getvalue()
+    finally:
+        if not connector.closed:
+            await connector.close()
+
+
+async def _synthesize_edge_tts_with_retry(text: str, voice_id: str) -> bytes:
+    """Bound each neural TTS attempt and retry one transient connection stall."""
+    import aiohttp
+
+    for attempt in range(2):
+        try:
+            return await asyncio.wait_for(_synthesize_edge_tts(text, voice_id), timeout=25)
+        except (asyncio.TimeoutError, TimeoutError, OSError, aiohttp.ClientConnectionError):
+            if attempt:
+                raise
+            await asyncio.sleep(0.35)
+    return b""
+
+
+def _synthesize_windows_sapi(text: str) -> bytes:
+    """Render a short offline WAV through Windows SAPI and return its audio bytes."""
+    import subprocess
+    import tempfile
+
+    if os.name != "nt":
+        raise RuntimeError("Windows SAPI is unavailable on this platform.")
+
+    fd, wav_path = tempfile.mkstemp(prefix="vega_voice_", suffix=".wav")
+    os.close(fd)
+    script = (
+        "Add-Type -AssemblyName System.Speech;"
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+        "$s.SetOutputToWaveFile($env:VEGA_WAV_PATH);"
+        "$s.Speak($env:VEGA_SAY);"
+        "$s.SetOutputToNull();"
+    )
+    env = dict(os.environ, VEGA_SAY=text[:3000], VEGA_WAV_PATH=wav_path)
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+            env=env, capture_output=True, timeout=35, creationflags=no_window,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError(detail[0][:160] if detail else f"SAPI exited with code {result.returncode}.")
+        with open(wav_path, "rb") as audio_file:
+            audio = audio_file.read()
+        if len(audio) <= 44 or not audio.startswith(b"RIFF") or audio[8:12] != b"WAVE":
+            raise RuntimeError("Windows SAPI returned an invalid WAV file.")
+        return audio
+    finally:
+        try:
+            os.remove(wav_path)
+        except OSError:
+            pass
 
 
 def synthesize_speech(text: str, voice_name: str = DEFAULT_VOICE_ID, persona_mode: str = "friend") -> Dict[str, Any]:
     """
     Synthesizes clean speech via edge-tts.
-    If edge-tts is unavailable, encounters a connection error, or offline mode is active,
-    returns a clean fallback flag so frontend speaks seamlessly via browser SpeechSynthesis.
+    Use Windows SAPI when explicitly selected or when the machine is offline. Browser speech
+    is allowed only when offline SAPI itself cannot render audio.
     """
     clean_text = extract_speech_text(text)
     if not clean_text:
@@ -419,8 +484,6 @@ def synthesize_speech(text: str, voice_name: str = DEFAULT_VOICE_ID, persona_mod
 
     # Resolve voice ID from preset or use directly
     voice_id = voice_name
-    if voice_name in (DEFAULT_VOICE_ID, "en-IN-NeerjaExpressiveNeural") and persona_mode == "pro":
-        voice_id = "en-GB-RyanNeural"
     for key, p in VOICE_PRESETS.items():
         if voice_name == key or voice_name == p["id"]:
             voice_id = p["id"]
@@ -442,6 +505,8 @@ def synthesize_speech(text: str, voice_name: str = DEFAULT_VOICE_ID, persona_mod
         return {
             "ok": True,
             "fallback": True,
+            "offline_voice": True,
+            "browser_fallback_allowed": True,
             "use_browser_tts": True,
             "text": clean_text,
             "voice": voice_id,
@@ -449,28 +514,57 @@ def synthesize_speech(text: str, voice_name: str = DEFAULT_VOICE_ID, persona_mod
             "notice": "CI Mode hermetic speech fallback.",
         }
 
-    try:
-        from llm.engine import is_offline_or_low_data
-        restricted, net_mode = is_offline_or_low_data()
-        if restricted:
-            return {
-                "ok": True,
-                "fallback": True,
-                "use_browser_tts": True,
-                "text": clean_text,
-                "voice": voice_id,
-                "lang": lang_tag,
-                "notice": f"Edge-TTS skipped ({net_mode} active). Falling back to browser SpeechSynthesis.",
-            }
-    except Exception:
-        pass
+    def network_available(force=False):
+        try:
+            from llm.engine import check_internet_connectivity
+            return bool(check_internet_connectivity(force=force))
+        except Exception:
+            return True
+
+    online = network_available()
+
+    def sapi_audio():
+        audio = _synthesize_windows_sapi(clean_text)
+        return {
+            "ok": True,
+            "audio_base64": base64.b64encode(audio).decode("ascii"),
+            "format": "audio/wav",
+            "voice": "Windows SAPI",
+            "sapi": True,
+            "offline_voice": True,
+            "text": clean_text,
+            "lang": lang_tag,
+            "use_browser_tts": False,
+        }
+
+    def offline_fallback(notice):
+        try:
+            return sapi_audio()
+        except Exception as exc:
+            logger.warning("Windows SAPI fallback failed (%s)", type(exc).__name__)
+            return {"ok": False, "offline_voice": True, "browser_fallback_allowed": True,
+                    "use_browser_tts": True, "text": clean_text, "voice": voice_id,
+                    "lang": lang_tag, "error": notice, "notice": notice}
+
+    if voice_id == WINDOWS_SAPI_VOICE_ID:
+        try:
+            return sapi_audio()
+        except Exception as exc:
+            logger.warning("Windows SAPI synthesis failed (%s)", type(exc).__name__)
+            offline = not network_available(force=True)
+            return {"ok": False, "offline_voice": offline, "browser_fallback_allowed": offline,
+                    "use_browser_tts": False, "text": clean_text, "voice": voice_id,
+                    "lang": lang_tag, "error": "Windows SAPI could not render audio."}
+
+    if not online:
+        return offline_fallback("No network connection. Using Offline Voice.")
 
     try:
         # Attempt Edge-TTS synthesis in a separate event loop
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            audio_bytes = loop.run_until_complete(_synthesize_edge_tts(clean_text, voice_id))
+            audio_bytes = loop.run_until_complete(_synthesize_edge_tts_with_retry(clean_text, voice_id))
         finally:
             try:
                 loop.close()
@@ -491,18 +585,18 @@ def synthesize_speech(text: str, voice_name: str = DEFAULT_VOICE_ID, persona_mod
         else:
             raise ValueError("Edge-TTS returned empty audio stream.")
     except Exception as exc:
-        logger.exception("Edge-TTS synthesis failed for voice %s", voice_id)
+        logger.warning("Edge-TTS synthesis failed for %s (%s)", voice_id, type(exc).__name__)
         notice = sanitize_tts_notice(str(exc))
-        return {
-            "ok": True,
-            "fallback": True,
-            "use_browser_tts": True,
-            "text": clean_text,
-            "voice": voice_id,
-            "lang": lang_tag,
-            "error": notice,
-            "notice": notice,
-        }
+        try:
+            from llm.engine import check_internet_connectivity
+            offline = not check_internet_connectivity(force=True)
+        except Exception:
+            offline = False
+        if offline:
+            return offline_fallback("No network connection. Using Offline Voice.")
+        return {"ok": False, "offline_voice": False, "browser_fallback_allowed": False, "use_browser_tts": False,
+                "text": clean_text, "voice": voice_id, "lang": lang_tag,
+                "error": notice, "notice": notice}
 
 
 def sanitize_tts_notice(error: str) -> str:
@@ -515,13 +609,41 @@ def sanitize_tts_notice(error: str) -> str:
     )
     status_code = next((code for code in match.groups() if code), None) if match else None
     if status_code == "403" or "403" in err_str:
-        return "Edge-TTS unavailable (HTTP 403 — please verify Windows system date & time sync). Using browser voice."
+        return "Edge-TTS unavailable (HTTP 403 — please verify Windows system date & time sync)."
     if status_code:
-        return f"Edge-TTS unavailable (HTTP {status_code}). Using browser voice."
-    return "Edge-TTS unavailable. Using browser voice."
+        return f"Edge-TTS unavailable (HTTP {status_code})."
+    return "Edge-TTS unavailable."
 
 
-def transcribe_audio_groq(audio_bytes: bytes, filename: str = "audio.webm") -> Dict[str, Any]:
+def _audio_quality(audio_bytes: bytes) -> Tuple[float, float]:
+    """Return duration and normalized RMS for a short uploaded audio clip."""
+    import av
+    import numpy as np
+
+    sample_count = 0
+    rate = 0
+    energy = 0.0
+    with av.open(io.BytesIO(audio_bytes)) as container:
+        stream = next((item for item in container.streams if item.type == "audio"), None)
+        if stream is None:
+            return 0.0, 0.0
+        for frame in container.decode(stream):
+            rate = int(getattr(frame, "sample_rate", 0) or getattr(stream, "rate", 0) or rate or 48000)
+            samples = frame.to_ndarray()
+            if np.issubdtype(samples.dtype, np.integer):
+                limits = np.iinfo(samples.dtype)
+                values = samples.astype(np.float64) / (max(abs(limits.min), limits.max) + 1.0)
+            else:
+                values = samples.astype(np.float64)
+            energy += float(np.square(values).sum())
+            sample_count += int(values.size)
+    channels = max(1, int(getattr(stream, "channels", 1) or 1))
+    duration = (sample_count / channels) / rate if rate else 0.0
+    rms = (energy / sample_count) ** 0.5 if sample_count else 0.0
+    return duration, rms
+
+
+def transcribe_audio_groq(audio_bytes: bytes, filename: str = "audio.webm", language: str = "en") -> Dict[str, Any]:
     """
     Transcribes microphone audio via Groq Whisper (whisper-large-v3-turbo).
     Gracefully falls back to browser SpeechRecognition if offline, unconfigured, or failing.
@@ -537,6 +659,16 @@ def transcribe_audio_groq(audio_bytes: bytes, filename: str = "audio.webm") -> D
 
     if not audio_bytes or len(audio_bytes) < 100:
         return {"ok": False, "fallback_to_browser": True, "error": "Empty audio payload"}
+
+    try:
+        duration, rms = _audio_quality(audio_bytes)
+    except Exception as exc:
+        return {"ok": False, "hallucination_filtered": True,
+                "error": f"Audio decode failed ({type(exc).__name__})."}
+    if duration < 0.35:
+        return {"ok": False, "hallucination_filtered": True, "error": "Audio clip was too short to contain speech."}
+    if rms < 0.0025:
+        return {"ok": False, "hallucination_filtered": True, "error": "Audio clip was silent or too quiet."}
 
     try:
         from llm.engine import is_offline_or_low_data
@@ -565,40 +697,56 @@ def transcribe_audio_groq(audio_bytes: bytes, filename: str = "audio.webm") -> D
 
         files = {"file": (filename, audio_bytes, "audio/webm")}
         data = {
-            "model": "whisper-large-v3-turbo",
             "response_format": "json",
             "temperature": "0.0",
+            "language": "te" if language == "te" else "en",
         }
 
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.post(url, headers=headers, files=files, data=data)
-            if resp.status_code == 200:
-                result = resp.json()
-                text = (result.get("text") or "").strip()
-                if is_silence_hallucination(text):
+        models = ("whisper-large-v3-turbo", "whisper-large-v3")
+        timeout = httpx.Timeout(10.0, connect=4.0)
+        last_error = "Groq Whisper did not return a response."
+        with httpx.Client(timeout=timeout) as client:
+            for index, model_id in enumerate(models):
+                data["model"] = model_id
+                try:
+                    resp = client.post(url, headers=headers, files=files, data=data)
+                except httpx.TimeoutException:
+                    last_error = f"Groq Whisper timed out on {model_id}."
+                    if index == 0:
+                        continue
+                    break
+                except httpx.HTTPError as exc:
+                    last_error = f"Groq Whisper connection error ({type(exc).__name__})."
+                    break
+
+                if resp.status_code == 200:
+                    result = resp.json()
+                    text = (result.get("text") or "").strip()
+                    if is_silence_hallucination(text):
+                        return {
+                            "ok": False,
+                            "hallucination_filtered": True,
+                            "error": f"Silence/script hallucination filtered ('{text[:30]}').",
+                        }
+                    if is_self_echo(text):
+                        return {
+                            "ok": False,
+                            "self_echo_filtered": True,
+                            "error": "Self-echo filtered.",
+                        }
                     return {
-                        "ok": False,
-                        "hallucination_filtered": True,
-                        "error": f"Silence/script hallucination filtered ('{text[:30]}').",
+                        "ok": True,
+                        "text": text,
+                        "language": result.get("language", "auto"),
+                        "provider": "groq_whisper",
+                        "model": model_id,
                     }
-                if is_self_echo(text):
-                    return {
-                        "ok": False,
-                        "self_echo_filtered": True,
-                        "error": "Self-echo filtered.",
-                    }
-                return {
-                    "ok": True,
-                    "text": text,
-                    "language": result.get("language", "auto"),
-                    "provider": "groq_whisper",
-                }
-            else:
-                return {
-                    "ok": False,
-                    "fallback_to_browser": True,
-                    "error": f"Groq Whisper HTTP {resp.status_code}: {resp.text[:120]}",
-                }
+
+                last_error = f"Groq Whisper HTTP {resp.status_code} on {model_id}."
+                if index == 0 and resp.status_code in (404, 429, 502, 503, 504):
+                    continue
+                break
+        return {"ok": False, "fallback_to_browser": True, "error": last_error}
     except Exception as exc:
         return {
             "ok": False,

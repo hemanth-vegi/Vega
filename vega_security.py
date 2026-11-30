@@ -2,7 +2,8 @@
 Vega's locks: a PIN for the app window, and a voiceprint so she only obeys your voice.
 
 PIN:   stored as a salted hash (never the PIN itself) in security.json.
-Voice: your voiceprint (a list of numbers, not a recording) is stored in voiceprint.npy.
+Voice: your voiceprint (a list of numbers, not a recording) is stored in local_data/voiceprint.npy,
+with a backward-compatible read of a legacy root copy.
        Uses the free SpeechBrain ECAPA speaker model, running on your laptop's CPU.
 
 Honest limits: the voice check stops Vega reacting to other people talking nearby,
@@ -26,7 +27,7 @@ import threading
 
 import numpy as np
 
-from vega_core import here, read_json, write_json
+from vega_core import here, personal_data_path, read_json, write_json
 
 MODEL_SOURCE = "speechbrain/spkrec-ecapa-voxceleb"
 VOICE_PACKAGES = ["speechbrain", "torch", "torchaudio"]
@@ -105,7 +106,7 @@ def set_lock_on_start(val: bool):
 # ---------------------------------------------------------------- voice
 
 def has_voiceprint():
-    return os.path.exists(here("voiceprint.npy"))
+    return os.path.exists(personal_data_path("voiceprint.npy"))
 
 
 def voice_packages_missing():
@@ -158,7 +159,7 @@ def set_thresholds(command_level, unlock_level):
 
 
 def voice_unlock_ready():
-    return os.path.exists(here("voiceprint.npy")) and not voice_packages_missing() and security().get("voice_unlock", True)
+    return has_voiceprint() and not voice_packages_missing() and security().get("voice_unlock", True)
 
 
 class VoiceID:
@@ -215,17 +216,20 @@ class VoiceID:
         samples = np.asarray(samples, dtype=np.float32)[-40:]  # keep the newest 40 samples
         v = samples.mean(axis=0)
         v = v / (np.linalg.norm(v) + 1e-9)
-        np.save(here("voiceprint_samples.npy"), samples)
-        np.save(here("voiceprint.npy"), v)
+        samples_path = personal_data_path("voiceprint_samples.npy", for_write=True)
+        voiceprint_path = personal_data_path("voiceprint.npy", for_write=True)
+        os.makedirs(os.path.dirname(samples_path), exist_ok=True)
+        np.save(samples_path, samples)
+        np.save(voiceprint_path, v)
         return v
 
     @staticmethod
     def _samples():
         try:
-            return list(np.load(here("voiceprint_samples.npy")))
+            return list(np.load(personal_data_path("voiceprint_samples.npy")))
         except (OSError, ValueError):
             try:
-                return [np.load(here("voiceprint.npy"))]
+                return [np.load(personal_data_path("voiceprint.npy"))]
             except (OSError, ValueError):
                 return []
 
@@ -254,17 +258,18 @@ class VoiceID:
 
     def score(self, audio):
         """Similarity to your voiceprint: about 0.5-0.8 for you, below 0.3 for others."""
-        ref = np.load(here("voiceprint.npy"))
+        ref = np.load(personal_data_path("voiceprint.npy"))
         return float(np.dot(self.embed(audio), ref))
 
     @staticmethod
     def has_voiceprint():
-        return os.path.exists(here("voiceprint.npy"))
+        return os.path.exists(personal_data_path("voiceprint.npy"))
 
     @staticmethod
     def delete_voiceprint():
         for f in ("voiceprint.npy", "voiceprint_samples.npy"):
-            try:
-                os.remove(here(f))
-            except OSError:
-                pass
+            for path in (personal_data_path(f, for_write=True), here(f)):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass

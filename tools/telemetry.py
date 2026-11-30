@@ -28,8 +28,8 @@ _CACHED_VITALS: Dict[str, Any] = {
         "vram_free_mb": 4096,
     },
     "model": {
-        "name": "qwen2.5:3b",
-        "status": "ONLINE",
+        "name": "Groq" if os.environ.get("GROQ_API_KEY") else ("Gemini" if os.environ.get("GEMINI_API_KEY") else "Cloud"),
+        "status": "UNLOADED",
         "vram_mb": 0,
         "tok_per_sec": 0.0,
         "available_models": [],
@@ -110,6 +110,28 @@ def record_streaming_metric(tok_per_sec: float, is_generating: bool = True):
         _LAST_TOK_SPEED = round(tok_per_sec, 1)
 
 
+def get_active_cloud_provider_name() -> str:
+    """Returns the highest priority configured cloud provider for Auto mode."""
+    if os.environ.get("GROQ_API_KEY"):
+        return "Groq"
+    nv_key = os.environ.get("NVIDIA_API_KEY", "")
+    if nv_key and nv_key.startswith("nvapi-"):
+        return "NVIDIA"
+    if os.environ.get("COHERE_API_KEY"):
+        return "Cohere"
+    cf_acc = os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+    cf_key = os.environ.get("CLOUDFLARE_API_KEY") or os.environ.get("CLOUDFLARE_API_TOKEN")
+    if cf_acc and cf_key:
+        return "Cloudflare"
+    if os.environ.get("ZAI_API_KEY") or os.environ.get("GLM_API_KEY"):
+        return "Z.ai"
+    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+        return "Gemini"
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return "OpenRouter"
+    return "Cloud"
+
+
 def _poll_hardware_and_model():
     """Single synchronous telemetry collection step run exclusively in the background thread."""
     global _LAST_TOK_SPEED
@@ -164,8 +186,9 @@ def _poll_hardware_and_model():
             })
 
     # 4. Ollama Model & Health
-    model_name = "qwen2.5:3b"
-    model_status = "ONLINE"
+    cloud_fallback = get_active_cloud_provider_name()
+    model_name = cloud_fallback
+    model_status = "UNLOADED"
     model_vram_mb = 0
     available_models = []
 
@@ -177,10 +200,17 @@ def _poll_hardware_and_model():
             active_list = ps_data.get("models", [])
             if active_list:
                 first = active_list[0]
-                model_name = first.get("name") or first.get("model") or model_name
                 size_vram = first.get("size_vram", 0)
                 if size_vram > 0:
+                    model_name = first.get("name") or first.get("model") or "qwen2.5:3b"
+                    model_status = "ONLINE"
                     model_vram_mb = round(size_vram / (1024 * 1024))
+                else:
+                    model_status = "UNLOADED"
+                    model_name = cloud_fallback
+            else:
+                model_status = "UNLOADED"
+                model_name = cloud_fallback
 
         # Check tags list via /api/tags
         req_tags = urllib.request.Request("http://127.0.0.1:11434/api/tags", headers={"User-Agent": "Vega/2.1"})
@@ -189,9 +219,9 @@ def _poll_hardware_and_model():
             available_models = [m["name"] for m in tags_data.get("models", []) if "name" in m]
 
     except Exception:
-        # Check if Gemini key is present if Ollama is unreachable
-        if os.environ.get("GEMINI_API_KEY"):
-            model_name = "Gemini Flash"
+        # Check if any cloud key is present if Ollama is unreachable
+        if cloud_fallback != "Cloud":
+            model_name = cloud_fallback
             model_status = "ONLINE"
         else:
             model_status = "OFFLINE"

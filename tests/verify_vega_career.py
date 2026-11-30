@@ -19,6 +19,65 @@ from typing import Tuple
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
+CURRENT_FRONTEND_ASSET_VERSION = "2.7.5"
+
+
+def validate_hybrid_model_selector(index_html: str) -> Tuple[bool, str]:
+    """Check the base provider options in the synced brain selector markup."""
+    selector = re.search(
+        r'<select\b(?=[^>]*\bid=["\']hybrid-model-select["\'])'
+        r'(?=[^>]*\bname=["\']hybrid-model-select["\'])[^>]*>(.*?)</select>',
+        index_html,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not selector:
+        return False, "web/index.html missing the named #hybrid-model-select brain/mode selector"
+
+    options = set(re.findall(
+        r'<option\b[^>]*\bvalue=["\']([^"\']+)["\']',
+        selector.group(1),
+        re.IGNORECASE,
+    ))
+    required_options = {
+        "auto", "gemini-cloud", "groq-cloud", "nvidia-cloud",
+        "openrouter-cloud", "ollama-local",
+    }
+    if not required_options.issubset(options):
+        return False, f"#hybrid-model-select missing options: {sorted(required_options - options)}"
+    return True, "synced Auto/Gemini/Groq/NVIDIA/OpenRouter/Ollama selector verified"
+
+
+def validate_frontend_asset_cache_busters(index_html: str) -> Tuple[bool, str]:
+    """Require one current cache version across local app CSS and JavaScript tags."""
+    assets = []
+    for tag in re.findall(r'<(?:script|link)\b[^>]*>', index_html, re.IGNORECASE):
+        source = re.search(r'\b(?:src|href)\s*=\s*["\']([^"\']+)["\']', tag, re.IGNORECASE)
+        if not source:
+            continue
+        asset_url = source.group(1)
+        if re.match(r'^(?:[a-z][a-z0-9+.-]*:)?//', asset_url, re.IGNORECASE) or asset_url.lower().startswith(("data:", "blob:")):
+            continue
+        asset_name = asset_url.split("?", 1)[0].split("#", 1)[0].rsplit("/", 1)[-1]
+        is_local_js = tag.lower().startswith("<script") and asset_name.lower().endswith(".js")
+        if asset_name not in {"style.css", "hud.css"} and not is_local_js:
+            continue
+        version = re.search(r'(?:\?|&)v=([^&#]+)', asset_url)
+        if not version:
+            return False, f"Local frontend asset {asset_name} is missing its ?v= cache version"
+        assets.append((asset_name, version.group(1)))
+
+    names = {name for name, _ in assets}
+    required = {"style.css", "hud.css", "hud.js"}
+    if not required.issubset(names):
+        return False, f"web/index.html missing versioned frontend assets: {sorted(required - names)}"
+
+    versions = {version for _, version in assets}
+    if versions != {CURRENT_FRONTEND_ASSET_VERSION}:
+        return False, (
+            f"Local frontend assets must all use ?v={CURRENT_FRONTEND_ASSET_VERSION}; "
+            f"found versions {sorted(versions)}"
+        )
+    return True, f"all {len(assets)} local frontend CSS/JavaScript tags use ?v={CURRENT_FRONTEND_ASSET_VERSION}"
 
 
 def run_phase_0_tests() -> Tuple[bool, str]:
@@ -338,11 +397,12 @@ def run_smart_router_tests() -> Tuple[bool, str]:
         if not res_live.get("provider") or not res_live.get("model"):
             return False, f"Router response missing provider/model: {res_live}"
 
-        # 4. Verify UI badge & dropdown markup
+        # 4. Verify UI badge & consolidated brain/mode selector markup
         with open(os.path.join(PROJECT_ROOT, "web", "index.html"), "r", encoding="utf-8") as f:
             html = f.read()
-        if 'value="auto"' not in html or 'value="nvidia"' not in html or 'value="openrouter"' not in html:
-            return False, "web/index.html missing updated 5-brain dropdown options"
+        selector_ok, selector_message = validate_hybrid_model_selector(html)
+        if not selector_ok:
+            return False, selector_message
 
         with open(os.path.join(PROJECT_ROOT, "web", "style.css"), "r", encoding="utf-8") as f:
             css = f.read()
@@ -818,21 +878,26 @@ def run_phase_4_upgrade_tests() -> Tuple[bool, str]:
         if "actions/checkout@v7" not in ci_content or "VEGA_CI_MODE" not in ci_content or "ruff check ." not in ci_content:
             return False, "ci.yml missing actions/checkout@v7, VEGA_CI_MODE, or ruff check"
 
-        # 7. UI Controls & Styling
+        # 7. Consolidated Brain/Mode Selector & Styling
         with open(os.path.join(PROJECT_ROOT, "web", "index.html"), "r", encoding="utf-8") as f:
             html = f.read()
-        if "network-mode-select" not in html or "popover-network-mode" not in html:
-            return False, "web/index.html missing network mode selectors"
+        selector_ok, selector_message = validate_hybrid_model_selector(html)
+        if not selector_ok:
+            return False, selector_message
 
         with open(os.path.join(PROJECT_ROOT, "web", "style.css"), "r", encoding="utf-8") as f:
             css = f.read()
-        if ".network-mode-dropdown" not in css:
-            return False, "web/style.css missing .network-mode-dropdown"
+        if ".hybrid-model-dropdown" not in css:
+            return False, "web/style.css missing .hybrid-model-dropdown"
 
         with open(os.path.join(PROJECT_ROOT, "web", "app.js"), "r", encoding="utf-8") as f:
             app_js = f.read()
-        if "loadNetworkMode" not in app_js or "updateNetworkMode" not in app_js:
-            return False, "web/app.js missing loadNetworkMode/updateNetworkMode"
+        if (
+            'getElementById("hybrid-model-select")' not in app_js
+            or 'select.addEventListener("change", handleBrainSelectChange)' not in app_js
+            or "syncHybridModelSelect(model)" not in app_js
+        ):
+            return False, "web/app.js missing the consolidated brain selector change handler"
 
         # 8. Hermetic CI Mode Call
         os.environ["VEGA_CI_MODE"] = "1"
@@ -879,11 +944,15 @@ def run_phase_10_upgrade_tests() -> Tuple[bool, str]:
         if "Professional AI" not in pro_prompt or "Interview phrasing tip:" in pro_prompt:
             return False, f"Pro persona prompt invalid: {pro_prompt[:100]}"
 
-        # Persona storage roundtrip
-        set_persona_mode("friend", True)
-        curr_mode, curr_coach = get_persona_mode()
-        if curr_mode != "friend" or not curr_coach:
-            return False, f"Persona mode roundtrip failed: mode={curr_mode}, coach={curr_coach}"
+        # Persona storage roundtrip without leaving the user's saved setting changed.
+        original_mode, original_coach = get_persona_mode()
+        try:
+            set_persona_mode("friend", True)
+            curr_mode, curr_coach = get_persona_mode()
+            if curr_mode != "friend" or not curr_coach:
+                return False, f"Persona mode roundtrip failed: mode={curr_mode}, coach={curr_coach}"
+        finally:
+            set_persona_mode(original_mode, original_coach)
 
         # 2. Extract speech text (stripping coaching tip from TTS)
         full_text = "Good job on completing the task mama!\n\n**Interview phrasing tip:** In formal interviews, consider stating 'I successfully implemented the module.'"
@@ -949,13 +1018,27 @@ def run_phase_10_upgrade_tests() -> Tuple[bool, str]:
         # 7. Frontend Template & Script Audit
         with open(os.path.join(PROJECT_ROOT, "web", "index.html"), "r", encoding="utf-8") as f:
             html = f.read()
-        for elem_id in ["hud-state-badge", "hud-interrupt-btn", "hud-side-strip", "hud-quick-pills", "hud-text-input"]:
+        for elem_id in [
+            "hud-state-badge",
+            "hud-interrupt-compact-btn",
+            "hud-bottom-stop-btn",
+            "hud-side-strip",
+            "hud-quick-pills",
+            "hud-text-input",
+        ]:
             if elem_id not in html:
                 return False, f"web/index.html missing HUD element: {elem_id}"
 
         with open(os.path.join(PROJECT_ROOT, "web", "hud.css"), "r", encoding="utf-8") as f:
             css = f.read()
-        for style_cls in ["hud-state-badge", "hud-interrupt-btn", "hud-quick-pills", "hud-input-bar", "ambient-pulse"]:
+        for style_cls in [
+            "hud-state-badge",
+            "compact-hud-btn",
+            "hud-input-btn",
+            "hud-quick-pills",
+            "hud-input-bar",
+            "ambient-pulse",
+        ]:
             if style_cls not in css:
                 return False, f"web/hud.css missing style class: {style_cls}"
 
@@ -1095,7 +1178,7 @@ def run_phase_11_unified_master_tests() -> Tuple[bool, str]:
 def run_phase_12_voice_loop_and_interview_tests() -> Tuple[bool, str]:
     """
     Verifies Phase 12: Kill Voice Feedback Loop, Edge-TTS Fix, Friend Tone & Mock Interview.
-    1. Multilingual silence & script hallucination filter: rejects 'Gracias.', 'ë¨¼ì € ë§í•´', 'Thank you.', etc.
+    1. Multilingual silence & script hallucination filter: rejects 'Gracias.', '먼저 말해', 'Thank you.', etc.
     2. Self-echo detection: register spoken reply and verify echoed transcript is dropped.
     3. Natural friend persona: verified free of spammy 'bro' and focused on DevOps/Cloud/Linux/Docker/Python.
     4. Project hygiene: zero 'Photon Bladers' or 'Unity' mentions in core/interviewer modules.
@@ -1118,18 +1201,18 @@ def run_phase_12_voice_loop_and_interview_tests() -> Tuple[bool, str]:
             set_sleep_state,
             sanitize_tts_notice,
         )
-        for rejected_phrase in ["Gracias.", "ë¨¼ì € ë§í•´", "Thank you.", "de vega que se les muro", "De nada.", "bye.", "you", "...", "subtitles by"]:
+        for rejected_phrase in ["Gracias.", "먼저 말해", "Thank you.", "de vega que se les muro", "De nada.", "bye.", "you", "...", "subtitles by"]:
             if not is_silence_hallucination(rejected_phrase):
                 return False, f"is_silence_hallucination failed to reject: '{rejected_phrase}'"
 
         # Verify allowed English and Telugu phrases pass
-        for allowed in ["Explain my Kubernetes deployment", "Baagunnava mama", "à°¹à°²à±‹ à°µà±‡à°—à°¾ à°Žà°²à°¾ à°‰à°¨à±à°¨à°¾à°µà±", "Check docker container status"]:
+        for allowed in ["Explain my Kubernetes deployment", "Baagunnava mama", "హలో వేగా ఎలా ఉన్నావు", "Check docker container status"]:
             if is_silence_hallucination(allowed):
                 return False, f"is_silence_hallucination falsely rejected legitimate query: '{allowed}'"
 
         # Verify vega_voice drop_filler filters hallucinations
         from vega_voice import drop_filler
-        for h in ["Gracias.", "ë¨¼ì € ë§í•´", "Thank you.", "de vega que se les muro", "de nada"]:
+        for h in ["Gracias.", "먼저 말해", "Thank you.", "de vega que se les muro", "de nada"]:
             if drop_filler(h) != "":
                 return False, f"vega_voice.drop_filler failed to drop hallucination '{h}'"
 
@@ -1173,8 +1256,8 @@ def run_phase_12_voice_loop_and_interview_tests() -> Tuple[bool, str]:
         )
         if "TrustedClientToken" in safe_notice or "Sec-MS-GEC" in safe_notice or "https://" in safe_notice:
             return False, f"TTS notice leaked Edge-TTS request details: {safe_notice}"
-        if "HTTP 403" not in safe_notice or "browser voice" not in safe_notice:
-            return False, f"TTS 403 notice was not concise and actionable: {safe_notice}"
+        if "HTTP 403" not in safe_notice or "browser voice" in safe_notice.lower():
+            return False, f"TTS 403 notice was not concise or implied online browser fallback: {safe_notice}"
 
         # 3. Persona prompt tuning & stable voices
         friend_prompt = build_persona_instruction("friend", english_coach=True)
@@ -2070,8 +2153,8 @@ def run_phase_17_resume_cobuilder_tests() -> Tuple[bool, str]:
             doc.close()
 
             # Factual and visual checks
-            if "â€¢" not in page_text and chr(149) not in page_text:
-                return False, "Generated PDF missing bullet markers ('â€¢' / chr(149))"
+            if "•" not in page_text and "â€¢" not in page_text and chr(149) not in page_text:
+                return False, "Generated PDF missing bullet markers ('•' / 'â€¢' / chr(149))"
             if not re.search(r"Academic Standing:\s*CGPA\s*(?:8\.0|7\.13|[0-9.]+)/10", page_text):
                 return False, f"Generated PDF missing formatted CGPA: {page_text[:300]}"
             if "low-latency networked applications" in page_text.lower():
@@ -2137,34 +2220,32 @@ def run_phase_17_resume_cobuilder_tests() -> Tuple[bool, str]:
                 c.close()
             except Exception:
                 pass
-            # Purge any residual test chats or sessions with Acme Cloud or Fresh Cloud
-            try:
-                from storage.db import get_db
-                with get_db() as c:
-                    c.execute("DELETE FROM chats WHERE title LIKE '%Acme Cloud%' OR title LIKE '%Fresh Cloud%'")
-                    c.execute("DELETE FROM messages WHERE chat_id NOT IN (SELECT id FROM chats)")
-            except Exception:
-                pass
-            try:
-                from career.resume_session import get_db_connection
-                c = get_db_connection()
-                c.execute("DELETE FROM resume_sessions WHERE company LIKE '%Acme%' OR company LIKE '%Fresh%'")
-                c.commit()
-                c.close()
-            except Exception:
-                pass
-
-        # 3c. Explicit verification: ensure 0 test chats remain in vega.db
+        # 3c. Explicit verification: ensure only this run's generated records were cleaned up.
         try:
             from storage.db import get_db
             with get_db() as c:
                 cur = c.cursor()
                 cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='chats'")
-                if cur.fetchone():
-                    cur.execute("SELECT id, title FROM chats WHERE title LIKE '%Acme Cloud%' OR title LIKE '%Fresh Cloud%'")
+                if cur.fetchone() and test_chat_ids:
+                    placeholders = ",".join("?" for _ in test_chat_ids)
+                    cur.execute(f"SELECT id, title FROM chats WHERE id IN ({placeholders})", tuple(test_chat_ids))
                     leftover_chats = cur.fetchall()
                     if leftover_chats:
-                        return False, f"Phase 17 leaked test chats into vega.db: {leftover_chats}"
+                        return False, f"Phase 17 leaked generated test chats into vega.db: {leftover_chats}"
+
+            if test_session_ids:
+                from career.resume_session import get_db_connection
+                c = get_db_connection()
+                try:
+                    placeholders = ",".join("?" for _ in test_session_ids)
+                    leftover_sessions = c.execute(
+                        f"SELECT session_id FROM resume_sessions WHERE session_id IN ({placeholders})",
+                        tuple(test_session_ids),
+                    ).fetchall()
+                finally:
+                    c.close()
+                if leftover_sessions:
+                    return False, f"Phase 17 leaked generated test sessions: {leftover_sessions}"
         except Exception:
             pass
 
@@ -2194,13 +2275,9 @@ def run_phase_17_resume_cobuilder_tests() -> Tuple[bool, str]:
         if "resume-draft-close-btn" not in index_html:
             return False, "web/index.html missing #resume-draft-close-btn"
 
-        # Assert zero legacy asset queries remaining (all bumped to ?v=2.7.0)
-        if any(f"?v=2.2.{k}" in index_html for k in range(5, 11)):
-            return False, "web/index.html still contains legacy asset queries (expected ?v=2.7.0)"
-        if any(f"?v={v}" in index_html for v in ["2.3.0", "2.4.0", "2.5.0", "2.5.2", "2.6.1"]):
-            return False, "web/index.html still contains legacy asset queries (expected ?v=2.7.0)"
-        if "?v=2.7.0" not in index_html:
-            return False, "web/index.html missing ?v=2.7.0 asset queries"
+        assets_ok, assets_message = validate_frontend_asset_cache_busters(index_html)
+        if not assets_ok:
+            return False, assets_message
 
         # Check settings lock_on_start toggle endpoint
         from vega_security import lock_on_start, set_lock_on_start
@@ -2372,7 +2449,7 @@ def run_phase_18_production_handover_tests() -> Tuple[bool, str]:
         # 4. OAuth Setup Guide CSS Inline Formatting Check
         with open(os.path.join(PROJECT_ROOT, "web", "style.css"), "r", encoding="utf-8") as f:
             style_css = f.read()
-        if ".step-body > strong" not in style_css or ".step-body p strong" not in style_css:
+        if not re.search(r"\.step-body\s*>\s*strong", style_css) or ".step-body p strong" not in style_css:
             return False, "web/style.css missing .step-body > strong or inline .step-body p strong rule"
 
         # 5. Full Frontend-Backend Route Parity Test
@@ -2535,8 +2612,9 @@ def run_phase_19_strict_intern_fresher_and_location_tests() -> Tuple[bool, str]:
             return False, "web/index.html missing #career-worldwide-remote-toggle button"
         if 'id="count-fresher"' not in index_html or 'id="count-internships"' not in index_html:
             return False, "web/index.html missing live badge count containers on filter pills"
-        if "?v=2.7.0" not in index_html:
-            return False, "web/index.html missing ?v=2.7.0 asset queries"
+        assets_ok, assets_message = validate_frontend_asset_cache_busters(index_html)
+        if not assets_ok:
+            return False, assets_message
 
         # 4. Check web/style.css styling
         with open(os.path.join(PROJECT_ROOT, "web", "style.css"), "r", encoding="utf-8") as f:
@@ -2585,6 +2663,8 @@ def run_phase_20_vision_routing_image_memory_and_pdf_tests() -> Tuple[bool, str]
         # 2. Verify Command / Intent Bypass in vega_core
         from vega_core import Vega
         test_vega = Vega()
+        # Keep this vision-routing fixture independent of the user's saved model preference.
+        test_vega.cfg["chat_model"] = "auto"
         out_bypass = test_vega.handle("Can you solve this math problem?", images=[sample_img])
         reply_text = (out_bypass.get("text") or "").lower()
         if "can't do that yet" in reply_text or "want me to learn it" in reply_text:
@@ -2707,7 +2787,8 @@ def run_phase_21_focus_orb_voice_and_packaging_tests() -> Tuple[bool, str]:
             if sel not in hud_css:
                 return False, f"web/hud.css missing rule hiding {sel} under focus-orb-active"
 
-        if "max-height: calc(100vh - 64px)" not in hud_css:
+        hud_active_rule = re.search(r"#hud-view\.active\s*\{([^}]*)\}", hud_css, re.DOTALL)
+        if not hud_active_rule or "max-height: calc(100vh - 64px)" not in hud_active_rule.group(1):
             return False, "web/hud.css missing #hud-view.active max-height: calc(100vh - 64px) constraint"
 
         # 2. UI Label Accuracy & Asset Version Guard
@@ -2717,11 +2798,9 @@ def run_phase_21_focus_orb_voice_and_packaging_tests() -> Tuple[bool, str]:
         if "Interview Coach" in index_html:
             return False, "web/index.html still contains mislabelled 'Interview Coach' (must be 'English Coach')"
 
-        if any(f"?v={v}" in index_html for v in ["2.3.0", "2.4.0", "2.5.0", "2.5.2", "2.6.1"]):
-            return False, "web/index.html still contains legacy ?v=2.3.0/?v=2.4.0/?v=2.5.0/?v=2.5.2/?v=2.6.1 asset query strings"
-
-        if "?v=2.7.0" not in index_html:
-            return False, "web/index.html missing ?v=2.7.0 asset query strings"
+        assets_ok, assets_message = validate_frontend_asset_cache_busters(index_html)
+        if not assets_ok:
+            return False, assets_message
 
         # 3. Voice Engine State Sync & Orb Click-to-Talk in web/hud.js
         with open(os.path.join(PROJECT_ROOT, "web", "hud.js"), "r", encoding="utf-8") as f:
@@ -2878,7 +2957,7 @@ def run_phase_22_http_423_auto_lock_and_status_harmony_tests() -> Tuple[bool, st
         if "showLockScreen()" not in app_code:
             return False, "web/app.js missing showLockScreen() call on 423 interception"
 
-        if "composerCaption" not in app_code or "Vega is locked â€” unlock to continue" not in app_code:
+        if "composerCaption" not in app_code or ("Vega is locked — unlock to continue" not in app_code and "Vega is locked â€” unlock to continue" not in app_code):
             return False, "web/app.js missing composer caption synchronization to locked state"
 
         if 'type === "lock"' not in app_code:
@@ -3145,7 +3224,7 @@ def run_phase_24_chat_submission_and_hoisting_tests() -> Tuple[bool, str]:
     3. Verify onChatComposerSubmit binds to both promptInput keydown (Enter) and sendBtn click.
     4. Verify isSending state lock is tracked, guarded with safety timeout, and cleared in finishStreaming.
     5. Verify requestChatSend recovers stuck in-flight locks.
-    6. Verify web/index.html assets strictly use ?v=2.7.0 and zero legacy query versions.
+    6. Verify all local frontend CSS/JavaScript assets use the current shared ?v= version.
     """
     try:
         with open(os.path.join(PROJECT_ROOT, "web", "app.js"), "r", encoding="utf-8") as f:
@@ -3193,10 +3272,9 @@ def run_phase_24_chat_submission_and_hoisting_tests() -> Tuple[bool, str]:
         # 6. Asset query verification
         with open(os.path.join(PROJECT_ROOT, "web", "index.html"), "r", encoding="utf-8") as f:
             index_html = f.read()
-        if "?v=2.6.1" in index_html:
-            return False, "web/index.html still references old ?v=2.6.1"
-        if "?v=2.7.0" not in index_html:
-            return False, "web/index.html missing ?v=2.7.0 asset queries"
+        assets_ok, assets_message = validate_frontend_asset_cache_busters(index_html)
+        if not assets_ok:
+            return False, assets_message
 
         return True, "Phase 24: Chat Enter/Send submission, hoisting & zero-TDZ fully verified"
     except Exception as e:

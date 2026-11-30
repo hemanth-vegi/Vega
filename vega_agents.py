@@ -931,7 +931,7 @@ class AgentTaskManager:
         )
         user_prompt = task["prompt"]
         data = json.dumps({
-            "model": task["model"], "stream": True,
+            "model": task["model"], "stream": True, "keep_alive": "2m",
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user_prompt}],
         }).encode("utf-8")
         req = urllib.request.Request(OLLAMA_BASE + "/api/chat", data=data,
@@ -1554,7 +1554,14 @@ class AgentTaskManager:
                     json.dump(records, handle, ensure_ascii=False, indent=1)
                     handle.flush()
                     os.fsync(handle.fileno())
-                os.replace(temporary, self.audit_path)
+                for attempt in range(5):
+                    try:
+                        os.replace(temporary, self.audit_path)
+                        break
+                    except (PermissionError, OSError):
+                        if attempt == 4:
+                            raise
+                        time.sleep(0.05)
             except Exception:
                 try:
                     os.remove(temporary)

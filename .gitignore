@@ -33,6 +33,7 @@ vega_error.log*
 tmp_*
 
 # Flat JSON local stores (legacy & caches)
+local_data/
 chats/
 reminders.json
 config.json
@@ -169,7 +170,8 @@ vscode-win32-x64/
 node_modules/
 __pycache__/
 
-career/resume_session.py
+# Explicitly track resume session store while keeping personal resume documents and career vault ignored
+!career/resume_session.py
 
 # === PERSONALIZATION, MEMORY & CONTACTS ===
 *memory*.json

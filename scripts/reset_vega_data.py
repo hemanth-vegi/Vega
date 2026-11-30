@@ -1,8 +1,8 @@
 """
 Vega Clean Slate & Data Reset Utility.
-Wipes all runtime conversation history, cached databases, memory files,
-custom notes, career profile overrides, voiceprints, and logs so Vega
-can start completely clean for a new user or fresh session.
+Wipes runtime conversation history, cached databases, memory files,
+custom notes, career profile overrides, and logs. Saved profile, contacts,
+and voiceprints are preserved unless --wipe-personal is explicitly passed.
 """
 
 import os
@@ -15,14 +15,15 @@ from typing import Dict, Any
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def reset_all_data(interactive: bool = True, verbose: bool = True) -> Dict[str, Any]:
+def reset_all_data(interactive: bool = True, verbose: bool = True, wipe_personal: bool = False) -> Dict[str, Any]:
     """
     Safely wipes all runtime user data, chat histories, memory JSONs,
     databases, voice recordings, and debug logs.
     Preserves all codebase source code and Git-tracked files.
     """
     if interactive:
-        confirm = input("Are you sure you want to completely reset all Vega memory and runtime data? (yes/no): ").strip().lower()
+        extra = " This also deletes the saved profile, contacts, and voiceprints." if wipe_personal else " Saved profile, contacts, and voiceprints will be kept."
+        confirm = input("Are you sure you want to reset Vega memory and runtime data?" + extra + " (yes/no): ").strip().lower()
         if confirm not in ("yes", "y"):
             if verbose:
                 print("Reset cancelled.")
@@ -51,10 +52,8 @@ def reset_all_data(interactive: bool = True, verbose: bool = True) -> Dict[str, 
         "memory.json",
         "facts.json",
         "reminders.json",
-        "personal.json",
         "plan.json",
         "lablog.json",
-        "contacts.json",
         os.path.join("career_vault", "profile.json"),
     ]
     for target in json_targets:
@@ -90,8 +89,26 @@ def reset_all_data(interactive: bool = True, verbose: bool = True) -> Dict[str, 
             except Exception:
                 pass
 
-    # 4. Voiceprints and audio enrollments
-    for pat in [os.path.join(BASE_DIR, "voiceprint*.npy"), os.path.join(BASE_DIR, "*.wav")]:
+    # Personal name, contacts, and voiceprints survive ordinary resets.
+    # The explicit flag also removes the legacy root copies for a true wipe.
+    if wipe_personal:
+        personal_files = ("personal.json", "contacts.json", "voiceprint.npy", "voiceprint_samples.npy")
+        for filename in personal_files:
+            for folder in (BASE_DIR, os.path.join(BASE_DIR, "local_data")):
+                path = os.path.join(folder, filename)
+                if os.path.isfile(path):
+                    try:
+                        os.remove(path)
+                        deleted.append(os.path.relpath(path, BASE_DIR))
+                    except OSError as e:
+                        if verbose:
+                            print(f"Warning: could not delete {os.path.relpath(path, BASE_DIR)}: {e}")
+
+    # 4. Voiceprints and audio enrollments (protected unless explicitly requested)
+    voice_patterns = [os.path.join(BASE_DIR, "*.wav")]
+    if wipe_personal:
+        voice_patterns.append(os.path.join(BASE_DIR, "voiceprint*.npy"))
+    for pat in voice_patterns:
         for f in glob.glob(pat):
             try:
                 os.remove(f)
@@ -124,16 +141,19 @@ def reset_all_data(interactive: bool = True, verbose: bool = True) -> Dict[str, 
         "status": "ok",
         "deleted_count": len(deleted),
         "deleted": deleted,
-        "message": "All runtime memory, databases, and logs have been cleared."
+        "message": ("Runtime memory, databases, and logs cleared."
+                    if not wipe_personal else "Runtime data and saved personal data cleared.")
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description="Reset Vega memory and databases for a clean fresh start.")
     parser.add_argument("-y", "--yes", action="store_true", help="Bypass confirmation prompt")
+    parser.add_argument("--wipe-personal", action="store_true",
+                        help="Also remove saved profile, contacts, voiceprints, and legacy root copies")
     args = parser.parse_args()
 
-    res = reset_all_data(interactive=not args.yes, verbose=True)
+    res = reset_all_data(interactive=not args.yes, verbose=True, wipe_personal=args.wipe_personal)
     if res["status"] != "ok":
         sys.exit(1)
 

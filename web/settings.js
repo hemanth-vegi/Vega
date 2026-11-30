@@ -57,12 +57,55 @@
       $("gemini-key-status").textContent = st.keys.gemini ? "A Gemini key is saved. Paste a new one only to replace it." : "No Gemini key yet: Vega uses the laptop model only.";
       $("telegram-key-status").textContent = st.keys.telegram ? "A Telegram token is saved. Paste a new one only to replace it." : "No Telegram token yet: the phone link is off.";
     }
-    ["groq", "cerebras", "openrouter", "mistral", "nvidia"].forEach(n => {
+    ["groq", "cerebras", "openrouter", "mistral", "nvidia", "cohere", "zai"].forEach(n => {
       const el = $(n + "-key-status");
       if (el && st.keys) el.textContent = st.keys[n] ? "A key is saved. Paste a new one only to replace it." : "No key yet.";
     });
+    const cfStatus = $("cloudflare-key-status");
+    if (cfStatus && st.keys) {
+      cfStatus.textContent = st.keys.cloudflare ? "Cloudflare credentials saved. Paste new ones only to replace them." : "No Cloudflare credentials yet.";
+    }
     document.querySelectorAll(".segmented-control .seg-btn").forEach(b =>
       b.classList.toggle("active", st.private_mode ? b.dataset.mode === "private" : b.dataset.mode === "online"));
+  }
+
+  const vegaVoiceSelect = $("vega-voice-select");
+  const vegaVoiceStatus = $("vega-voice-status");
+  const vegaVoiceTest = $("vega-voice-test");
+  if (vegaVoiceSelect) {
+    fetch("/api/settings/persona").then(r => r.json()).then(res => {
+      if (res && res.ok && [...vegaVoiceSelect.options].some(o => o.value === res.tts_voice)) {
+        vegaVoiceSelect.value = res.tts_voice;
+      }
+    }).catch(() => {});
+
+    vegaVoiceSelect.addEventListener("change", async () => {
+      if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Saving voice…";
+      try {
+        const res = await post("/api/settings/persona", { tts_voice: vegaVoiceSelect.value });
+        if (!res || !res.ok) throw new Error((res && res.error) || "Couldn't save the voice.");
+        if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Saved. Chat and Focus Orb now use this voice.";
+      } catch (error) {
+        if (vegaVoiceStatus) vegaVoiceStatus.textContent = error.message;
+      }
+    });
+  }
+
+  if (vegaVoiceTest && vegaVoiceSelect) {
+    vegaVoiceTest.addEventListener("click", async () => {
+      if (!window.arcReactorHUD || typeof window.arcReactorHUD.synthesizeSpeech !== "function") {
+        if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Voice playback is still loading. Try again in a moment.";
+        return;
+      }
+      vegaVoiceTest.disabled = true;
+      if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Playing voice sample…";
+      try {
+        await window.arcReactorHUD.synthesizeSpeech("Hello. This is Vega. Can you hear me?", null, vegaVoiceSelect.value);
+        if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Voice sample sent to the shared player.";
+      } finally {
+        vegaVoiceTest.disabled = false;
+      }
+    });
   }
 
   $("direct-toggle-check").addEventListener("change", (e) =>
@@ -133,12 +176,13 @@
       clearBox(inputId);
       if (!res.ok) { $(statusId).textContent = res.error || "Couldn't save it."; return; }
       $(statusId).textContent = res.gemini || res.telegram || "Saved.";
+      if (field !== "telegram_token") window.dispatchEvent(new Event("vega:provider-keys-changed"));
     }).catch(err => ($(statusId).textContent = "Error: " + err.message));
   }
   $("gemini-key-save").addEventListener("click", () => saveKey("gemini-key-input", "gemini_api_key", "gemini-key-status"));
   $("telegram-token-save").addEventListener("click", () => saveKey("telegram-token-input", "telegram_token", "telegram-key-status"));
 
-  ["groq", "cerebras", "openrouter", "mistral", "nvidia"].forEach(n => {
+  ["groq", "cerebras", "openrouter", "mistral", "nvidia", "cohere", "zai"].forEach(n => {
     const b = $(n + "-key-save");
     if (b) b.addEventListener("click", () => {
       const v = $(n + "-key-input").value.trim();
@@ -149,17 +193,51 @@
         $(n + "-key-status").textContent = res.ok
           ? (res[n] || "Saved, but this Vega is an OLD copy still running. Click Settings → Quit Vega, then open her again from the desktop icon.")
           : (res.error || "Couldn't save it.");
+        if (res.ok) window.dispatchEvent(new Event("vega:provider-keys-changed"));
         showBrains();
       }).catch(err => ($(n + "-key-status").textContent = "Error: " + err.message));
     });
   });
+
+  const cfBtn = $("cloudflare-key-save");
+  if (cfBtn) {
+    cfBtn.addEventListener("click", () => {
+      const acc = $("cloudflare-account-input") ? $("cloudflare-account-input").value.trim() : "";
+      const tok = $("cloudflare-key-input") ? $("cloudflare-key-input").value.trim() : "";
+      if (!acc && !tok) return;
+      const statusEl = $("cloudflare-key-status");
+      if (statusEl) statusEl.textContent = "Saving and testing…";
+      const payload = {};
+      if (acc) payload.cloudflare_account_id = acc;
+      if (tok) payload.cloudflare_api_key = tok;
+      post("/api/keys", payload).then(res => {
+        if ($("cloudflare-key-input")) clearBox("cloudflare-key-input");
+        if (statusEl) {
+          statusEl.textContent = res.ok
+            ? (res.cloudflare || "Saved.")
+            : (res.error || "Couldn't save it.");
+        }
+        if (res.ok) window.dispatchEvent(new Event("vega:provider-keys-changed"));
+        showBrains();
+      }).catch(err => {
+        if (statusEl) statusEl.textContent = "Error: " + err.message;
+      });
+    });
+  }
 
   function showBrains() {
     fetch("/api/brains").then(r => r.json()).then(res => {
       const box = $("brains-list");
       if (!box) return;
       if (!res.ok) { box.textContent = "Couldn't check."; return; }
-      const state = { ready: "Ready", limit: "Limit reached", nokey: "No key" };
+      const state = {
+        ready: "Ready",
+        limit: "Rate limited",
+        nokey: "No key",
+        invalid: "Invalid key",
+        busy: "Busy",
+        unavailable: "Unavailable"
+      };
       box.innerHTML = res.brains.map(b => `<span class="brain-state">${state[b.state] || "Unavailable"}</span> <b>${b.name}</b>: ${b.text}`).join("<br>");
     }).catch(() => {
       const box = $("brains-list");
@@ -207,16 +285,154 @@
 
   $("open-vega-folder-btn").addEventListener("click", () => post("/api/open_folder", { folder: "vega" }));
 
+  const profileNameInput = $("profile-name-input");
+  const profileAboutInput = $("profile-about-input");
+  const profileStyleInput = $("profile-style-input");
+  const profileContactsMessage = $("profile-contacts-msg");
+  const contactsList = $("contacts-list");
+  const contactNameInput = $("contact-name-input");
+  const contactAliasesInput = $("contact-aliases-input");
+  const contactPhoneInput = $("contact-phone-input");
+  let editingContactKey = "";
+
+  function profileMessage(text, isError = false) {
+    if (!profileContactsMessage) return;
+    profileContactsMessage.textContent = text || "";
+    profileContactsMessage.style.color = isError ? "var(--danger, #f87171)" : "";
+  }
+
+  async function loadPersonalSettings() {
+    const fetchFunc = (typeof window !== "undefined" && window.apiFetch) ? window.apiFetch : fetch;
+    try {
+      const [profileRes, contactsRes] = await Promise.all([
+        fetchFunc("/api/settings/profile").then(r => r.json()),
+        fetchFunc("/api/settings/contacts").then(r => r.json())
+      ]);
+      if (profileRes && profileRes.ok && profileRes.profile) {
+        profileNameInput.value = profileRes.profile.name || "";
+        profileAboutInput.value = profileRes.profile.about || "";
+        profileStyleInput.value = profileRes.profile.style || "";
+      } else if (profileRes && profileRes.error) {
+        profileMessage(profileRes.error, true);
+      }
+      if (contactsRes && contactsRes.ok) {
+        renderContacts(contactsRes.contacts || []);
+      } else if (contactsRes && contactsRes.error) {
+        profileMessage(contactsRes.error, true);
+      }
+    } catch (error) {
+      profileMessage("Couldn't load profile and contacts.", true);
+    }
+  }
+
+  function renderContacts(contacts) {
+    if (!contactsList) return;
+    contactsList.replaceChildren();
+    if (!contacts.length) {
+      const empty = document.createElement("div");
+      empty.className = "setting-hint";
+      empty.textContent = "No contacts saved yet.";
+      contactsList.appendChild(empty);
+      return;
+    }
+    contacts.forEach(contact => {
+      const row = document.createElement("div");
+      row.className = "settings-contact-row";
+      const details = document.createElement("div");
+      details.className = "settings-contact-details";
+      const aliases = Array.isArray(contact.aliases) && contact.aliases.length
+        ? ` · ${contact.aliases.join(", ")}` : "";
+      details.textContent = `${contact.name}${aliases} · ${contact.phone}`;
+      const actions = document.createElement("div");
+      actions.className = "inline-row";
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "mini-btn";
+      edit.textContent = "Edit";
+      edit.addEventListener("click", () => {
+        editingContactKey = contact.key;
+        contactNameInput.value = contact.name || "";
+        contactAliasesInput.value = (contact.aliases || []).join(", ");
+        contactPhoneInput.value = contact.phone || "";
+        profileMessage(`Editing ${contact.name}.`);
+      });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "mini-btn";
+      remove.textContent = "Delete";
+      remove.addEventListener("click", async () => {
+        if (!window.confirm(`Remove ${contact.name} from Vega's contacts?`)) return;
+        const res = await post("/api/settings/contacts", { action: "delete", key: contact.key });
+        if (res && res.ok) {
+          if (editingContactKey === contact.key) clearContactForm();
+          await loadContactList();
+          profileMessage("Contact removed.");
+        } else {
+          profileMessage((res && res.error) || "Couldn't remove that contact.", true);
+        }
+      });
+      actions.append(edit, remove);
+      row.append(details, actions);
+      contactsList.appendChild(row);
+    });
+  }
+
+  async function loadContactList() {
+    const fetchFunc = (typeof window !== "undefined" && window.apiFetch) ? window.apiFetch : fetch;
+    const res = await fetchFunc("/api/settings/contacts").then(r => r.json());
+    if (!res || !res.ok) throw new Error((res && res.error) || "Couldn't load contacts.");
+    renderContacts(res.contacts || []);
+  }
+
+  function clearContactForm() {
+    editingContactKey = "";
+    contactNameInput.value = "";
+    contactAliasesInput.value = "";
+    contactPhoneInput.value = "";
+  }
+
+  if (profileNameInput && profileAboutInput && profileStyleInput && profileContactsMessage && contactsList) {
+    $("profile-save-btn").addEventListener("click", async () => {
+      const res = await post("/api/settings/profile", {
+        name: profileNameInput.value,
+        about: profileAboutInput.value,
+        style: profileStyleInput.value
+      });
+      profileMessage(res && res.ok ? "Profile saved." : (res && res.error) || "Couldn't save the profile.", !res || !res.ok);
+    });
+    $("contact-save-btn").addEventListener("click", async () => {
+      const res = await post("/api/settings/contacts", {
+        action: "save",
+        old_key: editingContactKey,
+        name: contactNameInput.value,
+        aliases: contactAliasesInput.value,
+        phone: contactPhoneInput.value
+      });
+      if (res && res.ok) {
+        clearContactForm();
+        await loadContactList();
+        profileMessage("Contact saved.");
+      } else {
+        profileMessage((res && res.error) || "Couldn't save the contact.", true);
+      }
+    });
+    $("contact-clear-btn").addEventListener("click", () => {
+      clearContactForm();
+      profileMessage("");
+    });
+    loadPersonalSettings();
+  }
+
   const resetBtn = $("btn-reset-vega-data");
   if (resetBtn) {
     resetBtn.addEventListener("click", async () => {
-      if (!confirm("Are you sure you want to completely wipe all Vega chat histories, memories, databases, and logs? This cannot be undone.")) return;
+      if (!confirm("Reset Vega chat histories, memories, databases, and logs? This cannot be undone. Your profile, contacts, and voiceprints will be preserved.")) return;
       try {
         resetBtn.disabled = true;
         resetBtn.textContent = "Resetting...";
         const res = await post("/api/settings/reset_data", {});
         if (res && res.status === "ok") {
-          alert("All Vega runtime memory and data have been reset to a clean slate.");
+          alert("Vega runtime memory and data have been reset. Your profile, contacts, and voiceprints were preserved.");
           window.location.reload();
         } else {
           alert("Reset failed: " + (res?.message || "Unknown error"));

@@ -158,7 +158,11 @@
 
   const esc = (t) => String(t == null ? "" : t).replace(/[&<>"']/g, ch =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
-  const md = (t) => (window.marked ? marked.parse(String(t || "")) : esc(t).replace(/\n/g, "<br>"));
+  const formKey = (value) => String(value == null ? "" : value)
+    .toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "item";
+  const md = (t) => (window.marked
+    ? window.vegaEnsureMarkdownFormAttributes(marked.parse(String(t || "")))
+    : esc(t).replace(/\n/g, "<br>"));
   // `code` in step text -> <code>
   const stepHtml = (t) => esc(t).replace(/`([^`]+)`/g, "<code>$1</code>");
 
@@ -266,9 +270,12 @@
       <h2 class="lab-title">${esc(d.title)}</h2>
       <div class="lab-res">${d.minutes ? `About ${esc(d.minutes)} min · ` : ""}${esc(d.resources || "")}</div>
 
-      <div class="lab-card lab-steps">${(d.steps || []).length ? d.steps.map(s => `
-        <label class="lab-step"><input type="checkbox" name="lab-step-${s.num}" aria-label="Step ${s.num}" data-step="${s.num}" ${s.done ? "checked" : ""}>
-          <span class="${s.done ? "done" : ""}">${s.num}. ${stepHtml(s.raw || s.text)}</span></label>`).join("")
+      <div class="lab-card lab-steps">${(d.steps || []).length ? d.steps.map((s, index) => {
+        const stepControlId = `lab-step-${formKey(track)}-${formKey(d.date_str)}-${index}`;
+        return `
+        <label class="lab-step"><input type="checkbox" id="${stepControlId}" name="${stepControlId}" aria-label="Step ${s.num}" data-step="${s.num}" ${s.done ? "checked" : ""}>
+          <span class="${s.done ? "done" : ""}">${s.num}. ${stepHtml(s.raw || s.text)}</span></label>`;
+      }).join("")
         : `<div class="lab-muted">No steps for this day.</div>`}</div>
 
       <div class="lab-label">My lab notes <span class="lab-muted">(what I did, what I learned, errors I hit)</span></div>
@@ -293,9 +300,9 @@
         <button id="lab-clear-attachments-btn" class="clear-attachments-btn" type="button" title="Clear all attachments">Clear all</button>
       </div>
       <div class="lab-ask-row">
-        <input type="file" id="lab-file-input" style="display: none;" multiple>
+        <input type="file" id="lab-file-input" name="lab-file-input" style="display: none;" multiple>
         <button type="button" class="lab-attach-btn" id="lab-attach-btn" title="Attach file or screenshot (Ctrl+V to paste)">Attach</button>
-        <input id="lab-ask-input" type="text" placeholder="Ask anything about this lesson, attach code/screenshot, or paste an error…">
+        <input id="lab-ask-input" name="lab-ask-input" type="text" placeholder="Ask anything about this lesson, attach code/screenshot, or paste an error…">
         <button class="mini-btn accent" id="lab-ask-btn">Ask</button>
       </div>
 

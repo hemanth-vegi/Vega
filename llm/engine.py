@@ -9,11 +9,13 @@ Routes tasks deterministically across:
 """
 
 import json
+import hashlib
 import os
 import re
 import time
 import socket
 import logging
+import subprocess
 import requests
 from typing import List, Dict, Any, Optional, Tuple
 
@@ -24,6 +26,17 @@ from tools.telemetry import check_vram_preflight
 OLLAMA_BASE = os.getenv("OLLAMA_BASE", "http://127.0.0.1:11434")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 GEMINI_LITE_MODEL = os.getenv("GEMINI_LITE_MODEL", "gemini-3.5-flash-lite")
+GROQ_PRIMARY_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b")
+NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-bolt-e4b")
+COHERE_MODEL = os.getenv("COHERE_MODEL", "command-a-plus-05-2026")
+CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "@cf/meta/llama-4-scout-17b-16e-instruct")
+ZAI_MODEL = os.getenv("ZAI_MODEL", "glm-5.2")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
+
+CLOUD_REQUEST_TIMEOUT = (4, 10)
+_INVALID_PROVIDER_KEYS: Dict[str, str] = {}
+_RATE_LIMITED_PROVIDERS: Dict[str, float] = {}
 
 AIDER_SYSTEM_INSTRUCTIONS = (
     "You are an expert software engineer. To edit local workspace files, you must use the SEARCH/REPLACE block format.\n"
@@ -99,49 +112,61 @@ coerce_text = _coerce_text
 
 
 def load_env_keys(env_path: Optional[str] = None) -> Dict[str, str]:
-    """Reads all provider API keys from os.environ or .env file."""
+    """Reads all provider API keys and models from os.environ or .env file without overriding existing environment values."""
+    if not env_path:
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env_path = os.path.join(base_dir, ".env")
+        if not os.path.exists(env_path):
+            alt = os.environ.get("VEGA_ENV_FILE")
+            if alt and os.path.exists(alt):
+                env_path = alt
+
+    if env_path and os.path.exists(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        k, v = line.split("=", 1)
+                        k, v = k.strip(), v.strip().strip('"').strip("'")
+                        # Do not override valid non-empty environment values
+                        if k and v and not os.environ.get(k):
+                            os.environ[k] = v
+        except Exception:
+            pass
+
+    # Resolve aliases
+    gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY", "")
+    cf_key = os.environ.get("CLOUDFLARE_API_KEY") or os.environ.get("CLOUDFLARE_API_TOKEN", "")
+    zai_key = os.environ.get("ZAI_API_KEY") or os.environ.get("GLM_API_KEY", "")
+
     keys = {
-        "gemini": os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY", ""),
+        "gemini": gemini_key,
         "groq": os.environ.get("GROQ_API_KEY", ""),
         "nvidia": os.environ.get("NVIDIA_API_KEY", ""),
+        "cohere": os.environ.get("COHERE_API_KEY", ""),
+        "cloudflare": cf_key,
+        "cloudflare_account_id": os.environ.get("CLOUDFLARE_ACCOUNT_ID", ""),
+        "zai": zai_key,
         "openrouter": os.environ.get("OPENROUTER_API_KEY", ""),
         "cerebras": os.environ.get("CEREBRAS_API_KEY", ""),
         "mistral": os.environ.get("MISTRAL_API_KEY", ""),
     }
-
-    if not all(keys.values()):
-        if not env_path:
-            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            env_path = os.path.join(base_dir, ".env")
-        if os.path.exists(env_path):
-            try:
-                with open(env_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line and not line.startswith("#") and "=" in line:
-                            k, v = line.split("=", 1)
-                            k, v = k.strip(), v.strip().strip('"').strip("'")
-                            if k in ("GEMINI_API_KEY", "GOOGLE_API_KEY") and not keys["gemini"]:
-                                keys["gemini"] = v
-                                os.environ["GEMINI_API_KEY"] = v
-                            elif k == "GROQ_API_KEY" and not keys["groq"]:
-                                keys["groq"] = v
-                                os.environ["GROQ_API_KEY"] = v
-                            elif k == "NVIDIA_API_KEY" and not keys["nvidia"]:
-                                keys["nvidia"] = v
-                                os.environ["NVIDIA_API_KEY"] = v
-                            elif k == "OPENROUTER_API_KEY" and not keys["openrouter"]:
-                                keys["openrouter"] = v
-                                os.environ["OPENROUTER_API_KEY"] = v
-                            elif k == "CEREBRAS_API_KEY" and not keys["cerebras"]:
-                                keys["cerebras"] = v
-                                os.environ["CEREBRAS_API_KEY"] = v
-                            elif k == "MISTRAL_API_KEY" and not keys["mistral"]:
-                                keys["mistral"] = v
-                                os.environ["MISTRAL_API_KEY"] = v
-            except Exception:
-                pass
     return keys
+
+
+def _key_signature(key: str) -> str:
+    return hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+
+
+def clear_invalid_provider_key(provider: Optional[str] = None) -> None:
+    """Allow a Settings key update to trigger a fresh provider attempt."""
+    if provider:
+        _INVALID_PROVIDER_KEYS.pop(provider, None)
+        _RATE_LIMITED_PROVIDERS.pop(provider, None)
+    else:
+        _INVALID_PROVIDER_KEYS.clear()
+        _RATE_LIMITED_PROVIDERS.clear()
 
 
 _CONNECTIVITY_CACHE = {"last_check": 0.0, "is_online": True}
@@ -212,7 +237,7 @@ def get_orchestrator_config() -> Tuple[bool, str]:
     """Returns (enabled, base_url) for AI-Agent-Orchestrator bridge."""
     raw_url = os.environ.get("VEGA_ORCHESTRATOR_URL") or os.environ.get("ORCHESTRATOR_BASE_URL") or "http://127.0.0.1:8765"
     base_url = raw_url.strip().rstrip("/")
-    enabled_str = os.environ.get("ORCHESTRATOR_ENABLED", "1").strip().lower()
+    enabled_str = os.environ.get("VEGA_ORCHESTRATOR_ENABLED", os.environ.get("ORCHESTRATOR_ENABLED", "0")).strip().lower()
     enabled = enabled_str not in ("0", "false", "no", "disabled")
     return enabled, base_url
 
@@ -231,6 +256,7 @@ def get_orchestrator_status(timeout: float = 1.0) -> Dict[str, Any]:
     }
     """
     enabled, base_url = get_orchestrator_config()
+    timeout = min(max(float(timeout), 0.05), 0.5)
     if os.environ.get("VEGA_CI_MODE") == "1":
         return {
             "ok": True,
@@ -344,7 +370,7 @@ def _call_openai_compat(
     temperature: float = 0.2,
     max_tokens: int = 4096,
     extra_headers: Optional[Dict[str, str]] = None,
-    timeout: float = 25.0
+    timeout: Any = CLOUD_REQUEST_TIMEOUT
 ) -> Dict[str, Any]:
     """Helper to query OpenAI-compatible chat completion endpoints."""
     headers = {
@@ -372,9 +398,53 @@ def _call_openai_compat(
                 return {"status": "success", "content": content, "status_code": 200}
             return {"status": "error", "error": "Empty choices in API response", "status_code": 200}
         else:
-            return {"status": "error", "error": f"HTTP {res.status_code}: {res.text[:180]}", "status_code": res.status_code}
+            return {"status": "error", "error": f"HTTP {res.status_code}", "status_code": res.status_code}
+    except requests.exceptions.Timeout:
+        return {"status": "error", "error": "request timed out", "status_code": 408}
+    except requests.exceptions.ConnectionError:
+        return {"status": "error", "error": "provider is unreachable", "status_code": 503}
     except Exception as exc:
-        return {"status": "error", "error": str(exc), "status_code": 500}
+        return {"status": "error", "error": f"request failed ({type(exc).__name__})", "status_code": 500}
+
+
+def _call_openrouter_curl(
+    api_key: str,
+    model: str,
+    messages: List[Dict[str, Any]],
+    temperature: float = 0.2,
+    max_tokens: int = 4096,
+    timeout: int = 15
+) -> Dict[str, Any]:
+    """Fallback to curl.exe via Windows Schannel TLS when Python urllib/requests hits Cloudflare 403 / HTML challenge."""
+    payload = json.dumps({
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens
+    })
+    cmd = [
+        "curl.exe", "-s", "-S",
+        "-X", "POST",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "-H", "Content-Type: application/json",
+        "-H", f"Authorization: Bearer {api_key}",
+        "-H", "HTTP-Referer: http://localhost:8000",
+        "-H", "X-Title: Vega",
+        "-d", payload,
+        "--max-time", str(timeout)
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, shell=False, timeout=timeout + 2)
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            choices = data.get("choices", [])
+            if choices:
+                content = choices[0].get("message", {}).get("content", "")
+                return {"status": "success", "content": content, "status_code": 200}
+            return {"status": "error", "error": "Empty choices in curl OpenRouter response", "status_code": 200}
+        return {"status": "error", "error": f"curl OpenRouter error: {proc.stderr or proc.stdout}", "status_code": 500}
+    except Exception as exc:
+        return {"status": "error", "error": f"curl OpenRouter exception: {exc}", "status_code": 500}
 
 
 def chat_gemini(
@@ -387,9 +457,7 @@ def chat_gemini(
     images: Optional[List[Any]] = None
 ) -> Dict[str, Any]:
     """
-    Call Google Gemini REST API using central GEMINI_MODEL.
-    Supports multimodal image payloads and handles HTTP 429 rate limits
-    via exponential backoff (1s, 2s, 4s) and graceful fallback to GEMINI_LITE_MODEL.
+    Call one Gemini model once. The outer provider cascade owns fast model and provider failover.
     """
     if os.environ.get("VEGA_CI_MODE") == "1":
         return {
@@ -492,97 +560,101 @@ def chat_gemini(
         }
 
     current_model = model
-    backoff = 1.0
-
-    for attempt in range(max_retries):
-        endpoint = f"{url_base}/{current_model}:generateContent?key={key}"
-        try:
-            res = requests.post(endpoint, json=payload, timeout=35)
-            if res.status_code == 200:
-                data = res.json()
-                cand = data.get("candidates", [{}])[0]
-                parts = cand.get("content", {}).get("parts", [{}])
-                text_out = "".join(p.get("text", "") for p in parts if p.get("text"))
-                return {
-                    "role": "assistant",
-                    "content": text_out,
-                    "model": current_model,
-                    "status": "success",
-                    "status_code": 200
-                }
-            elif res.status_code == 429:
-                if attempt == max_retries - 1 and current_model != GEMINI_LITE_MODEL:
-                    current_model = GEMINI_LITE_MODEL
-                time.sleep(backoff)
-                backoff *= 2.0
-                continue
-            else:
-                return {"error": f"Gemini error {res.status_code}: {res.text[:180]}", "status_code": res.status_code}
-        except Exception as e:
-            if attempt == max_retries - 1:
-                return {"error": f"Gemini request failed: {e}", "status_code": 500}
-            time.sleep(backoff)
-            backoff *= 2.0
-
-    return {"error": "Gemini rate limited (429) across retries", "status_code": 429}
+    endpoint = f"{url_base}/{current_model}:generateContent?key={key}"
+    try:
+        res = requests.post(endpoint, json=payload, timeout=CLOUD_REQUEST_TIMEOUT)
+        if res.status_code == 200:
+            data = res.json()
+            cand = data.get("candidates", [{}])[0]
+            parts = cand.get("content", {}).get("parts", [{}])
+            text_out = "".join(p.get("text", "") for p in parts if p.get("text"))
+            return {
+                "role": "assistant",
+                "content": text_out,
+                "model": current_model,
+                "status": "success",
+                "status_code": 200
+            }
+        logger.warning("Gemini %s returned HTTP %d", current_model, res.status_code)
+        return {"error": f"Gemini error HTTP {res.status_code}", "status_code": res.status_code}
+    except requests.exceptions.Timeout:
+        logger.warning("Gemini %s request timed out", current_model)
+        return {"error": "Gemini request timed out", "status_code": 408}
+    except requests.exceptions.ConnectionError:
+        logger.warning("Gemini %s network connection failed", current_model)
+        return {"error": "Gemini provider is unreachable", "status_code": 503}
+    except Exception as exc:
+        logger.warning("Gemini %s request failed (%s)", current_model, type(exc).__name__)
+        return {"error": f"Gemini request failed ({type(exc).__name__})", "status_code": 500}
 
 
 # =====================================================================
-# TASK-BASED 5-BRAIN AUTO-ROUTER
+# TASK-BASED 9-TIER AUTO-ROUTER
 # =====================================================================
 TASK_CASCADES: Dict[str, List[Dict[str, Any]]] = {
     "scam_shield": [
-        {"provider": "groq", "model": "qwen/qwen3.8-27b", "fallback_models": ["openai/gpt-oss-20b", "llama-3.3-70b-versatile"]},
-        {"provider": "gemini", "model": "gemini-3.5-flash-lite", "fallback_models": ["gemini-3.8-flash"]},
-        {"provider": "nvidia", "model": "nvidia/nemotron-3.5-lightning-30b-a3b"},
-        {"provider": "openrouter", "model": "openrouter/free"},
-        {"provider": "ollama", "model": "qwen2.5:3b"},
+        {"provider": "groq", "model": GROQ_PRIMARY_MODEL, "fallback_models": [GROQ_FALLBACK_MODEL]},
+        {"provider": "nvidia", "model": NVIDIA_MODEL},
+        {"provider": "cohere", "model": COHERE_MODEL},
+        {"provider": "cloudflare", "model": CLOUDFLARE_MODEL},
+        {"provider": "zai", "model": ZAI_MODEL, "fallback_models": ["glm-4.7-flash"]},
+        {"provider": "gemini", "model": GEMINI_LITE_MODEL, "fallback_models": [GEMINI_MODEL]},
+        {"provider": "openrouter", "model": OPENROUTER_MODEL},
+        {"provider": "ollama", "model": "qwen2.5-coder:3b", "fallback_models": ["qwen2.5:3b"]},
     ],
     "bulk_scan": [
-        {"provider": "groq", "model": "qwen/qwen3.8-27b", "fallback_models": ["openai/gpt-oss-20b", "llama-3.3-70b-versatile"]},
-        {"provider": "gemini", "model": "gemini-3.5-flash-lite", "fallback_models": ["gemini-3.8-flash"]},
-        {"provider": "nvidia", "model": "nvidia/nemotron-3.5-lightning-30b-a3b"},
-        {"provider": "openrouter", "model": "openrouter/free"},
-        {"provider": "ollama", "model": "qwen2.5:3b"},
+        {"provider": "groq", "model": GROQ_PRIMARY_MODEL, "fallback_models": [GROQ_FALLBACK_MODEL]},
+        {"provider": "nvidia", "model": NVIDIA_MODEL},
+        {"provider": "cohere", "model": COHERE_MODEL},
+        {"provider": "cloudflare", "model": CLOUDFLARE_MODEL},
+        {"provider": "zai", "model": ZAI_MODEL, "fallback_models": ["glm-4.7-flash"]},
+        {"provider": "gemini", "model": GEMINI_LITE_MODEL, "fallback_models": [GEMINI_MODEL]},
+        {"provider": "openrouter", "model": OPENROUTER_MODEL},
+        {"provider": "ollama", "model": "qwen2.5-coder:3b", "fallback_models": ["qwen2.5:3b"]},
     ],
     "general_chat": [
-        {"provider": "groq", "model": "openai/gpt-oss-120b", "fallback_models": ["llama-3.3-70b-versatile", "qwen/qwen3.8-27b"]},
-        {"provider": "nvidia", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
-        {"provider": "gemini", "model": "gemini-3.6-flash", "fallback_models": ["gemini-3.8-flash", "gemini-3.5-flash-lite"]},
-        {"provider": "openrouter", "model": "openrouter/free"},
-        {"provider": "ollama", "model": "qwen2.5:3b"},
+        {"provider": "groq", "model": GROQ_PRIMARY_MODEL, "fallback_models": [GROQ_FALLBACK_MODEL]},
+        {"provider": "nvidia", "model": NVIDIA_MODEL},
+        {"provider": "cohere", "model": COHERE_MODEL},
+        {"provider": "cloudflare", "model": CLOUDFLARE_MODEL},
+        {"provider": "zai", "model": ZAI_MODEL, "fallback_models": ["glm-4.7-flash"]},
+        {"provider": "gemini", "model": GEMINI_MODEL, "fallback_models": [GEMINI_LITE_MODEL, "gemini-3.1-flash-lite"]},
+        {"provider": "openrouter", "model": OPENROUTER_MODEL},
+        {"provider": "ollama", "model": "qwen2.5-coder:3b", "fallback_models": ["qwen2.5-coder-backup:3b", "qwen2.5:3b", "vega:latest"]},
     ],
     "resume_tailor": [
-        {"provider": "gemini", "model": "gemini-3.8-flash", "fallback_models": ["gemini-3.5-flash-lite"]},
-        {"provider": "nvidia", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
-        {"provider": "gemini", "model": "gemini-3.6-flash"},
-        {"provider": "openrouter", "model": "openrouter/free"},
-        {"provider": "ollama", "model": "qwen2.5:3b"},
+        {"provider": "gemini", "model": GEMINI_MODEL, "fallback_models": [GEMINI_LITE_MODEL]},
+        {"provider": "nvidia", "model": NVIDIA_MODEL},
+        {"provider": "cohere", "model": COHERE_MODEL},
+        {"provider": "cloudflare", "model": CLOUDFLARE_MODEL},
+        {"provider": "zai", "model": ZAI_MODEL, "fallback_models": ["glm-4.7-flash"]},
+        {"provider": "openrouter", "model": OPENROUTER_MODEL},
+        {"provider": "ollama", "model": "qwen2.5-coder:3b", "fallback_models": ["qwen2.5:3b"]},
     ],
     "long_pdf_analysis": [
-        {"provider": "gemini", "model": "gemini-3.8-flash", "fallback_models": ["gemini-3.5-flash-lite"]},
-        {"provider": "nvidia", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
-        {"provider": "gemini", "model": "gemini-3.6-flash"},
-        {"provider": "openrouter", "model": "openrouter/free"},
-        {"provider": "ollama", "model": "qwen2.5:3b"},
+        {"provider": "gemini", "model": GEMINI_MODEL, "fallback_models": [GEMINI_LITE_MODEL]},
+        {"provider": "nvidia", "model": NVIDIA_MODEL},
+        {"provider": "cohere", "model": COHERE_MODEL},
+        {"provider": "openrouter", "model": OPENROUTER_MODEL},
+        {"provider": "ollama", "model": "qwen2.5-coder:3b", "fallback_models": ["qwen2.5:3b"]},
     ],
     "ocr_vision": [
-        {"provider": "gemini", "model": "gemini-3.8-flash", "fallback_models": ["gemini-3.5-flash-lite", "gemini-2.5-flash"]},
+        {"provider": "gemini", "model": GEMINI_MODEL, "fallback_models": [GEMINI_LITE_MODEL, "gemini-2.5-flash"]},
         {"provider": "nvidia", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
         {"provider": "openrouter", "model": "google/gemini-2.0-flash-exp:free"},
-        {"provider": "gemini", "model": "gemini-3.5-flash"},
     ],
     "fast": [
-        {"provider": "groq", "model": "qwen/qwen3.8-27b", "fallback_models": ["llama-3.3-70b-versatile"]},
-        {"provider": "gemini", "model": "gemini-3.5-flash-lite"},
-        {"provider": "ollama", "model": "qwen2.5:3b"},
+        {"provider": "groq", "model": GROQ_PRIMARY_MODEL, "fallback_models": [GROQ_FALLBACK_MODEL]},
+        {"provider": "gemini", "model": GEMINI_LITE_MODEL, "fallback_models": [GEMINI_MODEL, "gemini-3.1-flash-lite"]},
+        {"provider": "ollama", "model": "qwen2.5-coder:3b", "fallback_models": ["qwen2.5:3b"]},
     ],
     "reasoning": [
-        {"provider": "gemini", "model": "gemini-3.8-flash", "fallback_models": ["gemini-3.5-flash-lite"]},
-        {"provider": "nvidia", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
-        {"provider": "groq", "model": "openai/gpt-oss-120b"},
-        {"provider": "ollama", "model": "qwen2.5:3b"},
-    ]
+        {"provider": "gemini", "model": GEMINI_MODEL, "fallback_models": [GEMINI_LITE_MODEL, "gemini-3.1-flash-lite"]},
+        {"provider": "nvidia", "model": NVIDIA_MODEL},
+        {"provider": "cohere", "model": COHERE_MODEL},
+        {"provider": "groq", "model": GROQ_PRIMARY_MODEL, "fallback_models": [GROQ_FALLBACK_MODEL]},
+        {"provider": "ollama", "model": "qwen2.5-coder:3b", "fallback_models": ["qwen2.5:3b"]},
+    ],
 }
 
 
@@ -695,7 +767,7 @@ def generate_for_task(
         }
 
     keys = load_env_keys()
-    cascade = list(TASK_CASCADES.get(task_type) or TASK_CASCADES["general_chat"])
+    cascade = [dict(step) for step in (TASK_CASCADES.get(task_type) or TASK_CASCADES["general_chat"])]
 
     # 0B. Optional AI-Agent-Orchestrator HTTP Bridge with Auto-Failover
     orch_enabled, orch_base = get_orchestrator_config()
@@ -723,7 +795,7 @@ def generate_for_task(
                 data=req_data,
                 headers={"Content-Type": "application/json", "User-Agent": "Vega/2.2"}
             )
-            with urllib.request.urlopen(orch_req, timeout=12.0) as o_resp:
+            with urllib.request.urlopen(orch_req, timeout=1.5) as o_resp:
                 if o_resp.status == 200:
                     data = json.loads(o_resp.read().decode("utf-8"))
                     choices = data.get("choices", [])
@@ -773,6 +845,29 @@ def generate_for_task(
     elif tokens_est > 5500:
         cascade = [step for step in cascade if step.get("provider") != "groq"]
 
+    runtime_gemini = os.environ.get("GEMINI_MODEL") or GEMINI_MODEL
+    runtime_lite = os.environ.get("GEMINI_LITE_MODEL") or GEMINI_LITE_MODEL
+    for candidate in cascade:
+        if candidate.get("provider") != "gemini":
+            continue
+        if candidate.get("model") in (GEMINI_MODEL, "gemini-3.8-flash"):
+            candidate["model"] = runtime_gemini
+        elif candidate.get("model") in (GEMINI_LITE_MODEL, "gemini-3.5-flash-lite"):
+            candidate["model"] = runtime_lite
+        candidate["fallback_models"] = [
+            runtime_lite if m in (GEMINI_LITE_MODEL, "gemini-3.5-flash-lite") else
+            runtime_gemini if m in (GEMINI_MODEL, "gemini-3.8-flash") else m
+            for m in candidate.get("fallback_models", [])
+        ]
+
+    # Runtime .env settings win even when this module was imported before load_env_keys().
+    if task_type == "general_chat":
+        for candidate in cascade:
+            if candidate.get("provider") == "gemini":
+                candidate["model"] = runtime_gemini
+                candidate["fallback_models"] = list(dict.fromkeys([runtime_lite, "gemini-3.1-flash-lite"]))
+                break
+
     # 3. Force Provider Override (if user manually pinned a provider)
     if force_provider and force_provider != "auto":
         fp = force_provider.lower()
@@ -800,7 +895,28 @@ def generate_for_task(
 
         # Check key requirement
         key = keys.get(prov, "")
-        if prov != "ollama" and not key:
+        if prov == "nvidia":
+            if not key or not str(key).startswith("nvapi-"):
+                attempts.append({
+                    "provider": prov,
+                    "model": model,
+                    "status": "skipped",
+                    "error": "NVIDIA_API_KEY is missing or invalid (must start with nvapi-)"
+                })
+                fallback_occurred = True
+                continue
+        elif prov == "cloudflare":
+            acc_id = keys.get("cloudflare_account_id", "")
+            if not key or not acc_id:
+                attempts.append({
+                    "provider": prov,
+                    "model": model,
+                    "status": "skipped",
+                    "error": "Cloudflare requires both CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_KEY/TOKEN"
+                })
+                fallback_occurred = True
+                continue
+        elif prov != "ollama" and not key:
             attempts.append({
                 "provider": prov,
                 "model": model,
@@ -810,23 +926,76 @@ def generate_for_task(
             fallback_occurred = True
             continue
 
+        # Session circuit-breaker check (401, 402, 403, 410)
+        if prov != "ollama" and _INVALID_PROVIDER_KEYS.get(prov) == _key_signature(key):
+            attempts.append({
+                "provider": prov,
+                "model": model,
+                "status": "skipped",
+                "error": "provider key is circuit-broken (401/402/403/410); update it in Settings",
+            })
+            fallback_occurred = True
+            continue
+
+        # Rate-limit cooldown check (429)
+        if prov != "ollama" and time.time() < _RATE_LIMITED_PROVIDERS.get(prov, 0.0):
+            attempts.append({
+                "provider": prov,
+                "model": model,
+                "status": "skipped",
+                "error": "provider is in rate-limit cooldown (429)",
+            })
+            fallback_occurred = True
+            continue
+
         # Try models for this provider
-        provider_success = False
         for mod in all_models:
             attempt_record = {"provider": prov, "model": mod, "status": "running"}
 
             if prov == "groq":
+                effective_tokens = max_tokens
+                if "gpt-oss-20b" in mod:
+                    effective_tokens = max(max_tokens, 256)
                 res = _call_openai_compat(
                     base_url="https://api.groq.com/openai/v1",
                     api_key=key,
                     model=mod,
                     messages=messages,
                     temperature=temperature,
-                    max_tokens=max_tokens
+                    max_tokens=effective_tokens
                 )
             elif prov == "nvidia":
                 res = _call_openai_compat(
                     base_url="https://integrate.api.nvidia.com/v1",
+                    api_key=key,
+                    model=mod,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens
+                )
+            elif prov == "cohere":
+                res = _call_openai_compat(
+                    base_url="https://api.cohere.ai/compatibility/v1",
+                    api_key=key,
+                    model=mod,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens
+                )
+            elif prov == "cloudflare":
+                acc_id = keys.get("cloudflare_account_id", "")
+                cf_url = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/ai/v1"
+                res = _call_openai_compat(
+                    base_url=cf_url,
+                    api_key=key,
+                    model=mod,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens
+                )
+            elif prov == "zai":
+                res = _call_openai_compat(
+                    base_url="https://api.z.ai/api/paas/v4",
                     api_key=key,
                     model=mod,
                     messages=messages,
@@ -841,8 +1010,19 @@ def generate_for_task(
                     messages=messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    extra_headers={"HTTP-Referer": "http://localhost:47632", "X-Title": "Vega"}
+                    extra_headers={"HTTP-Referer": "http://localhost:8000", "X-Title": "Vega"}
                 )
+                if res.get("status_code") == 403 or (res.get("error") and "cloudflare" in str(res.get("error")).lower()):
+                    logger.info("OpenRouter 403 / Cloudflare challenge; falling back to curl.exe with Schannel TLS")
+                    curl_res = _call_openrouter_curl(
+                        api_key=key,
+                        model=mod,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens
+                    )
+                    if curl_res.get("status") == "success":
+                        res = curl_res
             elif prov == "gemini":
                 g_res = chat_gemini(
                     messages=messages,
@@ -857,9 +1037,8 @@ def generate_for_task(
                 else:
                     res = {"status": "error", "error": g_res.get("error", "Gemini error"), "status_code": g_res.get("status_code", 500)}
             elif prov == "ollama":
-                # Local Ollama fallback
                 try:
-                    payload = {"model": mod, "messages": messages, "stream": False}
+                    payload = {"model": mod, "messages": messages, "stream": False, "keep_alive": "2m"}
                     o_res = requests.post(f"{OLLAMA_BASE}/api/chat", json=payload, timeout=35)
                     if o_res.status_code == 200:
                         res = {"status": "success", "content": o_res.json().get("message", {}).get("content", ""), "status_code": 200}
@@ -867,6 +1046,16 @@ def generate_for_task(
                         res = {"status": "error", "error": f"Ollama HTTP {o_res.status_code}", "status_code": o_res.status_code}
                 except Exception as exc:
                     res = {"status": "error", "error": f"Ollama connection error: {exc}", "status_code": 503}
+            elif prov in ("cerebras", "mistral"):
+                base_u = "https://api.cerebras.ai/v1" if prov == "cerebras" else "https://api.mistral.ai/v1"
+                res = _call_openai_compat(
+                    base_url=base_u,
+                    api_key=key,
+                    model=mod,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens
+                )
             else:
                 res = {"status": "error", "error": f"Unknown provider {prov}", "status_code": 400}
 
@@ -880,13 +1069,14 @@ def generate_for_task(
                 elif restricted:
                     badge = "Cloud Override"
                 return {
+                    "ok": True,
                     "content": res.get("content", ""),
                     "text": res.get("content", ""),
                     "provider": prov,
                     "model": mod,
                     "badge": badge,
                     "status": "success",
-                    "fallback_occurred": fallback_occurred or (idx > 0),
+                    "fallback_occurred": fallback_occurred or (idx > 0) or (mod != all_models[0]),
                     "attempts": attempts,
                     "error": None,
                     "task_type": task_type
@@ -896,8 +1086,17 @@ def generate_for_task(
                 attempt_record["error"] = res.get("error")
                 attempts.append(attempt_record)
                 fallback_occurred = True
+                status_c = res.get("status_code")
+                if prov != "ollama":
+                    if status_c in (401, 402, 403, 410):
+                        _INVALID_PROVIDER_KEYS[prov] = _key_signature(key)
+                        break
+                    elif status_c == 429:
+                        if mod == all_models[-1]:
+                            _RATE_LIMITED_PROVIDERS[prov] = time.time() + 30.0
 
     return {
+        "ok": False,
         "content": "",
         "text": "",
         "provider": "none",
@@ -906,7 +1105,7 @@ def generate_for_task(
         "status": "error",
         "fallback_occurred": True,
         "attempts": attempts,
-        "error": "All 5 brains failed or lacked valid credentials",
+        "error": "All configured brain providers failed or lacked valid credentials",
         "task_type": task_type
     }
 
@@ -1036,6 +1235,7 @@ class LLMEngine:
             "stream": stream
         }
         try:
+            payload.setdefault("keep_alive", "2m")
             res = requests.post(f"{self.ollama_host}/api/chat", json=payload, timeout=45)
             if not res.ok:
                 return {"error": f"Ollama error {res.status_code}: {res.text}"}
@@ -1068,6 +1268,7 @@ class LLMEngine:
         }
 
         try:
+            payload.setdefault("keep_alive", "2m")
             res = requests.post(f"{self.ollama_host}/api/chat", json=payload, timeout=45)
             if not res.ok:
                 return {"error": f"Ollama error {res.status_code}: {res.text}"}
@@ -1119,6 +1320,7 @@ class LLMEngine:
                 "messages": updated_messages,
                 "stream": False
             }
+            followup_payload.setdefault("keep_alive", "2m")
             followup_res = requests.post(f"{self.ollama_host}/api/chat", json=followup_payload, timeout=45)
             if followup_res.ok:
                 followup_data = followup_res.json()

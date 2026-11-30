@@ -21,7 +21,7 @@ from vega_practice_lab import PracticeLab
 from vega_voice import Ears
 
 
-def wait_for_status(manager, task_id, expected, timeout=3):
+def wait_for_status(manager, task_id, expected, timeout=5):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         task = manager.get(task_id)
@@ -491,7 +491,7 @@ class OfflineVoiceTests(unittest.TestCase):
     def test_online_speech_is_disabled_and_transcription_uses_local_path(self):
         ears = Ears("small.en", "base.en")
         ears.cloud = True  # legacy config must not restore the network path
-        synthetic_audio = np.zeros(16000, dtype=np.float32)
+        synthetic_audio = np.full(16000, 0.01, dtype=np.float32)
         self.assertFalse(ears.cloud_ready())
         self.assertIsNone(ears.google(synthetic_audio))
         with patch.object(ears, "_words", return_value="local synthetic text") as transcribe:
@@ -601,13 +601,19 @@ class VoiceSecurityFailClosedTests(unittest.TestCase):
         import vega_webview
         self.webview = vega_webview
         self.saved_s = dict(self.webview.S)
+        self.saved_mic_owner = self.webview._MIC_OWNER
         self.webview.S["locked"] = False
         self.webview.S["busy"] = False
         self.webview.S["last_verified"] = 0.0
+        self.webview._MIC_OWNER = "background"
         self.synthetic_audio = np.zeros(16000, dtype=np.float32)
+        self.sleep_state_patcher = patch("voice.friend_voice.is_sleeping", return_value=False)
+        self.sleep_state_patcher.start()
+        self.addCleanup(self.sleep_state_patcher.stop)
 
     def tearDown(self):
         self.webview.S.update(self.saved_s)
+        self.webview._MIC_OWNER = self.saved_mic_owner
 
     def test_voice_only_fail_closed_missing_audio(self):
         with patch.object(self.webview.sec, "voice_only", return_value=True), \

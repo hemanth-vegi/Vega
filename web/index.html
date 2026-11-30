@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Vega</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="highlight.css">
-  <link rel="stylesheet" href="style.css?v=2.7.0">
-  <link rel="stylesheet" href="hud.css?v=2.7.1">
-  <script src="marked.min.js"></script>
-  <script src="highlight.min.js"></script>
+  <link rel="stylesheet" href="highlight.css?v=2.7.3">
+  <link rel="stylesheet" href="style.css?v=2.7.5">
+  <link rel="stylesheet" href="hud.css?v=2.7.5">
+  <script src="marked.min.js?v=2.7.5"></script>
+  <script src="highlight.min.js?v=2.7.5"></script>
 </head>
 <body class="dark-theme">
   <div id="app-container">
@@ -137,23 +137,15 @@
           <!-- Hybrid Brain Model Selector Dropdown -->
           <div class="hybrid-brain-select-wrap" title="Select Hybrid AI Engine">
             <select id="hybrid-model-select" name="hybrid-model-select" class="hybrid-model-dropdown" aria-label="Hybrid AI model selector">
-              <option value="auto" selected>Auto (Smart Route)</option>
-              <option value="groq">Groq (Cloud)</option>
-              <option value="gemini">Gemini (Cloud)</option>
-              <option value="nvidia">NVIDIA NIM (Cloud)</option>
-              <option value="openrouter">OpenRouter (Cloud)</option>
-              <option value="ollama">Laptop (Qwen Local)</option>
+              <option value="auto" selected>Auto (Smart Cloud → Local)</option>
+              <option value="gemini-cloud">Gemini (Cloud)</option>
+              <option value="groq-cloud">Groq (Cloud)</option>
+              <option value="nvidia-cloud">NVIDIA (Cloud)</option>
+              <option value="openrouter-cloud">OpenRouter (Cloud)</option>
+              <option value="ollama-local">Local Ollama (Qwen)</option>
             </select>
           </div>
 
-          <!-- Network Mode Selector Dropdown -->
-          <div class="network-mode-select-wrap" title="Network Connection Mode: Auto, Low-Data, or Offline">
-            <select id="network-mode-select" name="network-mode-select" class="network-mode-dropdown" aria-label="Network mode selector">
-              <option value="auto">Net: Auto</option>
-              <option value="low_data">Net: Low-Data</option>
-              <option value="offline_only">Net: Offline</option>
-            </select>
-          </div>
         </div>
 
         <div class="header-right">
@@ -259,7 +251,7 @@
           <span class="telemetry-compact-sep">·</span>
           <span class="telemetry-compact-item highlight" id="hud-compact-vram">VRAM --M</span>
           <span class="telemetry-compact-sep">·</span>
-          <span class="telemetry-compact-item" id="hud-compact-brain">Qwen / Gemini</span>
+          <span class="telemetry-compact-item" id="hud-actual-brain">Ready</span>
         </div>
 
         <div class="compact-hud-actions">
@@ -267,13 +259,19 @@
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="4" r="1.5"/><circle cx="12" cy="20" r="1.5"/></svg>
             <span>Focus Orb</span>
           </button>
-          <button type="button" id="hud-pill-interview" class="compact-hud-btn hud-pill-interview-btn" title="Start 10-minute mock interview session">🎯 Mock Interview</button>
-          <button type="button" id="hud-pill-screen" class="compact-hud-btn hud-pill-screen-btn" title="Analyze active screen with Gemini Vision">🖥️ Look at Screen</button>
-          <button type="button" id="hud-pill-clipboard" class="compact-hud-btn hud-pill-clipboard-btn" title="Diagnose copied error or code from clipboard">📋 Explain Clipboard</button>
-          <button type="button" id="hud-pill-persona" class="compact-hud-btn hud-pill-persona-btn" title="Toggle between ₹0 Friend & Pro Persona">👥 Persona: Friend</button>
-          <button type="button" id="hud-pill-coach" class="compact-hud-btn hud-pill-coach-btn" title="Toggle Interview English phrasing tips">💡 English Coach: OFF</button>
+          <details class="compact-hud-tools">
+            <summary class="compact-hud-btn" aria-label="Open secondary tools">Tools</summary>
+            <div class="compact-hud-tools-menu">
+              <button type="button" id="hud-pill-interview" class="compact-hud-btn hud-pill-interview-btn" title="Start 10-minute mock interview session">🎯 Mock Interview</button>
+              <button type="button" id="hud-pill-screen" class="compact-hud-btn hud-pill-screen-btn" title="Analyze active screen with Gemini Vision">🖥️ Look at Screen</button>
+              <button type="button" id="hud-pill-clipboard" class="compact-hud-btn hud-pill-clipboard-btn" title="Diagnose copied error or code from clipboard">📋 Explain Clipboard</button>
+              <button type="button" id="hud-pill-coach" class="compact-hud-btn hud-pill-coach-btn" title="Toggle Interview English phrasing tips">💡 English Coach: OFF</button>
+            </div>
+          </details>
+          <button type="button" id="hud-pill-persona" class="compact-hud-btn hud-pill-persona-btn" title="Toggle between Friend & Pro Persona">👥 Persona: Friend</button>
           <button type="button" id="hud-pill-sleep" class="compact-hud-btn hud-pill-sleep-btn" title="Toggle between Silent Sleep Mode and Active Listening">🌙 Go Silent</button>
-          <button type="button" id="hud-interrupt-btn" class="compact-hud-btn danger" title="Stop audio playback and active thinking">⏹ Stop</button>
+          <button type="button" id="hud-interrupt-compact-btn" class="compact-hud-btn danger" title="Stop audio playback and active thinking">⏹ Stop</button>
+          <button type="button" id="hud-interrupt-btn" class="compact-hud-btn danger" style="display:none;" title="Stop audio playback and active thinking" aria-hidden="true">⏹ Stop</button>
         </div>
       </div>
 
@@ -298,8 +296,9 @@
             <div id="hud-stat-vram" class="hud-stat-value highlight">-- MB</div>
           </div>
           <div>
-            <div class="hud-stat-title">Active AI Brain</div>
-            <div id="hud-stat-model" class="hud-stat-value">Qwen 2.5 / Gemini</div>
+            <div class="hud-stat-title">Selected AI Brain</div>
+            <select id="hud-brain-select" class="hud-brain-selector" aria-label="Focus Orb AI brain selector"></select>
+            <div id="hud-stat-model" class="hud-stat-value">Local model: not loaded</div>
           </div>
         </div>
 
@@ -310,7 +309,7 @@
           <div style="margin-top:10px;" class="hud-stat-title">Network Mode</div>
           <div id="hud-strip-network" class="hud-stat-value">Online 5-Brain</div>
           <div style="margin-top:10px;" class="hud-stat-title">Persona Mode</div>
-          <div id="hud-strip-persona" class="hud-stat-value highlight">₹0 Friend (Telugu/Tenglish)</div>
+          <div id="hud-strip-persona" class="hud-stat-value highlight">Friend (Telugu/Tenglish)</div>
           <div style="margin-top:10px;" class="hud-stat-title">English Coach</div>
           <div id="hud-strip-coach" class="hud-stat-value">OFF</div>
         </div>
@@ -328,16 +327,11 @@
           <div class="hud-mode-pill-wrap">
             <span id="hud-state-badge" class="hud-state-badge">IDLE</span>
             <span id="hud-active-mode-badge" class="hud-mode-badge" style="cursor: pointer;" title="Click to toggle Chat / Work Mode">CHAT MODE</span>
-            <button type="button" id="hud-interrupt-btn" class="hud-interrupt-btn" title="Stop audio playback and cancel active thinking">⏹ Stop</button>
           </div>
 
           <!-- Quick Action Pills below the reactor -->
           <div class="hud-quick-pills">
-            <button type="button" id="hud-pill-clipboard-focus" class="hud-pill-btn hud-pill-clipboard-btn" title="Diagnose copied error or code from clipboard">📋 Explain Clipboard</button>
-            <button type="button" id="hud-pill-screen-focus" class="hud-pill-btn hud-pill-screen-btn" title="Analyze active screen with Gemini Vision">🖥️ Look at Screen</button>
-            <button type="button" id="hud-pill-interview-focus" class="hud-pill-btn hud-pill-interview-btn" title="Start 10-minute mock interview session">🎯 Mock Interview</button>
-            <button type="button" id="hud-pill-persona-focus" class="hud-pill-btn hud-pill-persona-btn" title="Toggle between ₹0 Friend & Pro Persona">👥 Persona: Friend</button>
-            <button type="button" id="hud-pill-coach-focus" class="hud-pill-btn hud-pill-coach-btn" title="Toggle Interview English phrasing tips">💡 English Coach: OFF</button>
+            <button type="button" id="hud-pill-persona-focus" class="hud-pill-btn hud-pill-persona-btn" title="Toggle between Friend & Pro Persona">👥 Persona: Friend</button>
           </div>
 
           <!-- Bottom Panel: Live Transcript & Input Bar -->
@@ -1394,6 +1388,33 @@
           <div class="setting-hint">Private mode keeps chat on this laptop. Cloud speech and Telegram are separate settings and can still send data online.</div>
         </div>
 
+        <section class="setting-group profile-contacts-settings" aria-labelledby="profile-contacts-title">
+          <div id="profile-contacts-title" class="setting-title">Profile &amp; Contacts</div>
+          <label for="profile-name-input">Your name</label>
+          <input id="profile-name-input" name="profile-name-input" class="settings-form-input" type="text" maxlength="60" autocomplete="name">
+          <label for="profile-about-input">About you</label>
+          <textarea id="profile-about-input" name="profile-about-input" class="settings-form-input" rows="2" maxlength="1500"></textarea>
+          <label for="profile-style-input">How Vega should answer</label>
+          <textarea id="profile-style-input" name="profile-style-input" class="settings-form-input" rows="2" maxlength="800"></textarea>
+          <button id="profile-save-btn" class="mini-btn" type="button">Save Profile</button>
+
+          <div class="setting-divider"></div>
+          <div class="setting-label">Contacts for WhatsApp</div>
+          <div class="setting-hint">Numbers stay on this laptop. Vega opens the WhatsApp chat; you choose whether to call or send a message.</div>
+          <label for="contact-name-input">Name</label>
+          <input id="contact-name-input" name="contact-name-input" class="settings-form-input" type="text" maxlength="80" autocomplete="off">
+          <label for="contact-aliases-input">Aliases</label>
+          <input id="contact-aliases-input" name="contact-aliases-input" class="settings-form-input" type="text" maxlength="400" placeholder="Mom, Amma" autocomplete="off">
+          <label for="contact-phone-input">Phone / WhatsApp number</label>
+          <input id="contact-phone-input" name="contact-phone-input" class="settings-form-input" type="tel" maxlength="24" autocomplete="tel">
+          <div class="inline-row">
+            <button id="contact-save-btn" class="mini-btn accent" type="button">Save Contact</button>
+            <button id="contact-clear-btn" class="mini-btn" type="button">Clear</button>
+          </div>
+          <div id="contacts-list" class="settings-contact-list" aria-live="polite"></div>
+          <div id="profile-contacts-msg" class="setting-hint" role="status" aria-live="polite"></div>
+        </section>
+
         <div class="setting-group">
           <div class="setting-title">Agent providers</div>
           <div class="setting-hint" id="agent-settings-status">Review installation, local connection, and free-use status before sending an agent task.</div>
@@ -1413,6 +1434,21 @@
             <input type="checkbox" id="voice-toggle-check" name="voice-toggle-check" checked aria-label="Toggle voice output">
             <span class="slider"></span>
           </label>
+        </div>
+
+        <div class="setting-group">
+          <label for="vega-voice-select">Vega Voice</label>
+          <div class="inline-row">
+            <select id="vega-voice-select" name="vega-voice-select" class="settings-select" aria-label="Vega voice" style="flex:1;min-width:0;">
+              <option value="en-IN-NeerjaNeural">Neerja · Indian English (default)</option>
+              <option value="en-US-AriaNeural">Aria · US English</option>
+              <option value="en-US-JennyNeural">Jenny · US English</option>
+              <option value="te-IN-ShrutiNeural">Shruti · Telugu</option>
+              <option value="windows-sapi">Windows local voice · offline</option>
+            </select>
+            <button id="vega-voice-test" type="button" class="mini-btn accent">Test Voice</button>
+          </div>
+          <div id="vega-voice-status" class="setting-hint" role="status" aria-live="polite">Chat and Focus Orb use the same voice.</div>
         </div>
 
         <div class="setting-row">
@@ -1461,7 +1497,7 @@
         <div class="setting-group">
           <label for="persona-mode-select">Persona & Tone Mode</label>
           <select id="persona-mode-select" name="persona-mode-select" class="settings-select" aria-label="Persona and Tone Mode">
-            <option value="friend">₹0 Friend (Warm, Witty, Conversational Telugu/Tenglish)</option>
+            <option value="friend">Friend (Warm, Witty, Conversational Telugu/Tenglish)</option>
             <option value="pro">Professional AI (Direct, Precise, Concise Engineering)</option>
           </select>
           <div class="setting-hint">Friend mode brings playful Telugu banter and deep encouragement; Pro mode stays formal and technical.</div>
@@ -1577,8 +1613,18 @@
           <div id="openrouter-key-status" class="setting-hint"></div>
           <div class="inline-row"><input type="password" id="mistral-key-input" name="mistral-key-input" placeholder="Mistral key (console.mistral.ai)" autocomplete="off" aria-label="Mistral API Key"><button id="mistral-key-save" class="mini-btn accent">Save</button></div>
           <div id="mistral-key-status" class="setting-hint"></div>
-          <div class="inline-row"><input type="password" id="nvidia-key-input" name="nvidia-key-input" placeholder="NVIDIA key (build.nvidia.com, phone check)" autocomplete="off" aria-label="NVIDIA API Key"><button id="nvidia-key-save" class="mini-btn accent">Save</button></div>
+          <div class="inline-row"><input type="password" id="nvidia-key-input" name="nvidia-key-input" placeholder="NVIDIA key (nvapi-...)" autocomplete="off" aria-label="NVIDIA API Key"><button id="nvidia-key-save" class="mini-btn accent">Save</button></div>
           <div id="nvidia-key-status" class="setting-hint"></div>
+          <div class="inline-row"><input type="password" id="cohere-key-input" name="cohere-key-input" placeholder="Cohere key (dashboard.cohere.com)" autocomplete="off" aria-label="Cohere API Key"><button id="cohere-key-save" class="mini-btn accent">Save</button></div>
+          <div id="cohere-key-status" class="setting-hint"></div>
+          <div class="inline-row">
+            <input type="text" id="cloudflare-account-input" name="cloudflare-account-input" placeholder="Cloudflare Account ID" autocomplete="off" aria-label="Cloudflare Account ID" style="flex:1;">
+            <input type="password" id="cloudflare-key-input" name="cloudflare-key-input" placeholder="Cloudflare API Token" autocomplete="off" aria-label="Cloudflare API Token" style="flex:1;">
+            <button id="cloudflare-key-save" class="mini-btn accent">Save</button>
+          </div>
+          <div id="cloudflare-key-status" class="setting-hint"></div>
+          <div class="inline-row"><input type="password" id="zai-key-input" name="zai-key-input" placeholder="Z.ai key (api.z.ai)" autocomplete="off" aria-label="Z.ai API Key"><button id="zai-key-save" class="mini-btn accent">Save</button></div>
+          <div id="zai-key-status" class="setting-hint"></div>
           <div class="inline-row"><button id="brains-refresh" class="mini-btn">Which brains are ready?</button></div>
           <div id="brains-list" class="setting-hint"></div>
         </div>
@@ -1816,14 +1862,13 @@
     </div>
   </div>
 
-  <script src="api_client.js?v=2.7.0"></script>
-  <script src="lablog.js?v=2.7.0"></script>
+  <script src="api_client.js?v=2.7.5"></script>
+  <script src="lablog.js?v=2.7.5"></script>
   <script>window.VegaFrontendVersion = "__VEGA_BUILD_VERSION__";</script>
-  <script src="settings.js?v=2.7.0"></script>
-  <script src="app.js?v=2.7.0"></script>
-  <script src="work_mode.js?v=2.7.0"></script>
-  <script src="career.js?v=2.7.0"></script>
-  <script src="hud.js?v=2.7.1"></script>
-  <script src="spec_compiler.js"></script>
+  <script src="settings.js?v=2.7.5"></script>
+  <script src="app.js?v=2.7.5"></script>
+  <script src="work_mode.js?v=2.7.5"></script>
+  <script src="career.js?v=2.7.5"></script>
+  <script src="hud.js?v=2.7.5"></script>
 </body>
 </html>

@@ -8,8 +8,9 @@ Language: common Telugu / Tenglish phrases turned into commands, plus words user
          ("when I say mama I mean Ravi"), saved in my_words.json on this laptop.
 """
 
-import difflib
 import base64
+import difflib
+import json
 import os
 import re
 import subprocess
@@ -299,18 +300,162 @@ def take_screenshot():
         return {"data": encoded, "mime_type": "image/png"}
 
 
+def normalize_app_name(raw_name: str) -> str:
+    """Normalize spoken or typed app names by stripping filler words and punctuation."""
+    if not raw_name:
+        return ""
+    n = raw_name.lower().strip()
+    n = re.sub(r"[,._/\\-]+", " ", n)
+    n = re.sub(r"\s+", " ", n).strip()
+    n = re.sub(r"^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+vega\s+|vega\s+)+", "", n).strip()
+    n = re.sub(r"^(?:open|launch|start|run)\s+(?:up\s+)?", "", n).strip()
+    n = re.sub(r"\s+(?:please|for\s+me|thanks?|thank\s+you)$", "", n).strip()
+    n = re.sub(r"^(?:the\s+|my\s+|our\s+|this\s+)", "", n).strip()
+    if n not in ("browser", "app", "application", "exe", "program"):
+        n = re.sub(r"\s+(?:browser|app|application|software|program|exe)$", "", n).strip()
+        n = re.sub(r"^(?:browser|app|application)\s+", "", n).strip()
+    return n
+
+
+def resolve_app_executable(app_name: str):
+    """
+    Deterministically resolves an app to an executable path, UWP AppID, or protocol.
+    Returns dict: {'name': display_name, 'type': 'exe'|'protocol'|'app_id', 'target': str} or None.
+    Zero shell invocation.
+    """
+    clean = normalize_app_name(app_name)
+    if not clean:
+        return None
+
+    # Common aliases & standard install locations on Windows
+    roots = [os.environ.get(v) for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "APPDATA")]
+    roots = [r for r in roots if r and os.path.isdir(r)]
+
+    alias_map = {
+        "brave": {"name": "Brave", "rel": [r"BraveSoftware\Brave-Browser\Application\brave.exe"]},
+        "chrome": {"name": "Google Chrome", "rel": [r"Google\Chrome\Application\chrome.exe"]},
+        "edge": {"name": "Microsoft Edge", "rel": [r"Microsoft\Edge\Application\msedge.exe"]},
+        "firefox": {"name": "Mozilla Firefox", "rel": [r"Mozilla Firefox\firefox.exe"]},
+        "opera": {"name": "Opera", "rel": [r"Programs\Opera\opera.exe", r"Programs\Opera GX\opera.exe", r"Opera\opera.exe"]},
+        "vscode": {"name": "Visual Studio Code", "rel": [r"Programs\Microsoft VS Code\Code.exe", r"Microsoft VS Code\Code.exe"], "exe": "code"},
+        "vs code": {"name": "Visual Studio Code", "rel": [r"Programs\Microsoft VS Code\Code.exe", r"Microsoft VS Code\Code.exe"], "exe": "code"},
+        "code": {"name": "Visual Studio Code", "rel": [r"Programs\Microsoft VS Code\Code.exe", r"Microsoft VS Code\Code.exe"], "exe": "code"},
+        "visual studio code": {"name": "Visual Studio Code", "rel": [r"Programs\Microsoft VS Code\Code.exe", r"Microsoft VS Code\Code.exe"], "exe": "code"},
+        "virtualbox": {"name": "VirtualBox", "rel": [r"Oracle\VirtualBox\VirtualBox.exe"]},
+        "notepad": {"name": "Notepad", "sys_exe": "notepad.exe"},
+        "calculator": {"name": "Calculator", "sys_exe": "calc.exe", "protocol": "calculator:"},
+        "calc": {"name": "Calculator", "sys_exe": "calc.exe", "protocol": "calculator:"},
+        "paint": {"name": "Paint", "sys_exe": "mspaint.exe"},
+        "terminal": {"name": "Windows Terminal", "sys_exe": "wt.exe", "app_id": "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"},
+        "windows terminal": {"name": "Windows Terminal", "sys_exe": "wt.exe", "app_id": "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"},
+        "powershell": {"name": "PowerShell", "sys_exe": "powershell.exe"},
+        "cmd": {"name": "Command Prompt", "sys_exe": "cmd.exe"},
+        "command prompt": {"name": "Command Prompt", "sys_exe": "cmd.exe"},
+        "task manager": {"name": "Task Manager", "sys_exe": "taskmgr.exe"},
+        "taskmgr": {"name": "Task Manager", "sys_exe": "taskmgr.exe"},
+        "explorer": {"name": "File Explorer", "sys_exe": "explorer.exe"},
+        "file explorer": {"name": "File Explorer", "sys_exe": "explorer.exe"},
+        "files": {"name": "File Explorer", "sys_exe": "explorer.exe"},
+        "whatsapp": {"name": "WhatsApp", "protocol": "whatsapp:", "app_id": "WhatsApp"},
+        "settings": {"name": "Settings", "protocol": "ms-settings:"},
+        "spotify": {"name": "Spotify", "protocol": "spotify:", "rel": [r"Spotify\Spotify.exe"]},
+        "camera": {"name": "Camera", "protocol": "microsoft.windows.camera:"},
+    }
+
+    # 1. Check known alias map
+    entry = alias_map.get(clean)
+    if entry:
+        display_name = entry["name"]
+        for rel in entry.get("rel", []):
+            for r in roots:
+                cand = os.path.join(r, rel)
+                if os.path.isfile(cand):
+                    return {"name": display_name, "type": "exe", "target": cand}
+        if "protocol" in entry:
+            return {"name": display_name, "type": "protocol", "target": entry["protocol"]}
+        if "sys_exe" in entry:
+            return {"name": display_name, "type": "exe", "target": entry["sys_exe"]}
+        if "app_id" in entry:
+            return {"name": display_name, "type": "app_id", "target": entry["app_id"]}
+
+    # 2. Check apps_index.json exact or prefix match
+    try:
+        from vega_core import here
+        index_path = here("apps_index.json")
+        if os.path.isfile(index_path):
+            with open(index_path, "r", encoding="utf-8") as f:
+                apps = json.load(f)
+            for a in apps:
+                aname = str(a.get("name", "")).strip()
+                aid = str(a.get("id", "")).strip()
+                if aname.lower() == clean:
+                    return {"name": aname, "type": "app_id", "target": aid}
+            for a in apps:
+                aname = str(a.get("name", "")).strip()
+                aid = str(a.get("id", "")).strip()
+                if aname.lower().startswith(clean + " ") or aname.lower().replace(" ", "") == clean.replace(" ", ""):
+                    return {"name": aname, "type": "app_id", "target": aid}
+    except Exception:
+        pass
+
+    return None
+
+
+def launch_resolved_app(info: dict) -> bool:
+    """Launch an application from resolved info dictionary safely without shell invocation."""
+    if not info or not isinstance(info, dict) or not IS_WINDOWS:
+        return False
+    target = info.get("target")
+    kind = info.get("type", "exe")
+    if not target:
+        return False
+
+    if kind == "protocol":
+        try:
+            os.startfile(target)
+            return True
+        except (OSError, AttributeError):
+            pass
+
+    if kind == "app_id":
+        try:
+            subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + target], creationflags=NO_WINDOW)
+            return True
+        except OSError:
+            pass
+
+    if kind == "exe":
+        try:
+            subprocess.Popen([target], creationflags=NO_WINDOW)
+            return True
+        except OSError:
+            pass
+
+    return False
+
+
 def is_system_command(t: str) -> bool:
     """Detects if input is a PC control or app launch command."""
     if not t:
         return False
     t_clean = t.lower().strip()
+    t_clean = re.sub(r"^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+vega\s+|vega\s+)+", "", t_clean).strip()
     patterns = [
         r"^(?:open|launch|start|run|close|quit|exit|kill)\s+.+",
         r"^(?:set|put|make|turn|switch)?\s*(?:the\s+)?(?:volume|sound|brightness|wifi|bluetooth|radios?).*",
         r"^(?:mute|unmute|louder|quieter|max volume|full volume|min volume).*",
         r"^(?:take|capture)?\s*(?:a\s+)?(?:screenshot|screen grab|screen capture).*",
         r"^(?:shut ?down|restart|reboot|sleep|hibernate|lock)\s*(?:the|my|this)?\s*(?:laptop|pc|computer|system)?.*",
-        r"^(?:play|pause|stop|resume|next|previous)\s*(?:the\s+)?(?:track|song|music|media|video)?.*"
+        r"^(?:play|pause|stop|resume|next|previous)\s*(?:the\s+)?(?:track|song|music|media|video)?.*",
+        r"^(?:(?:whatsapp|video|voice)\s+)?call\s+.+",
+        r"^(?:message|text|whatsapp)\s+.+",
+        r"^(?:(?:open|launch|start|go to)\s+whatsapp|on\s+whatsapp|in\s+whatsapp)\s+(?:and\s+|then\s+)?(?:call|message|text|chat)\b.+",
+        r"^(?:(?:add|save|new)\s+(?:a\s+)?contact|(?:remove|delete|forget)\s+contact)\b.+",
+        r"^(?:(?:show|list)\s+)?(?:my\s+|all\s+)?contacts$",
+        r"^(?:open\s+)?(?:my\s+)?(?:whatsapp\s+)?chat\s+with\s+.+",
+        r"^(?:set|create|add)?\s*(?:a\s+)?(?:timer|alarm|reminder)\b.*",
+        r"^(?:remind\s+me)\b.*",
+        r"^(?:cancel|stop|delete|clear|show|list)\s+(?:all\s+)?(?:timers?|alarms?|reminders?).*"
     ]
     return any(re.match(p, t_clean) for p in patterns)
 

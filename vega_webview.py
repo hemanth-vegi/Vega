@@ -62,7 +62,7 @@ BIND_HOST = os.environ.get("HOST", "0.0.0.0" if IS_HEADLESS else "127.0.0.1")
 WEB_DIR = os.path.join(BASE_DIR, "web")
 URL = f"http://{BIND_HOST}:{PORT}"
 APP_URL = f"http://{BIND_HOST}:{PORT}/?window=vega_standalone"
-VERSION = "2026-11-25-v8"   # also embedded in the page so stale Edge app windows reload updated frontend code
+VERSION = "2026-11-18-v7"   # also embedded in the page so stale Edge app windows reload updated frontend code
 
 # ---------------------------------------------------------------- log (kept small: it was 18 MB before)
 log = logging.getLogger("vega")
@@ -1013,6 +1013,18 @@ def after_answer(out, spoken):
 
 def speak(out, prompt_text=None):
     if cfg.get("voice_on", True) and not S["locked"]:
+        try:
+            from career.db import get_career_setting
+            from voice.friend_voice import DEFAULT_VOICE_ID, WINDOWS_SAPI_VOICE_ID, SUPPORTED_TTS_VOICES
+            selected_voice = get_career_setting("tts_voice", DEFAULT_VOICE_ID)
+            if selected_voice not in SUPPORTED_TTS_VOICES:
+                selected_voice = DEFAULT_VOICE_ID
+            mouth.use_local_sapi = selected_voice == WINDOWS_SAPI_VOICE_ID
+            if not mouth.use_local_sapi:
+                mouth.english_voice = selected_voice
+                mouth.telugu_voice = selected_voice
+        except Exception:
+            mouth.use_local_sapi = False
         user_p = _coerce_text(prompt_text or getattr(vega, "_last_user_prompt", "") or "").lower()
         is_explain_query = bool(re.search(
             r"\b(explain(?:ing)?|in your (?:own )?words|full chat|everything|detail|walk me through|break (?:it )?down)\b",
@@ -1055,6 +1067,7 @@ def run_command(text, spoken=True):
             resp_text = _coerce_text(out.get("text", "") if isinstance(out, dict) else out)
             store.add(chat, "vega", resp_text)
             broadcast_event("voice_response", {"text": resp_text, "source_label": out.get("source_label", "Vega") if isinstance(out, dict) else "Vega",
+                                               "model": out.get("model") if isinstance(out, dict) else "",
                                                "chat_id": chat["id"], "open_tab": "lablog" if isinstance(out, dict) and out.get("open_lablog") else None})
             speak(out, prompt_text=text)
             pop("Vega", resp_text, 12)
@@ -1198,7 +1211,7 @@ def quick_submit(text):
         store.add(chat, "vega", out.get("text", ""))
         broadcast_event("voice_input", {"text": text, "chat_id": chat["id"]})
         broadcast_event("voice_response", {"text": out.get("text", ""), "source_label": out.get("source_label", "Vega"),
-                                           "chat_id": chat["id"]})
+                                           "model": out.get("model", ""), "chat_id": chat["id"]})
         popups.bar_result(out.get("text", ""))
         speak(out)
         if out.get("open_lablog"):
@@ -1490,6 +1503,10 @@ _gemini_check = {"t": 0.0, "ok": False}
 def brain_label():
     if cfg.get("private_mode", False):
         return "Private (laptop only)"
+    from tools.telemetry import get_active_cloud_provider_name
+    cloud = get_active_cloud_provider_name()
+    if cloud and cloud != "Cloud":
+        return f"Online ({cloud})"
     key = cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")
     if not key:
         backups = vega.extra_keys()
@@ -1512,9 +1529,49 @@ def brain_label():
 def get_status():
     if S["locked"]:
         return as_json({"locked": True, "status_text": "Locked", "version": VERSION})
-    return as_json({"brain_mode": brain_label(), "listening_on": bool(cfg.get("wake_word_on", True)),
+    provider_names = ("gemini", *EXTRA_PROVIDERS.keys())
+    configured_providers = []
+    provider_states = {}
+    probe_cache = vega.__dict__.get("_brain_probe_cache", {})
+    for name in provider_names:
+        key = vega._provider_key(name)
+        if not key:
+            provider_states[name] = "nokey"
+            continue
+        configured_providers.append(name)
+        cached = probe_cache.get(name)
+        if cached and cached[0] == vega._key_fingerprint(key) and cached[1] > time.time():
+            provider_states[name] = cached[2]
+        else:
+            provider_states[name] = "configured"
+    chat_model = cfg.get("chat_model") if isinstance(cfg.get("chat_model"), dict) else {
+        "id": "auto", "provider": "auto", "model": "auto"
+    }
+    optional_brains = [name for name in ("cerebras", "mistral", "cohere", "cloudflare", "zai") if name in configured_providers]
+    from tools.telemetry import get_active_cloud_provider_name
+    active_cloud = get_active_cloud_provider_name()
+    keys_status = {
+        "telegram": bool(cfg.get("telegram_token") or os.environ.get("TELEGRAM_TOKEN")),
+        "gemini": bool(cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
+        "groq": bool(cfg.get("groq_api_key") or os.environ.get("GROQ_API_KEY")),
+        "nvidia": bool((cfg.get("nvidia_api_key") or os.environ.get("NVIDIA_API_KEY", "")).startswith("nvapi-")),
+        "cohere": bool(cfg.get("cohere_api_key") or os.environ.get("COHERE_API_KEY")),
+        "cloudflare": bool((cfg.get("cloudflare_api_key") or os.environ.get("CLOUDFLARE_API_KEY") or os.environ.get("CLOUDFLARE_API_TOKEN")) and (cfg.get("cloudflare_account_id") or os.environ.get("CLOUDFLARE_ACCOUNT_ID"))),
+        "zai": bool(cfg.get("zai_api_key") or os.environ.get("ZAI_API_KEY") or os.environ.get("GLM_API_KEY")),
+        "openrouter": bool(cfg.get("openrouter_api_key") or os.environ.get("OPENROUTER_API_KEY")),
+        "cerebras": bool(cfg.get("cerebras_api_key") or os.environ.get("CEREBRAS_API_KEY")),
+        "mistral": bool(cfg.get("mistral_api_key") or os.environ.get("MISTRAL_API_KEY")),
+    }
+    return as_json({"brain_mode": brain_label(), "active_cloud_provider": active_cloud,
+                    "listening_on": bool(cfg.get("wake_word_on", True)),
                     "voice_on": bool(cfg.get("voice_on", True)), "locked": S["locked"], "status_text": ready_text(),
-                    "active_chat_id": active_chat_id, "version": VERSION})
+                    "active_chat_id": active_chat_id, "version": VERSION,
+                    "brain_options": ["auto", "gemini", "groq", "nvidia", "openrouter", *optional_brains, "ollama"],
+                    "configured_providers": configured_providers, "provider_states": provider_states,
+                    "keys": keys_status,
+                    "chat_model": chat_model, "active_model": getattr(vega, "last_model", ""),
+                    "gemini_model": os.getenv("GEMINI_MODEL", cfg.get("cloud_model", "gemini-3.5-flash")),
+                    "gemini_lite_model": os.getenv("GEMINI_LITE_MODEL", "gemini-3.5-flash-lite")})
 
 
 @route("/api/activity", method="POST")
@@ -1641,6 +1698,14 @@ def mic_stop():
 @route("/api/stop", method="POST")
 def stop_answer():
     vega.stop()
+    mouth.stop()
+    return as_json({"ok": True})
+
+
+@route("/api/voice/stop", method=["POST", "OPTIONS"])
+def stop_voice_playback():
+    if request.method == "OPTIONS":
+        return as_json({"status": "ok"})
     mouth.stop()
     return as_json({"ok": True})
 
@@ -2269,26 +2334,42 @@ def settings_lock_on_start_endpoint():
 # ---- keys (pasted in Settings; saved only in .env, never shown again or written to a log)
 @route("/api/keys", method="POST")
 def save_keys():
-    data = body()
+    from llm.engine import clear_invalid_provider_key
+    data = body() or {}
     result = {"ok": True}
     tok = str(data.get("telegram_token") or "").strip()
     if tok and not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", tok):
         return as_json({"ok": False, "error": "That Telegram token doesn't look right. Copy it again from @BotFather."})
-    key = str(data.get("gemini_api_key") or "").strip()
+    key = str(data.get("gemini_api_key") or data.get("google_api_key") or "").strip()
     if key and (len(key) < 20 or re.search(r"\s", key)):
         return as_json({"ok": False, "error": "That Gemini key doesn't look right. Copy the whole key again."})
+
+    cf_account = str(data.get("cloudflare_account_id") or "").strip()
+    cf_key = str(data.get("cloudflare_api_key") or data.get("cloudflare_api_token") or "").strip()
+    if cf_account and re.search(r"\s", cf_account):
+        return as_json({"ok": False, "error": "That Cloudflare Account ID doesn't look right. Account IDs do not have spaces."})
+    if cf_key and (len(cf_key) < 15 or re.search(r"\s", cf_key)):
+        return as_json({"ok": False, "error": "That Cloudflare API key doesn't look right. Copy the whole token again."})
+
     provider_keys = {}
     for name, prov in EXTRA_PROVIDERS.items():
+        if name == "cloudflare":
+            continue
         k2 = str(data.get(name + "_api_key") or "").strip()
-        if k2 and (len(k2) < 20 or re.search(r"\s", k2)):
-            return as_json({"ok": False, "error": f"That {prov['label']} key doesn't look right. Copy the whole key again."})
+        if k2:
+            if name == "nvidia":
+                if not k2.startswith("nvapi-"):
+                    return as_json({"ok": False, "error": "That NVIDIA key doesn't look right. NVIDIA API keys must start with 'nvapi-'."})
+                if len(k2) < 20 or re.search(r"\s", k2):
+                    return as_json({"ok": False, "error": "That NVIDIA key doesn't look right. Copy the whole key again."})
+            elif len(k2) < 10 or re.search(r"\s", k2):
+                return as_json({"ok": False, "error": f"That {prov['label']} key doesn't look right. Copy the whole key again."})
         provider_keys[name] = k2
+
+    env_updates = {}
     if tok:
         old = str(cfg.get("telegram_token") or "")
-        try:
-            save_config_value("telegram_token", tok)
-        except OSError as e:
-            return as_json({"ok": False, "error": f"Couldn't save the Telegram token: {e}"})
+        env_updates["TELEGRAM_TOKEN"] = tok
         os.environ["TELEGRAM_TOKEN"] = tok
         cfg["telegram_token"] = tok
         if old.split(":")[0] != tok.split(":")[0]:  # a different bot: the phone must say hi again
@@ -2298,13 +2379,12 @@ def save_keys():
         else:
             result["telegram"] = "Saved. Your phone link is back on."
         start_phone()
+
     if key:
-        try:
-            save_config_value("gemini_api_key", key)
-        except OSError as e:
-            return as_json({"ok": False, "error": f"Couldn't save the Gemini key: {e}"})
+        env_updates["GEMINI_API_KEY"] = key
         os.environ["GEMINI_API_KEY"] = key
         cfg["gemini_api_key"] = key
+        clear_invalid_provider_key("gemini")
         _gemini_check["t"] = 0.0
         try:
             res = vega.gemini_chat("Reply with just the word OK.", [])
@@ -2312,18 +2392,44 @@ def save_keys():
             res = None
         result["gemini"] = (f"Connected ({res[1]}). I'll use Gemini when you're online." if res else
                             "Saved, but Gemini didn't answer. Check the key or your internet.")
+
+    if cf_account:
+        env_updates["CLOUDFLARE_ACCOUNT_ID"] = cf_account
+        os.environ["CLOUDFLARE_ACCOUNT_ID"] = cf_account
+        cfg["cloudflare_account_id"] = cf_account
+    if cf_key:
+        env_updates["CLOUDFLARE_API_KEY"] = cf_key
+        os.environ["CLOUDFLARE_API_KEY"] = cf_key
+        cfg["cloudflare_api_key"] = cf_key
+    if cf_account or cf_key:
+        clear_invalid_provider_key("cloudflare")
+        vega.__dict__.pop("_pm_cache", None)
+        has_acc = bool(cfg.get("cloudflare_account_id") or os.environ.get("CLOUDFLARE_ACCOUNT_ID"))
+        has_key = bool(cfg.get("cloudflare_api_key") or os.environ.get("CLOUDFLARE_API_KEY"))
+        if has_acc and has_key:
+            try:
+                res = vega.extra_chat("Reply with just the word OK.", [], system_instruction=None, only="cloudflare")
+            except Exception:
+                res = None
+            why = (vega.__dict__.get("_why") or {}).get("cloudflare", "")
+            result["cloudflare"] = (f"Connected ({res[1]}). I'll use Cloudflare in Auto-routing." if res else
+                                    f"Saved, but Cloudflare didn't answer: {why or 'check account ID, key or internet.'}")
+        else:
+            result["cloudflare"] = "Saved Cloudflare credentials. Ensure both Account ID and API Token are provided."
+
     for name, prov in EXTRA_PROVIDERS.items():
-        k2 = provider_keys[name]
+        if name == "cloudflare":
+            continue
+        k2 = provider_keys.get(name)
         if not k2:
             continue
-        try:
-            save_config_value(name + "_api_key", k2)
-        except OSError as e:
-            return as_json({"ok": False, "error": f"Couldn't save the {prov['label']} key: {e}"})
+        env_updates[prov["env"]] = k2
         os.environ[prov["env"]] = k2
         cfg[name + "_api_key"] = k2
-        vega.cfg[name + "_api_key"] = k2
+        if hasattr(vega, "cfg"):
+            vega.cfg[name + "_api_key"] = k2
         vega.__dict__.pop("_pm_cache", None)
+        clear_invalid_provider_key(name)
         try:
             res = vega.extra_chat("Reply with just the word OK.", [], system_instruction=None, only=name)
         except Exception:
@@ -2331,6 +2437,25 @@ def save_keys():
         why = (vega.__dict__.get("_why") or {}).get(name, "")
         result[name] = (f"Connected ({res[1]}). I'll use it when Gemini is busy or out of free messages." if res else
                         f"Saved, but {prov['label']} didn't work: {why or 'no answer. Check the key or your internet.'}")
+
+    if env_updates:
+        try:
+            update_env_file_inplace(env_updates)
+        except OSError as e:
+            return as_json({"ok": False, "error": f"Couldn't save keys to .env: {e}"})
+
+    result["keys"] = {
+        "telegram": bool(cfg.get("telegram_token") or os.environ.get("TELEGRAM_TOKEN")),
+        "gemini": bool(cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
+        "groq": bool(cfg.get("groq_api_key") or os.environ.get("GROQ_API_KEY")),
+        "nvidia": bool((cfg.get("nvidia_api_key") or os.environ.get("NVIDIA_API_KEY", "")).startswith("nvapi-")),
+        "cohere": bool(cfg.get("cohere_api_key") or os.environ.get("COHERE_API_KEY")),
+        "cloudflare": bool((cfg.get("cloudflare_api_key") or os.environ.get("CLOUDFLARE_API_KEY") or os.environ.get("CLOUDFLARE_API_TOKEN")) and (cfg.get("cloudflare_account_id") or os.environ.get("CLOUDFLARE_ACCOUNT_ID"))),
+        "zai": bool(cfg.get("zai_api_key") or os.environ.get("ZAI_API_KEY") or os.environ.get("GLM_API_KEY")),
+        "openrouter": bool(cfg.get("openrouter_api_key") or os.environ.get("OPENROUTER_API_KEY")),
+        "cerebras": bool(cfg.get("cerebras_api_key") or os.environ.get("CEREBRAS_API_KEY")),
+        "mistral": bool(cfg.get("mistral_api_key") or os.environ.get("MISTRAL_API_KEY")),
+    }
     return as_json(result)
 
 
@@ -2408,7 +2533,8 @@ def update_setting():
         provider = str(v.get("provider") or "").strip()
         model = str(v.get("model") or "").strip()
         model_id = str(v.get("id") or "").strip()
-        valid_providers = {"auto", "groq", "gemini", "ollama", "local"}
+        valid_providers = {"auto", "groq", "gemini", "nvidia", "openrouter", "cerebras", "mistral",
+                           "ollama", "local"}
         if provider not in valid_providers or not model or not model_id:
             return as_json({"ok": False, "error": "Unsupported chat model selection."})
         save_config_value("chat_model", v)
@@ -3190,209 +3316,6 @@ def workspace_parse_diff():
     return as_json({"ok": True, "diff": parsed})
 
 
-@route("/api/spec/compile", method="POST")
-def spec_compile_endpoint():
-    from integrations.vega_ide_spec import is_ide_bridge_enabled
-
-    if not is_ide_bridge_enabled():
-        return as_json({"ok": False, "disabled": True})
-    try:
-        from integrations.spec_compiler import compile_spoken_spec
-
-        data = body()
-        payload = compile_spoken_spec(
-            transcript=data.get("transcript", ""),
-            workspace_root=str(data.get("workspace_root") or WORKSPACE_ROOT),
-            title=str(data.get("title") or ""),
-            ide_context=data.get("ide_context") if isinstance(data.get("ide_context"), dict) else {},
-            approval_tier=str(data.get("approval_tier") or "apply_edits"),
-        )
-        return as_json({"ok": True, "payload": payload})
-    except Exception as exc:
-        response.status = 400
-        return as_json({"ok": False, "error": str(exc)})
-
-
-@route("/api/spec/revise", method="POST")
-def spec_revise_endpoint():
-    from integrations.vega_ide_spec import is_ide_bridge_enabled
-
-    if not is_ide_bridge_enabled():
-        return as_json({"ok": False, "disabled": True})
-    try:
-        from integrations.spec_compiler import revise_spoken_spec
-        from integrations.vega_ide_spec import validate_handoff_payload
-
-        data = body()
-        payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
-        validation = validate_handoff_payload(payload)
-        if not validation["ok"]:
-            response.status = 400
-            return as_json({"ok": False, "errors": validation["errors"]})
-        revised = revise_spoken_spec(payload, str(data.get("feedback") or ""))
-        return as_json({"ok": True, "payload": revised})
-    except Exception as exc:
-        response.status = 400
-        return as_json({"ok": False, "error": str(exc)})
-
-
-@route("/api/spec/ide-context", method="GET")
-def spec_ide_context_endpoint():
-    from integrations.vega_ide_spec import is_ide_bridge_enabled
-
-    if not is_ide_bridge_enabled():
-        return as_json({"ok": False, "disabled": True})
-    try:
-        from integrations.ide_context_bridge import fetch_ide_context
-
-        return as_json(fetch_ide_context())
-    except Exception:
-        return as_json({
-            "workspace_root": "",
-            "active_file": "",
-            "selected_text": "",
-            "recent_diagnostics": [],
-            "ide_online": False,
-        })
-
-
-@route("/api/spec/approve", method="POST")
-def spec_approve_endpoint():
-    from integrations.vega_ide_spec import is_ide_bridge_enabled
-
-    if not is_ide_bridge_enabled():
-        return as_json({"ok": False, "disabled": True})
-    try:
-        from integrations.ide_context_bridge import gate_spec_approval
-        from integrations.vega_ide_spec import validate_handoff_payload
-
-        data = body()
-        payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
-        validation = validate_handoff_payload(payload)
-        if not validation["ok"]:
-            response.status = 400
-            return as_json({"ok": False, "errors": validation["errors"]})
-        approved = data.get("approved") is True
-        tier = str(data.get("approval_tier") or payload.get("approval_tier") or "apply_edits")
-        result = gate_spec_approval(payload, approved=approved, approval_tier=tier)
-        return as_json({"ok": True, "payload": result})
-    except Exception as exc:
-        response.status = 400
-        return as_json({"ok": False, "error": str(exc)})
-
-
-@route("/api/spec/dispatch", method="POST")
-def spec_dispatch_endpoint():
-    from integrations.vega_ide_spec import is_ide_bridge_enabled
-
-    if not is_ide_bridge_enabled():
-        return as_json({"ok": False, "disabled": True})
-    try:
-        from integrations.handoff_dispatcher import start_dispatch
-        from integrations.ide_context_bridge import gate_spec_approval
-        from integrations.vega_ide_spec import validate_handoff_payload
-
-        data = body()
-        payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
-        validation = validate_handoff_payload(payload)
-        if not validation["ok"]:
-            response.status = 400
-            return as_json({"ok": False, "errors": validation["errors"]})
-        approved = payload.get("approved_by_user") is True
-        gated = gate_spec_approval(payload, approved=approved, approval_tier=payload.get("approval_tier", "apply_edits"))
-        if gated.get("status") == "awaiting_approval":
-            return as_json({
-                "ok": False,
-                "status": "awaiting_approval",
-                "reason": "explicit_approval_required",
-            })
-        if gated.get("approval_tier") == "apply_edits" and gated.get("mode") != "plan_and_apply":
-            response.status = 400
-            return as_json({"ok": False, "error": "apply_edits requires plan_and_apply mode"})
-        initial = start_dispatch(
-            gated,
-            endpoint=os.getenv("VEGA_IDE_ENDPOINT"),
-            on_status=lambda state: broadcast_event("spec_status", state),
-        )
-        if not initial.get("ok"):
-            return as_json(initial)
-        return as_json({"ok": True, "status": initial.get("status"), "spec_id": initial.get("spec_id"),
-                        "run_id": initial.get("run_id"), "seq": initial.get("seq")})
-    except Exception:
-        response.status = 400
-        return as_json({"ok": False, "error": "Could not start the Vega-IDE handoff."})
-
-
-@route("/api/spec/cancel", method="POST")
-def spec_cancel_endpoint():
-    from integrations.vega_ide_spec import is_ide_bridge_enabled
-
-    if not is_ide_bridge_enabled():
-        return as_json({"ok": False, "disabled": True})
-    try:
-        from integrations.handoff_dispatcher import cancel_run
-
-        data = body()
-        result = cancel_run(str(data.get("spec_id") or ""), str(data.get("run_id") or ""))
-        if result.get("ok"):
-            broadcast_event("spec_status", {key: value for key, value in result.items() if key != "ok"})
-        return as_json(result)
-    except Exception:
-        response.status = 400
-        return as_json({"ok": False, "error": "Could not cancel the Vega-IDE handoff."})
-
-
-@route("/api/spec/status/<spec_id>", method="GET")
-def spec_status_endpoint(spec_id):
-    from integrations.vega_ide_spec import is_ide_bridge_enabled
-
-    if not is_ide_bridge_enabled():
-        return as_json({"ok": False, "disabled": True})
-    try:
-        from integrations.handoff_dispatcher import build_debrief, get_spec_status
-
-        state = get_spec_status(spec_id)
-        if not state:
-            response.status = 404
-            return as_json({"ok": False, "error": "spec_run_not_found"})
-        result = {"ok": True, "state": state}
-        if state.get("status") in ("completed", "failed"):
-            is_silent = not bool(cfg.get("voice_on", True))
-            voice_busy = bool(S.get("busy")) or bool(S.get("locked"))
-            try:
-                from voice.friend_voice import is_sleeping
-
-                is_silent = is_silent or bool(is_sleeping())
-            except Exception:
-                pass
-            result["debrief"] = build_debrief(state, is_silent=is_silent, voice_busy=voice_busy)
-        return as_json(result)
-    except Exception:
-        response.status = 500
-        return as_json({"ok": False, "error": "Could not load the Vega-IDE handoff status."})
-
-
-@route("/api/spec/event", method="POST")
-def spec_event_endpoint():
-    from integrations.vega_ide_spec import is_ide_bridge_enabled
-
-    if not is_ide_bridge_enabled():
-        return as_json({"ok": False, "disabled": True})
-    try:
-        from integrations.handoff_dispatcher import accept_status_event, get_spec_status
-
-        data = body()
-        event = data.get("event") if isinstance(data.get("event"), dict) else data
-        if not accept_status_event(event, on_status=lambda state: broadcast_event("spec_status", state)):
-            response.status = 409
-            return as_json({"ok": False, "error": "stale_or_unknown_spec_event"})
-        state = get_spec_status(str(event.get("spec_id") or ""))
-        return as_json({"ok": True, "state": state})
-    except Exception:
-        response.status = 400
-        return as_json({"ok": False, "error": "Could not accept the Vega-IDE status event."})
-
-
 # Backward-compatible agent stubs so nothing breaks
 _AGENT_OPTIONS_EMPTY = {
     "providers": {}, "local_status": "Work Mode Active", "default_route": "local",
@@ -3447,13 +3370,16 @@ def get_auth_token():
 def get_telemetry_endpoint():
     vitals = get_hardware_vitals()
     try:
-        from career.db import get_network_mode
+        from career.db import get_network_mode, get_career_setting
         from llm.engine import is_offline_or_low_data
         net_mode = get_network_mode()
-        offline = is_offline_or_low_data() or (net_mode == "offline_only")
+        _restricted, effective_mode = is_offline_or_low_data()
+        offline = effective_mode in ("offline_only", "auto_offline")
         vitals["network_mode"] = net_mode
         vitals["offline_mode"] = offline
-        vitals["voice_engine"] = "Browser Fallback" if offline else "Edge-TTS (Neural)"
+        voice_pref = get_career_setting("tts_voice", "en-IN-NeerjaNeural")
+        vitals["voice_engine"] = ("Windows SAPI" if voice_pref == "windows-sapi" else
+                                   "Windows SAPI (Offline)" if offline else "Edge-TTS (Neural)")
     except Exception:
         vitals["voice_engine"] = "Edge-TTS (Neural)"
     return as_json({"ok": True, "data": vitals})
@@ -4430,12 +4356,123 @@ def interview_active_endpoint():
         return as_json({"status": "error", "error": str(exc)})
 
 
+@route("/api/settings/profile", method=["GET", "POST", "OPTIONS"])
+def settings_profile_endpoint():
+    if request.method == "OPTIONS":
+        return as_json({"ok": True, "status": "ok"})
+    try:
+        from vega_core import read_personal_json, write_personal_json
+
+        profile = read_personal_json("personal.json", {})
+        if not isinstance(profile, dict):
+            profile = {}
+        if request.method == "POST":
+            data = body() or {}
+            updated = dict(profile)
+            for field, limit in (("name", 80), ("about", 1200), ("style", 1200)):
+                if field not in data:
+                    continue
+                value = data[field]
+                if not isinstance(value, str):
+                    return as_json({"ok": False, "status": "error", "error": f"{field} must be text."})
+                updated[field] = "".join(ch for ch in value if ch.isprintable()).strip()[:limit]
+            write_personal_json("personal.json", updated)
+            profile = updated
+        return as_json({
+            "ok": True,
+            "status": "ok",
+            "profile": {field: str(profile.get(field) or "") for field in ("name", "about", "style")},
+        })
+    except Exception as exc:
+        return as_json({"ok": False, "status": "error", "error": str(exc)})
+
+
+@route("/api/settings/contacts", method=["GET", "POST", "OPTIONS"])
+def settings_contacts_endpoint():
+    if request.method == "OPTIONS":
+        return as_json({"ok": True, "status": "ok"})
+    try:
+        import re
+        from vega_core import read_personal_json, write_personal_json
+
+        contacts = read_personal_json("contacts.json", {})
+        if not isinstance(contacts, dict):
+            contacts = {}
+        if request.method == "GET":
+            items = []
+            for key, contact in contacts.items():
+                if not isinstance(contact, dict):
+                    continue
+                aliases = contact.get("aliases", [])
+                if isinstance(aliases, str):
+                    aliases = re.split(r"[,;\n]", aliases)
+                if not isinstance(aliases, list):
+                    aliases = []
+                items.append({
+                    "key": str(key),
+                    "name": str(contact.get("name") or ""),
+                    "aliases": [str(alias).strip()[:60] for alias in aliases if str(alias).strip()][:20],
+                    "phone": str(contact.get("phone") or ""),
+                })
+            items.sort(key=lambda contact: contact["name"].casefold())
+            return as_json({"ok": True, "status": "ok", "contacts": items})
+
+        data = body() or {}
+        action = str(data.get("action") or "").strip().lower()
+        if action == "delete":
+            key = str(data.get("key") or "").strip()
+            if not key or key not in contacts:
+                return as_json({"ok": False, "status": "error", "error": "Contact not found."})
+            contacts.pop(key)
+            write_personal_json("contacts.json", contacts)
+            return as_json({"ok": True, "status": "ok"})
+        if action != "save":
+            return as_json({"ok": False, "status": "error", "error": "Choose save or delete."})
+
+        name = data.get("name")
+        phone = data.get("phone")
+        if not isinstance(name, str) or not isinstance(phone, str):
+            return as_json({"ok": False, "status": "error", "error": "Contact name and phone are required."})
+        name = "".join(ch for ch in name if ch.isprintable()).strip()[:80]
+        phone = "".join(ch for ch in phone if ch.isprintable()).strip()[:40]
+        digits = re.sub(r"\D", "", phone)
+        if not name or not 7 <= len(digits) <= 15:
+            return as_json({"ok": False, "status": "error", "error": "Enter a contact name and a valid phone number."})
+
+        old_key = str(data.get("old_key") or "").strip()
+        if old_key and old_key not in contacts:
+            return as_json({"ok": False, "status": "error", "error": "Contact not found."})
+        key = name.lower()
+        if key in contacts and key != old_key:
+            return as_json({"ok": False, "status": "error", "error": "A contact with that name already exists."})
+
+        aliases = data.get("aliases", "")
+        if isinstance(aliases, str):
+            aliases = re.split(r"[,;\n]", aliases)
+        elif not isinstance(aliases, list):
+            aliases = []
+        clean_aliases = [
+            "".join(ch for ch in str(alias) if ch.isprintable()).strip()[:60]
+            for alias in aliases
+        ]
+        clean_aliases = [alias for alias in clean_aliases if alias][:20]
+        contact = dict(contacts.get(old_key, {})) if old_key else {}
+        contact.update({"name": name, "phone": phone, "aliases": clean_aliases})
+        if old_key and old_key != key:
+            contacts.pop(old_key, None)
+        contacts[key] = contact
+        write_personal_json("contacts.json", contacts)
+        return as_json({"ok": True, "status": "ok"})
+    except Exception as exc:
+        return as_json({"ok": False, "status": "error", "error": str(exc)})
+
+
 @route("/api/settings/persona", method=["GET", "POST", "OPTIONS"])
 def settings_persona_endpoint():
     if request.method == "OPTIONS":
         return as_json({"ok": True, "status": "ok"})
     try:
-        from voice.friend_voice import VOICE_PRESETS
+        from voice.friend_voice import VOICE_PRESETS, DEFAULT_VOICE_ID, SUPPORTED_TTS_VOICES
         from career.db import get_career_setting, set_career_setting
         if request.method == "POST":
             data = body() or {}
@@ -4445,11 +4482,14 @@ def settings_persona_endpoint():
                 coach_val = data.get("english_coach_enabled", data.get("english_coach"))
                 set_career_setting("english_coach", "1" if coach_val else "0")
             if "tts_voice" in data:
-                set_career_setting("tts_voice", str(data["tts_voice"]).strip())
+                voice_id = str(data["tts_voice"]).strip()
+                if voice_id not in SUPPORTED_TTS_VOICES:
+                    return as_json({"ok": False, "status": "error", "error": "Choose a supported Vega voice."})
+                set_career_setting("tts_voice", voice_id)
 
         mode = get_career_setting("persona_mode", "friend")
         coach = get_career_setting("english_coach", "0") in ("1", "true")
-        voice = get_career_setting("tts_voice", "en-IN-NeerjaNeural")
+        voice = get_career_setting("tts_voice", DEFAULT_VOICE_ID)
         if voice == "en-IN-NeerjaExpressiveNeural":
             voice = "en-IN-NeerjaNeural"
         return as_json({
@@ -4588,7 +4628,10 @@ def voice_speak_endpoint():
         data = body() or {}
         text = data.get("text", "")
         from career.db import get_career_setting
-        voice_id = data.get("voice") or get_career_setting("tts_voice", "en-IN-NeerjaNeural")
+        from voice.friend_voice import DEFAULT_VOICE_ID, SUPPORTED_TTS_VOICES
+        voice_id = str(data.get("voice") or get_career_setting("tts_voice", DEFAULT_VOICE_ID)).strip()
+        if voice_id not in SUPPORTED_TTS_VOICES and voice_id != "en-IN-NeerjaExpressiveNeural":
+            return as_json({"ok": False, "error": "Choose a supported Vega voice."})
         if voice_id == "en-IN-NeerjaExpressiveNeural":
             voice_id = "en-IN-NeerjaNeural"
         from voice.friend_voice import synthesize_speech, register_spoken_reply, extract_speech_text
@@ -4598,10 +4641,23 @@ def voice_speak_endpoint():
         return as_json(res)
     except Exception as exc:
         log_error(f"voice speak endpoint error: {exc}\n{traceback.format_exc()}")
-        from voice.friend_voice import sanitize_tts_notice
+        from voice.friend_voice import sanitize_tts_notice, WINDOWS_SAPI_VOICE_ID, synthesize_speech
+        text = (body() or {}).get("text", "")
+        try:
+            from llm.engine import check_internet_connectivity
+            offline = not check_internet_connectivity(force=True)
+        except Exception:
+            offline = False
+        if offline:
+            try:
+                local_result = synthesize_speech(text, voice_name=WINDOWS_SAPI_VOICE_ID)
+                if local_result.get("ok"):
+                    return as_json(local_result)
+            except Exception:
+                pass
         notice = sanitize_tts_notice(str(exc))
-        return as_json({"ok": False, "fallback": True, "use_browser_tts": True, "error": notice,
-                        "notice": notice, "text": (body() or {}).get("text", "")})
+        return as_json({"ok": False, "offline_voice": offline, "browser_fallback_allowed": offline,
+                        "use_browser_tts": offline, "error": notice, "notice": notice, "text": text})
 
 
 @route("/api/voice/transcribe", method=["POST", "OPTIONS"])

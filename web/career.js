@@ -841,10 +841,10 @@
     if (projsEl) {
       const projs = data.recommended_projects || [];
       activeSelectedProjects = projs.map(p => p.name);
-      projsEl.innerHTML = projs.map((p) => `
+      projsEl.innerHTML = projs.map((p, index) => `
         <div class="rec-proj-item" style="margin-bottom:6px; padding:4px 8px; background:rgba(0,0,0,0.02); border-left:3px solid #3b82f6; border-radius:3px;">
           <label style="display:flex; align-items:flex-start; gap:6px; cursor:pointer; margin:0;">
-            <input type="checkbox" name="rec-proj-check" class="rec-proj-check" data-proj="${escapeHtml(p.name)}" aria-label="${escapeHtml(p.name)}" checked style="margin-top:2px;">
+            <input type="checkbox" id="rec-proj-check-${index}" name="rec-proj-check-${index}" class="rec-proj-check" data-proj="${escapeHtml(p.name)}" aria-label="${escapeHtml(p.name)}" checked style="margin-top:2px;">
             <div>
               <div style="font-size:11px; font-weight:600;">${escapeHtml(p.name)} <span style="font-weight:normal; color:#666;">(${escapeHtml(p.tech)})</span></div>
               <div style="font-size:10px; color:#444;">💡 ${escapeHtml(p.justification || "Matches core role requirements.")}</div>
@@ -1109,7 +1109,7 @@
     const statuses = ["New", "Saved", "Tailored", "Applied", "Online Assessment", "Interview", "Offer", "Rejected", "Ignored_Scam"];
 
     tbody.innerHTML = jobs
-      .map((job) => {
+      .map((job, index) => {
         const fname = job.tailored_pdf_path ? job.tailored_pdf_path.split(/[\\/]/).pop() : null;
         return `
           <tr data-job-id="${job.id}">
@@ -1117,7 +1117,7 @@
             <td>${escapeHtml(job.role)}</td>
             <td><span class="match-badge">${job.match_score || 0}%</span></td>
             <td>
-              <select class="status-select" onchange="window.VegaCareer.changeJobStatus(${job.id}, this.value)">
+              <select id="career-job-status-${index}" name="career-job-status-${index}" class="status-select" onchange="window.VegaCareer.changeJobStatus(${job.id}, this.value)">
                 ${statuses
                   .map(
                     (s) =>
@@ -1595,7 +1595,7 @@
       listEl.innerHTML = `<div style="font-size:12px; color:#888;">No repositories synced yet. Click "Sync GitHub Portfolio" above.</div>`;
       return;
     }
-    listEl.innerHTML = repos.map(r => `
+    listEl.innerHTML = repos.map((r, index) => `
       <div class="github-repo-card" style="padding:8px 10px; margin-bottom:6px; border:1px solid rgba(0,0,0,0.08); border-radius:5px; background:rgba(255,255,255,0.7);">
         <div style="display:flex; justify-content:space-between; align-items:center;">
           <div style="font-weight:600; font-size:12px;">
@@ -1603,7 +1603,7 @@
             <span style="font-size:10px; padding:2px 5px; background:rgba(0,0,0,0.05); border-radius:3px; margin-left:6px; color:#475569;">${escapeHtml(r.language || 'Python')}</span>
           </div>
           <label style="font-size:11px; display:flex; align-items:center; gap:4px; cursor:pointer; margin:0;">
-            <input type="checkbox" name="github-repo-eligible-toggle" class="github-repo-eligible-toggle" data-repo="${escapeHtml(r.name)}" aria-label="Include ${escapeHtml(r.name)} in Tailoring" ${r.resume_eligible ? 'checked' : ''}>
+            <input type="checkbox" id="github-repo-eligible-toggle-${index}" name="github-repo-eligible-toggle-${index}" class="github-repo-eligible-toggle" data-repo="${escapeHtml(r.name)}" aria-label="Include ${escapeHtml(r.name)} in Tailoring" ${r.resume_eligible ? 'checked' : ''}>
             <span>Include in Tailoring</span>
           </label>
         </div>

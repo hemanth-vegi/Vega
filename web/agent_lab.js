@@ -69,7 +69,7 @@
   }
 
   function formatMarkdown(text) {
-    if (window.marked) return marked.parse(text);
+    if (window.marked) return window.vegaEnsureMarkdownFormAttributes(marked.parse(text));
     return escapeHtml(text).replace(/\n/g, "<br>");
   }
 
@@ -272,10 +272,12 @@
     if (!sourceList) return;
     const keep = new Set(files());
     sourceList.replaceChildren();
-    (Array.isArray(options.source_files) ? options.source_files : []).forEach(file => {
+    (Array.isArray(options.source_files) ? options.source_files : []).forEach((file, index) => {
       const label = document.createElement("label");
       label.className = "agent-source-option";
       const input = document.createElement("input");
+      input.id = `agent-source-file-${index}`;
+      input.name = input.id;
       input.type = "checkbox";
       input.value = file.path;
       input.dataset.source = "true";
@@ -307,15 +309,15 @@
 
     let allowed = [];
     if (currentToolId === "groq") {
-      allowed = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"];
+      allowed = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"];
     } else if (currentToolId === "gemini") {
       allowed = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash"];
     } else if (currentToolId === "ollama") {
       allowed = (Array.isArray(options.models) ? options.models : [])
         .map(m => m.id)
-        .filter(id => !id.startsWith("gemini-") && id !== "llama-3.3-70b-versatile" && id !== "openai/gpt-oss-120b");
+        .filter(id => !id.startsWith("gemini-") && id !== "openai/gpt-oss-20b" && id !== "qwen/qwen3.8-27b");
     } else {
-      allowed = ["llama-3.3-70b-versatile", "gemini-2.0-flash", "openai/gpt-oss-120b", "gemini-1.5-flash"];
+      allowed = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "gemini-2.0-flash", "gemini-1.5-flash"];
       (Array.isArray(options.models) ? options.models : []).forEach(m => {
         if (!allowed.includes(m.id)) allowed.push(m.id);
       });
@@ -323,7 +325,8 @@
 
     allowed.forEach(mId => {
       const modelObj = (options.models || []).find(x => x.id === mId);
-      const isCloud = mId.startsWith("gemini-") || mId.includes("70b") || mId.includes("120b");
+      const isCloud = currentToolId === "groq" || mId.startsWith("gemini-") ||
+        mId === "openai/gpt-oss-20b" || mId === "qwen/qwen3.8-27b" || mId.includes("70b") || mId.includes("120b");
       const o = document.createElement("option");
       o.value = mId;
       o.textContent = mId + (isCloud ? " · free cloud" : (modelObj && modelObj.availability === "available" ? " · local" : " · not detected"));
@@ -345,7 +348,7 @@
     const primaryEngines = [
       { id: "auto", label: "Auto (Local verified route)" },
       { id: "ollama", label: "Ollama (Local offline)" },
-      { id: "groq", label: "Groq Cloud (Free Llama 3.3 70B / 120B)" },
+      { id: "groq", label: "Groq Cloud (GPT-OSS 20B / Qwen 3.8 27B)" },
       { id: "gemini", label: "Gemini Cloud (Free 2.0 / 1.5 Flash)" }
     ];
 
@@ -410,22 +413,22 @@
       desc: "Auto-selects verified free cloud brain or local Ollama"
     },
     {
-      id: "groq-70b",
+      id: "groq-gpt-oss-20b",
       tool: "groq",
-      model: "llama-3.3-70b-versatile",
+      model: "openai/gpt-oss-20b",
       providerMode: "free_cloud",
-      label: "Groq 70B",
-      title: "Groq Llama 3.3 70B",
-      desc: "Ultra-fast free cloud inference · Complex reasoning & coding"
+      label: "Groq GPT-OSS 20B",
+      title: "Groq GPT-OSS 20B",
+      desc: "Fast cloud inference for everyday chat and coding"
     },
     {
-      id: "groq-120b",
+      id: "groq-qwen-27b",
       tool: "groq",
-      model: "openai/gpt-oss-120b",
+      model: "qwen/qwen3.8-27b",
       providerMode: "free_cloud",
-      label: "Groq 120B",
-      title: "Groq GPT-OSS 120B",
-      desc: "Deep knowledge & architecture · Open-weights flagship"
+      label: "Groq Qwen 3.8 27B",
+      title: "Groq Qwen 3.8 27B",
+      desc: "Fallback Groq model for chat and reasoning"
     },
     {
       id: "gemini-25-flash",
@@ -469,7 +472,7 @@
     const t = toolSelect ? toolSelect.value : "auto";
     const m = modelSelect ? modelSelect.value : "auto";
     if (t === "auto") return "auto";
-    if (t === "groq") return m.includes("120b") ? "groq-120b" : "groq-70b";
+    if (t === "groq") return m.includes("qwen3.8") ? "groq-qwen-27b" : "groq-gpt-oss-20b";
     if (t === "gemini") return (m.includes("latest") || m.includes("1.5")) ? "gemini-flash-lite" : "gemini-25-flash";
     if (t === "ollama") return m.includes("coder") ? "ollama-coder" : "ollama-local";
     return "auto";

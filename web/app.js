@@ -4,6 +4,19 @@
 // voice events, live feeds, and real Lab Log.
 // ===================================================
 
+let markdownControlSequence = 0;
+window.vegaEnsureMarkdownFormAttributes = (markup) => String(markup || "").replace(
+  /<(input|select|textarea)\b[^>]*>/gi,
+  (tag) => {
+    const existingId = tag.match(/\bid\s*=\s*(["'])(.*?)\1/i);
+    const hasName = /\bname\s*=/i.test(tag);
+    if (existingId && hasName) return tag;
+    const id = existingId ? existingId[2] : `vega-markdown-control-${++markdownControlSequence}`;
+    const attributes = `${existingId ? "" : ` id="${id}"`}${hasName ? "" : ` name="${id}"`}`;
+    return tag.replace(/<(input|select|textarea)\b/i, `<$1${attributes}`);
+  }
+);
+
 document.addEventListener("DOMContentLoaded", () => {
   // Capture client errors and post to Python debug log
   function logClientError(type, message, details = {}) {
@@ -433,6 +446,11 @@ document.addEventListener("DOMContentLoaded", () => {
   if (window.marked) {
     const safeRenderer = new marked.Renderer();
     safeRenderer.html = (html) => escapeHtml(html);
+    let markdownCheckboxSequence = 0;
+    safeRenderer.checkbox = (checked) => {
+      const id = `vega-markdown-checkbox-${++markdownCheckboxSequence}`;
+      return `<input id="${id}" name="${id}"${checked ? ' checked=""' : ''} disabled="" type="checkbox">`;
+    };
     safeRenderer.link = (href, title, text) => {
       if (!isSafeMarkdownUrl(href)) return text;
       let tag = `<a href="${escapeHtml(href)}"`;
@@ -558,7 +576,8 @@ document.addEventListener("DOMContentLoaded", () => {
           updateStatusBadge("Thinking…", "thinking");
           if (transcriptionStatus) transcriptionStatus.textContent = "Hands-free voice active · auto-sending commands";
         } else if (type === "voice_response") {
-          if (!data.chat_id || data.chat_id === activeChatId || !activeChatId) appendMessage("assistant", data.text, data.source_label);
+          if (!data.chat_id || data.chat_id === activeChatId || !activeChatId) appendMessage("assistant", data.text, data.source_label, data.model || null);
+          if (data.model) updateBrainTelemetry(data.model);
           if (data.open_tab === "lablog" && window.VegaLabLog) window.VegaLabLog.open();
           refreshChatList();
         } else if (type === "notice") {
@@ -861,7 +880,8 @@ document.addEventListener("DOMContentLoaded", () => {
   // Stop Generation
   stopBtn.addEventListener("click", () => {
     if (abortController) abortController.abort();
-    fetch("/api/stop", { method: "POST" });
+    if (window.VegaAudioManager) window.VegaAudioManager.stopAllSpeech(true);
+    else fetch("/api/stop", { method: "POST" });
     finishStreaming();
   });
 
@@ -1308,96 +1328,157 @@ document.addEventListener("DOMContentLoaded", () => {
   // ===================================================
   // GEMINI-STYLE MODEL SWITCHER (Chat Mode)
   // ===================================================
-  const VEGA_MODELS = [
+  let VEGA_MODELS = [
     {
       id: "auto",
       provider: "auto",
       model: "auto",
-      label: "Auto (Smart Route)",
-      title: "Auto Router",
-      desc: "Auto-selects fastest verified brain (Groq / Gemini / NVIDIA / OpenRouter / Ollama)"
+      label: "Auto (Smart Cloud → Local)",
+      title: "Auto (Smart Cloud → Local)",
+      desc: "Try healthy cloud providers, then use local Ollama if needed.",
+      available: true
     },
     {
-      id: "groq-70b",
-      provider: "groq",
-      model: "llama-3.3-70b-versatile",
-      label: "Groq 70B",
-      title: "Groq Llama 3.3 70B",
-      desc: "Ultra-fast free cloud inference · Complex reasoning & coding"
-    },
-    {
-      id: "groq-120b",
-      provider: "groq",
-      model: "openai/gpt-oss-120b",
-      label: "Groq 120B",
-      title: "Groq GPT-OSS 120B",
-      desc: "Deep knowledge & architecture · Open-weights flagship"
-    },
-    {
-      id: "gemini-38-flash",
+      id: "gemini-cloud",
       provider: "gemini",
-      model: "gemini-3.8-flash",
-      label: "Gemini 3.8",
-      title: "Gemini 3.8 Flash",
-      desc: "Google AI flagship · High intelligence & multimodal speed"
+      model: "auto",
+      label: "Gemini (Cloud)",
+      title: "Gemini (Cloud)",
+      desc: "Use the configured Gemini model with its lite-model fallback.",
+      available: false
     },
     {
-      id: "gemini-flash-lite",
-      provider: "gemini",
-      model: "gemini-3.5-flash-lite",
-      label: "Gemini Lite",
-      title: "Gemini 3.5 Flash Lite",
-      desc: "Lightweight, instant conversational answers & low latency fallback"
+      id: "groq-cloud",
+      provider: "groq",
+      model: "auto",
+      label: "Groq (Cloud)",
+      title: "Groq (Cloud)",
+      desc: "Use Groq's GPT-OSS 20B and Qwen 3.8 27B models.",
+      available: false
     },
     {
-      id: "nvidia-nim",
+      id: "nvidia-cloud",
       provider: "nvidia",
-      model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
-      label: "NVIDIA NIM",
-      title: "NVIDIA Nemotron Super VL 120B",
-      desc: "NVIDIA Cloud Inference · Super-VL reasoning & coding"
+      model: "auto",
+      label: "NVIDIA (Cloud)",
+      title: "NVIDIA (Cloud)",
+      desc: "Use the configured NVIDIA NIM model.",
+      available: false
     },
     {
-      id: "openrouter-free",
+      id: "openrouter-cloud",
       provider: "openrouter",
-      model: "openrouter/free",
-      label: "OpenRouter",
-      title: "OpenRouter Free Gateway",
-      desc: "Unified open-source cloud brain router"
+      model: "auto",
+      label: "OpenRouter (Cloud)",
+      title: "OpenRouter (Cloud)",
+      desc: "Use a configured OpenRouter model.",
+      available: false
+    },
+    {
+      id: "cerebras-cloud",
+      provider: "cerebras",
+      model: "auto",
+      label: "Cerebras (Cloud)",
+      title: "Cerebras (Cloud)",
+      desc: "Use a configured Cerebras model.",
+      available: false
+    },
+    {
+      id: "mistral-cloud",
+      provider: "mistral",
+      model: "auto",
+      label: "Mistral (Cloud)",
+      title: "Mistral (Cloud)",
+      desc: "Use a configured Mistral model.",
+      available: false
+    },
+    {
+      id: "cohere-cloud",
+      provider: "cohere",
+      model: "auto",
+      label: "Cohere (Cloud)",
+      title: "Cohere (Cloud)",
+      desc: "Use the configured Cohere Command model.",
+      available: false
+    },
+    {
+      id: "cloudflare-cloud",
+      provider: "cloudflare",
+      model: "auto",
+      label: "Cloudflare (Cloud)",
+      title: "Cloudflare (Cloud)",
+      desc: "Use the configured Cloudflare Workers AI model.",
+      available: false
+    },
+    {
+      id: "zai-cloud",
+      provider: "zai",
+      model: "auto",
+      label: "Z.ai (Cloud)",
+      title: "Z.ai (Cloud)",
+      desc: "Use the configured Z.ai GLM model.",
+      available: false
     },
     {
       id: "ollama-local",
       provider: "ollama",
-      model: "qwen2.5:3b",
-      label: "Local Qwen",
-      title: "Ollama Local (Offline)",
-      desc: "100% private on-device model · No internet required"
-    },
-    {
-      id: "ollama-coder",
-      provider: "ollama",
-      model: "qwen2.5-coder:3b",
-      label: "Local Coder",
-      title: "Ollama Qwen Coder",
-      desc: "Local code specialist · On-device programming assistance"
+      model: "auto",
+      label: "Local Ollama (Qwen)",
+      title: "Local Ollama (Qwen)",
+      desc: "Keep this conversation on this laptop with the configured Ollama model.",
+      available: true
     }
   ];
+
+  const providerOptionIds = {
+    auto: "auto", gemini: "gemini-cloud", groq: "groq-cloud", nvidia: "nvidia-cloud",
+    openrouter: "openrouter-cloud", cerebras: "cerebras-cloud", mistral: "mistral-cloud",
+    cohere: "cohere-cloud", cloudflare: "cloudflare-cloud", zai: "zai-cloud",
+    ollama: "ollama-local", local: "ollama-local"
+  };
+
+  function updateBrainTelemetry(modelName) {
+    const label = formatModelBadge(modelName) || modelName || "Ready";
+    const actualBrain = document.getElementById("hud-actual-brain");
+    if (actualBrain) actualBrain.textContent = label;
+    window.vegaLastActiveBrain = label;
+  }
+  window.updateVegaBrainTelemetry = updateBrainTelemetry;
 
   function formatModelBadge(model) {
     if (!model) return "";
     const m = String(model).trim();
     if (m.includes("·")) return m;
     const lower = m.toLowerCase();
+    if (lower === "groq") return "Auto · Groq";
+    if (lower === "nvidia") return "Auto · NVIDIA";
+    if (lower === "cohere") return "Auto · Cohere";
+    if (lower === "cloudflare") return "Auto · Cloudflare";
+    if (lower === "zai" || lower === "z.ai") return "Auto · Z.ai";
+    if (lower === "gemini") return "Auto · Gemini";
+    if (lower === "openrouter") return "Auto · OpenRouter";
+    if (lower === "cloud") return "Auto · Cloud";
+    if (lower.startsWith("openrouter:")) return `OpenRouter · ${m.slice(11).trim()}`;
+    if (lower.startsWith("cerebras:")) return `Cerebras · ${m.slice(9).trim()}`;
+    if (lower.startsWith("mistral:")) return `Mistral · ${m.slice(8).trim()}`;
+    if (lower.startsWith("nvidia:")) return `NVIDIA · ${m.slice(7).trim()}`;
+    if (lower.startsWith("groq:")) return `Groq · ${m.slice(5).trim()}`;
+    if (lower.startsWith("cohere:")) return `Cohere · ${m.slice(7).trim()}`;
+    if (lower.startsWith("cloudflare:")) return `Cloudflare · ${m.slice(11).trim()}`;
+    if (lower.startsWith("zai:") || lower.startsWith("z.ai:")) return `Z.ai · ${m.split(":")[1].trim()}`;
+    if (lower.includes("unavailable")) return m;
+    if (lower.includes("command-a") || lower.includes("cohere")) return "Cohere · command-a";
+    if (lower.includes("scout") || lower.includes("cloudflare") || lower.includes("@cf/")) return "Cloudflare · llama-4";
+    if (lower.includes("glm-") || lower.includes("zai") || lower.includes("z.ai")) return "Z.ai · glm";
     if (lower.includes("qwen3.8")) return "Groq · qwen3.8";
     if (lower.includes("gpt-oss-120b")) return "Groq · gpt-oss-120b";
     if (lower.includes("gpt-oss-20b")) return "Groq · gpt-oss-20b";
     if (lower.includes("llama-3.3-70b")) return "Groq · llama-3.3";
-    if (lower.includes("gemini-3.8-flash")) return "Gemini · gemini-3.8-flash";
-    if (lower.includes("gemini-3.5-flash-lite")) return "Gemini · gemini-3.5-flash-lite";
-    if (lower.includes("gemini-3.6-flash")) return "Gemini · gemini-3.6-flash";
     if (lower.includes("gemini")) return `Gemini · ${m}`;
     if (lower.includes("nemotron") || lower.includes("nvidia")) return "NVIDIA · nemotron";
-    if (lower.includes("openrouter")) return "OpenRouter · free";
+    if (lower.includes("openrouter")) return `OpenRouter · ${m}`;
+    if (lower.includes("cerebras")) return `Cerebras · ${m}`;
+    if (lower.includes("mistral")) return `Mistral · ${m}`;
     if (lower.includes("qwen") || lower.includes("ollama")) return "Laptop · qwen";
     return m;
   }
@@ -1405,6 +1486,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const chatModelBtn = document.getElementById("chat-model-picker-btn");
   const chatModelLabel = document.getElementById("chat-model-picker-label");
   const chatModelDropdown = document.getElementById("chat-model-dropdown");
+  const hudBrainSelect = document.getElementById("hud-brain-select");
+  const modelCatalog = VEGA_MODELS.map(model => ({ ...model }));
 
   let activeChatModelId = localStorage.getItem("vega_chat_model_v2") || "auto";
 
@@ -1413,9 +1496,11 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function persistActiveChatModel(model) {
-    if (!model) return;
+    if (!model || !model.available) return;
     activeChatModelId = model.id;
     localStorage.setItem("vega_chat_model_v2", model.id);
+    syncHybridModelSelect(model);
+    updateBrainTelemetry(`Waiting · ${model.provider === "auto" ? "Auto route" : model.label}`);
     fetch("/api/settings/update", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1431,43 +1516,91 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function syncHybridModelSelect(model) {
-    if (!hybridModelSelect || !model) return;
-    if (model.provider === "gemini") {
-      hybridModelSelect.value = "gemini";
-    } else if (model.provider === "ollama" || model.provider === "local") {
-      hybridModelSelect.value = "ollama";
-    } else if (model.provider === "groq") {
-      hybridModelSelect.value = "groq";
-    } else if (model.provider === "nvidia") {
-      hybridModelSelect.value = "nvidia";
-    } else if (model.provider === "openrouter") {
-      hybridModelSelect.value = "openrouter";
-    } else {
-      hybridModelSelect.value = "auto";
-    }
-  }
-
-  if (hybridModelSelect) {
-    hybridModelSelect.addEventListener("change", (e) => {
-      const val = e.target.value;
-      const model = val === "gemini"
-        ? (VEGA_MODELS.find(m => m.id === "gemini-38-flash") || VEGA_MODELS.find(m => m.provider === "gemini"))
-        : val === "ollama"
-          ? VEGA_MODELS.find(m => m.id === "ollama-local")
-          : val === "groq"
-            ? (VEGA_MODELS.find(m => m.id === "groq-70b") || VEGA_MODELS.find(m => m.provider === "groq"))
-            : val === "nvidia"
-              ? (VEGA_MODELS.find(m => m.id === "nvidia-nim") || VEGA_MODELS.find(m => m.provider === "nvidia"))
-              : val === "openrouter"
-                ? (VEGA_MODELS.find(m => m.id === "openrouter-free") || VEGA_MODELS.find(m => m.provider === "openrouter"))
-                : VEGA_MODELS.find(m => m.id === "auto");
-      persistActiveChatModel(model);
-      syncHybridModelSelect(getActiveChatModel());
-      renderChatModelDropdown();
+    if (!model) return;
+    [hybridModelSelect, hudBrainSelect].filter(Boolean).forEach(select => {
+      select.replaceChildren(...VEGA_MODELS.map(item => {
+        const option = new Option(item.label, item.id);
+        option.disabled = !item.available;
+        if (!item.available) option.title = item.desc;
+        return option;
+      }));
+      select.value = model.id;
     });
+    window.vegaSelectedModel = model;
+    window.dispatchEvent(new CustomEvent("vega:model-mode", { detail: model }));
   }
 
-  const networkModeSelect = document.getElementById("network-mode-select");
+  function handleBrainSelectChange(event) {
+      const model = VEGA_MODELS.find(m => m.id === event.target.value);
+      if (!model || !model.available) return;
+      persistActiveChatModel(model);
+      renderChatModelDropdown();
+  }
+
+  [hybridModelSelect, hudBrainSelect].filter(Boolean).forEach(select => {
+    select.addEventListener("change", handleBrainSelectChange);
+  });
+
+  function applyBrainContract(status) {
+    if (!status || !Array.isArray(status.brain_options)) return;
+    if (status.active_cloud_provider) window.vegaActiveCloudProvider = status.active_cloud_provider;
+    const configured = new Set(status.configured_providers || []);
+    const states = status.provider_states || {};
+    const enabledProviders = new Set(status.brain_options);
+    VEGA_MODELS = modelCatalog.filter(model =>
+      !["cerebras", "mistral", "cohere", "cloudflare", "zai"].includes(model.provider) || enabledProviders.has(model.provider)
+    ).map(model => {
+      const configuredKey = configured.has(model.provider);
+      const state = states[model.provider] || (configuredKey ? "configured" : "nokey");
+      const blocked = ["nokey", "invalid"].includes(state);
+      let hint = "";
+      if (state === "nokey") hint = " · no key";
+      else if (state === "invalid") hint = " · invalid key";
+      else if (state === "limit") hint = " · rate limited";
+      const item = { ...model };
+      item.available = ["auto", "ollama", "local"].includes(item.provider) || !blocked;
+      item.label = model.label + hint;
+      item.title = model.title + hint;
+      if (hint) item.desc = model.desc + ` Provider status: ${hint.slice(3)}.`;
+      if (item.provider === "gemini") {
+        const primary = status.gemini_model;
+        const lite = status.gemini_lite_model;
+        if (primary) item.desc = `Uses ${primary}${lite ? ` with ${lite} as the lite fallback` : ""}.`;
+      }
+      return item;
+    });
+
+    const saved = localStorage.getItem("vega_chat_model_v2");
+    const stored = status.chat_model || {};
+    const legacyProviders = {
+      "gemini-38-flash": "gemini", gemini: "gemini", groq: "groq", nvidia: "nvidia",
+      openrouter: "openrouter", cerebras: "cerebras", mistral: "mistral",
+      cohere: "cohere", cloudflare: "cloudflare", zai: "zai",
+      ollama: "ollama", local: "ollama"
+    };
+    const requested = saved || stored.id || providerOptionIds[stored.provider] || "auto";
+    const requestedProvider = legacyProviders[requested] || stored.provider;
+    let selected = VEGA_MODELS.find(model => model.id === requested)
+      || VEGA_MODELS.find(model => model.provider === requestedProvider)
+      || VEGA_MODELS[0];
+    if (!selected.available) selected = VEGA_MODELS[0];
+    activeChatModelId = selected.id;
+    if (saved) localStorage.setItem("vega_chat_model_v2", selected.id);
+    syncHybridModelSelect(selected);
+    const activeLabel = (selected.id === "auto" && (!status.active_model || status.active_model === "Ready"))
+      ? `Auto · ${status.active_cloud_provider || "Cloud"}`
+      : (status.active_model || "Ready");
+    updateBrainTelemetry(activeLabel);
+    renderChatModelDropdown();
+  }
+
+  function refreshBrainContract() {
+    fetch("/api/status").then(r => r.json()).then(applyBrainContract).catch(() => {});
+  }
+  refreshBrainContract();
+  window.addEventListener("vega:unlocked", refreshBrainContract);
+  window.addEventListener("vega:provider-keys-changed", refreshBrainContract);
+
   const popoverNetworkMode = document.getElementById("popover-network-mode");
 
   async function loadNetworkMode() {
@@ -1477,7 +1610,6 @@ document.addEventListener("DOMContentLoaded", () => {
       if (res.ok) {
         const data = await res.json();
         const mode = data.network_mode || "auto";
-        if (networkModeSelect) networkModeSelect.value = mode;
         if (popoverNetworkMode) popoverNetworkMode.value = mode;
       }
     } catch (e) {
@@ -1487,7 +1619,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function updateNetworkMode(newMode) {
     try {
-      if (networkModeSelect) networkModeSelect.value = newMode;
       if (popoverNetworkMode) popoverNetworkMode.value = newMode;
       await fetch("/api/settings/network-mode", {
         method: "POST",
@@ -1499,9 +1630,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  if (networkModeSelect) {
-    networkModeSelect.addEventListener("change", (e) => updateNetworkMode(e.target.value));
-  }
   if (popoverNetworkMode) {
     popoverNetworkMode.addEventListener("change", (e) => updateNetworkMode(e.target.value));
   }
@@ -1516,7 +1644,7 @@ document.addEventListener("DOMContentLoaded", () => {
     VEGA_MODELS.forEach(m => {
       const isSelected = m.id === current.id;
       html += `
-        <div class="model-picker-item ${isSelected ? "selected" : ""}" data-chat-model-id="${m.id}" role="menuitem">
+        <div class="model-picker-item ${isSelected ? "selected" : ""} ${m.available ? "" : "disabled"}" data-chat-model-id="${m.id}" role="menuitem" aria-disabled="${!m.available}" tabindex="${m.available ? "0" : "-1"}" title="${m.desc}">
           <div class="model-picker-check">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
           </div>
@@ -1541,9 +1669,11 @@ document.addEventListener("DOMContentLoaded", () => {
         const mid = el.dataset.chatModelId;
         if (mid) {
           const model = VEGA_MODELS.find(m => m.id === mid);
-          if (model) {
+          if (model && model.available) {
             persistActiveChatModel(model);
             syncHybridModelSelect(model);
+          } else {
+            return;
           }
 
           syncHybridModelSelect(getActiveChatModel());
@@ -1605,6 +1735,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  if (!VEGA_MODELS.some(model => model.id === activeChatModelId)) activeChatModelId = "auto";
   syncHybridModelSelect(getActiveChatModel());
   renderChatModelDropdown();
 
@@ -1830,11 +1961,8 @@ document.addEventListener("DOMContentLoaded", () => {
     // Hybrid Brain automatic model routing
     if (hybridModelSelect) {
       if (isCareer) {
-        hybridModelSelect.value = "gemini";
-        const careerModel = VEGA_MODELS.find(m => m.id === "gemini-38-flash") || VEGA_MODELS.find(m => m.provider === "gemini");
+        const careerModel = VEGA_MODELS.find(m => m.provider === "gemini" && m.available);
         if (careerModel) persistActiveChatModel(careerModel);
-      } else if (isChat && !localStorage.getItem("vega_chat_model_v2")) {
-        hybridModelSelect.value = "ollama";
       }
     }
 
@@ -2053,6 +2181,8 @@ document.addEventListener("DOMContentLoaded", () => {
     abortController = new AbortController();
 
     try {
+      if (window.VegaAudioManager) await window.VegaAudioManager.stopAllSpeech(false);
+      else await fetch("/api/voice/stop", { method: "POST" }).catch(() => null);
       const response = await window.apiFetch("/api/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2129,6 +2259,7 @@ document.addEventListener("DOMContentLoaded", () => {
             fullText = data.text || fullText;
             sourceLabel = data.source_label || sourceLabel;
             if (data.model) lastModel = data.model;
+            if (data.model) updateBrainTelemetry(data.model);
             if (data.nosave && youRow && /^[A-Za-z0-9]{4,12}$/.test(text)) youRow.remove();  // never show a PIN
             finalizeAssistantBubble(fullText, sourceLabel, lastModel);
             if (data.jarvis_task) renderJarvisTaskCard(data.jarvis_task);
@@ -2516,7 +2647,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function formatMarkdown(text) {
-    if (window.marked) return marked.parse(text);
+    if (window.marked) return window.vegaEnsureMarkdownFormAttributes(marked.parse(text));
     return escapeHtml(text).replace(/\n/g, "<br>");
   }
 
@@ -3236,8 +3367,10 @@ document.addEventListener("DOMContentLoaded", () => {
         (data.steps || []).forEach(st => {
           const item = document.createElement("div");
           item.className = "step-item";
+          const stepKey = `${String(currentTrack).replace(/[^a-zA-Z0-9_-]/g, "-")}-${String(currentLabDayIdx).replace(/[^a-zA-Z0-9_-]/g, "-")}-${String(st.num).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+          const stepControlId = `hub-step-${stepKey}`;
           item.innerHTML = `
-            <input type="checkbox" class="step-checkbox" ${st.done ? "checked" : ""} data-step="${st.num}">
+            <input type="checkbox" id="${stepControlId}" name="${stepControlId}" class="step-checkbox" ${st.done ? "checked" : ""} data-step="${st.num}">
             <span class="step-text ${st.done ? "done" : ""}">${st.num}. ${st.text}</span>
           `;
 

@@ -171,9 +171,9 @@ def audit_job_listing(text: str, company: str = "", role: str = "", url: str = "
     combined_flags = list(dict.fromkeys(rule_flags + llm_result.get("red_flags", [])))
     final_score = max(rule_score, llm_result.get("scam_score", 0))
 
-    if final_score >= 50 or any("fee" in f.lower() or "whatsapp" in f.lower() for f in combined_flags):
+    if final_score >= 70 or llm_result.get("risk_level") == "HIGH_RISK" or any("fee" in f.lower() or "whatsapp" in f.lower() for f in rule_flags):
         risk_level = "HIGH_RISK"
-    elif final_score >= 20 or len(combined_flags) > 0:
+    elif final_score >= 20 or len(combined_flags) > 0 or llm_result.get("risk_level") == "VERIFY_MANUALLY":
         risk_level = "VERIFY_MANUALLY"
     else:
         risk_level = "LOW_RISK"

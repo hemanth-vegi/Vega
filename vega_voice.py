@@ -130,20 +130,28 @@ class Mouth:
         self.telugu = False
         self.telugu_voice = "te-IN-ShrutiNeural"
         self.english_voice = "en-IN-NeerjaNeural"
+        self.use_local_sapi = False
         self.on_error = None
         self._warned = {}
         self._stop = threading.Event()
         self.speaking = threading.Event()
         self.last_spoke = 0.0
+        self.on_speech_start = None
+        self.on_speech_stop = None
+        self.on_engine_change = None
         threading.Thread(target=self._run, daemon=True).start()
 
     def say(self, text, lang=None):
         """lang: "te" = Telugu voice, "en" = English voice, None = the current setting."""
         text = clean_for_speech(text or "")
         if text:
+            self.stop()
+            if self.on_speech_start:
+                self.on_speech_start()
             self.q.put((text, lang))
 
-    def stop(self):
+    def stop(self, notify=True):
+        had_speech = self.speaking.is_set() or not self.q.empty()
         try:
             while True:
                 self.q.get_nowait()
@@ -159,6 +167,8 @@ class Mouth:
                 winsound.PlaySound(None, winsound.SND_PURGE)
             except Exception:
                 pass
+        if notify and had_speech and self.on_speech_stop:
+            self.on_speech_stop()
 
     # ---- Telugu translation: several free services, tried one after another
     _te_cache = {}
@@ -258,8 +268,24 @@ class Mouth:
         os.close(mp3_fd)
         os.close(wav_fd)
         try:
-            # never wait forever for the internet voice (that would block her voice and "Hey Vega")
-            asyncio.run(asyncio.wait_for(edge_tts.Communicate(text, voice).save(mp3), timeout=20))
+            # Keep wake listening responsive while allowing Edge-TTS a realistic window to connect.
+            # A second attempt handles short-lived websocket stalls without switching voices online.
+            last_error = None
+            for attempt in range(2):
+                try:
+                    asyncio.run(asyncio.wait_for(
+                        edge_tts.Communicate(text, voice, connect_timeout=8).save(mp3), timeout=25
+                    ))
+                    last_error = None
+                    break
+                except (asyncio.TimeoutError, TimeoutError, OSError, ConnectionError) as exc:
+                    last_error = exc
+                    if attempt == 0 and not self._stop.is_set():
+                        time.sleep(0.35)
+                        continue
+                    raise
+            if last_error:
+                raise last_error
             pcm = bytearray()
             with av.open(mp3) as container:  # mp3 -> wav that Windows can play without extra programs
                 resampler = av.AudioResampler(format="s16", layout="mono", rate=24000)
@@ -331,7 +357,7 @@ class Mouth:
                 self.on_error(msg)
 
     def _speak_windows(self, text):
-        """The built-in Windows voice. If it fails, try Microsoft's online English voice, and say why."""
+        """Offline-only Windows voice fallback when Edge-TTS has no network connection."""
         env = dict(os.environ, VEGA_SAY=text[:3000], VEGA_RATE=str(int(self.rate)), VEGA_VOICE=self.voice)
         self.proc = subprocess.Popen(
             ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", self.SCRIPT],
@@ -346,11 +372,38 @@ class Mouth:
         detail = (err or b"").decode("utf-8", "replace").strip().splitlines()
         detail = detail[0][:160] if detail else f"code {self.proc.returncode}"
         log_problem(f"windows voice failed: {detail}")
+        self._warn_once("speak", f"The offline Windows voice failed ({detail}).")
+
+    def _network_available(self):
+        import socket
+        try:
+            with socket.create_connection(("1.1.1.1", 53), timeout=0.5):
+                return True
+        except OSError:
+            return False
+
+    def _speak_english(self, text):
+        if self.use_local_sapi:
+            if self.on_engine_change:
+                self.on_engine_change("Windows SAPI")
+            self._speak_windows(text)
+            return
         try:
             wav, secs = self._edge_to_wav(text, self.english_voice)
+            if self.on_engine_change:
+                self.on_engine_change(f"Edge-TTS ({self.english_voice})")
             self._play(wav, secs)
-        except Exception as e2:
-            self._warn_once("speak", f"The Windows voice didn't work ({detail}), and the online voice didn't either ({str(e2)[:80]}).")
+        except Exception as exc:
+            if self._stop.is_set():
+                return
+            if self._network_available():
+                if self.on_engine_change:
+                    self.on_engine_change("Voice unavailable")
+                self._warn_once("edge", f"Edge-TTS is unavailable while online ({type(exc).__name__}).")
+                return
+            if self.on_engine_change:
+                self.on_engine_change("Offline Voice")
+            self._speak_windows(text)
 
     def test_voice(self):
         """For the Voice check-up: speak one sentence and report what happened."""
@@ -378,21 +431,35 @@ class Mouth:
             self.speaking.set()
             self._stop.clear()
             try:
+                if IS_WINDOWS and self.use_local_sapi:
+                    self._speak_windows(text)
+                    continue
                 if IS_WINDOWS and (self.telugu if lang is None else lang == "te"):
                     try:
                         self._speak_telugu(text)
+                        if self.on_engine_change:
+                            self.on_engine_change(f"Edge-TTS ({self.telugu_voice})")
                         continue
                     except Exception as e:  # no internet, missing part... speak English instead
                         self._warn_once("voice", f"Couldn't speak Telugu ({str(e)[:160]}), so I spoke English.")
                 if IS_WINDOWS:
-                    self._speak_windows(text)
+                    self._speak_english(text)
             except Exception as e:
-                self._warn_once("speak", f"I couldn't speak: {str(e)[:200]}")
+                if self._network_available():
+                    if self.on_engine_change:
+                        self.on_engine_change("Voice unavailable")
+                    self._warn_once("speak", f"I couldn't speak: {type(e).__name__}")
+                else:
+                    if self.on_engine_change:
+                        self.on_engine_change("Offline Voice")
+                    self._speak_windows(text)
                 log_problem(f"speak failed: {e!r}")
             finally:
                 self.last_spoke = time.time()
                 if self.q.empty():
                     self.speaking.clear()
+                    if self.on_speech_stop:
+                        self.on_speech_stop()
 
 
 def beep(kind="wake"):
@@ -506,6 +573,17 @@ class Ears:
             self.last_lang = "en"
         return " ".join(s.text.strip() for s in segments).strip()
 
+    @staticmethod
+    def _audio_passes_quality(audio, minimum_seconds=0.35, minimum_rms=0.0025):
+        if not isinstance(audio, np.ndarray) or audio.size == 0:
+            return True
+        samples = np.asarray(audio, dtype=np.float32)
+        if samples.ndim > 1:
+            samples = samples.mean(axis=1)
+        duration = len(samples) / SAMPLE_RATE
+        rms = float(np.sqrt(np.mean(np.square(samples))))
+        return duration >= minimum_seconds and rms >= minimum_rms
+
     def _run_model(self, name, source, task="transcribe", language=None, prompt=None):
         """Careful settings for commands: bigger search, names as 'hotwords', no carrying over old text."""
         kw = dict(task=task, vad_filter=True, beam_size=5, initial_prompt=prompt or self.hint,
@@ -561,6 +639,9 @@ class Ears:
         If the main speech model isn't ready yet, use the "Hey Vega" model (English) for now."""
         if audio is None or (isinstance(audio, np.ndarray) and len(audio) < SAMPLE_RATE * 0.2):
             return ""
+        if not self._audio_passes_quality(audio):
+            log_problem("command: dropped short or silent audio before Whisper")
+            return ""
         name = self.main_model_name()
         if name not in self._models and self.language_mode == "english":
             log_problem(f"command: main model '{name}' not ready yet, using '{self.wake_model_name}' for now")
@@ -605,9 +686,19 @@ class Ears:
         return cmd_text
 
     def transcribe(self, audio, fast=False, prompt=None):
+        if isinstance(audio, np.ndarray) and not self._audio_passes_quality(audio, minimum_seconds=0.25):
+            log_problem("transcribe: dropped short or silent audio before Whisper")
+            return ""
         clean_audio = normalize_audio(audio) if isinstance(audio, np.ndarray) else audio
         res = self._words(clean_audio, fast, prompt)
         if res:
+            try:
+                from voice.friend_voice import is_silence_hallucination, is_self_echo
+                if is_silence_hallucination(res) or is_self_echo(res):
+                    log_problem("transcribe: filtered known silence hallucination or self-echo")
+                    return ""
+            except Exception:
+                pass
             log_voice_debug(f"Transcription ({'Whisper-fast' if fast else 'Whisper'}): '{res}'")
         return res
 
