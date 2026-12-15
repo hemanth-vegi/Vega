@@ -35,8 +35,12 @@ ZAI_MODEL = os.getenv("ZAI_MODEL", "glm-5.2")
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
 
 CLOUD_REQUEST_TIMEOUT = (4, 10)
+CLOUD_READ_TIMEOUT_SEC = float(CLOUD_REQUEST_TIMEOUT[1])
+TRANSIENT_STATUS_CODES = {408, 429, 503}
 _INVALID_PROVIDER_KEYS: Dict[str, str] = {}
 _RATE_LIMITED_PROVIDERS: Dict[str, float] = {}
+_LITELLM_MODULE = None
+_LITELLM_IMPORT_TRIED = False
 
 AIDER_SYSTEM_INSTRUCTIONS = (
     "You are an expert software engineer. To edit local workspace files, you must use the SEARCH/REPLACE block format.\n"
@@ -395,16 +399,385 @@ def _call_openai_compat(
             choices = data.get("choices", [])
             if choices:
                 content = choices[0].get("message", {}).get("content", "")
-                return {"status": "success", "content": content, "status_code": 200}
-            return {"status": "error", "error": "Empty choices in API response", "status_code": 200}
+                return {"status": "success", "content": content, "status_code": 200, "adapter": "direct"}
+            return {"status": "error", "error": "Empty choices in API response", "status_code": 200, "adapter": "direct"}
         else:
-            return {"status": "error", "error": f"HTTP {res.status_code}", "status_code": res.status_code}
+            return {"status": "error", "error": f"HTTP {res.status_code}", "status_code": res.status_code, "adapter": "direct"}
     except requests.exceptions.Timeout:
-        return {"status": "error", "error": "request timed out", "status_code": 408}
+        return {"status": "error", "error": "request timed out", "status_code": 408, "adapter": "direct"}
     except requests.exceptions.ConnectionError:
-        return {"status": "error", "error": "provider is unreachable", "status_code": 503}
+        return {"status": "error", "error": "provider is unreachable", "status_code": 503, "adapter": "direct"}
     except Exception as exc:
-        return {"status": "error", "error": f"request failed ({type(exc).__name__})", "status_code": 500}
+        return {"status": "error", "error": f"request failed ({type(exc).__name__})", "status_code": 500, "adapter": "direct"}
+
+
+def litellm_is_available() -> bool:
+    """True when LiteLLM is importable and not explicitly disabled."""
+    if os.environ.get("VEGA_DISABLE_LITELLM", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    return _try_import_litellm() is not None
+
+
+def _try_import_litellm():
+    """Lazy import so Vega still boots when litellm is not installed."""
+    global _LITELLM_MODULE, _LITELLM_IMPORT_TRIED
+    if _LITELLM_IMPORT_TRIED:
+        return _LITELLM_MODULE
+    _LITELLM_IMPORT_TRIED = True
+    try:
+        import litellm as _litellm  # type: ignore
+
+        _litellm.drop_params = True
+        _litellm.suppress_debug_info = True
+        os.environ.setdefault("LITELLM_LOG", "ERROR")
+        _LITELLM_MODULE = _litellm
+    except Exception:
+        _LITELLM_MODULE = None
+    return _LITELLM_MODULE
+
+
+def reset_litellm_import_cache() -> None:
+    """Test helper: re-evaluate whether LiteLLM can be imported."""
+    global _LITELLM_MODULE, _LITELLM_IMPORT_TRIED
+    _LITELLM_MODULE = None
+    _LITELLM_IMPORT_TRIED = False
+
+
+def _litellm_model_id(provider: str, model: str) -> str:
+    """Map Vega provider + model to a LiteLLM model id without double-prefixing."""
+    model = (model or "").strip()
+    provider = (provider or "").strip().lower()
+    if provider == "gemini":
+        return model if model.startswith("gemini/") else f"gemini/{model}"
+    if provider == "openrouter":
+        return model if model.startswith("openrouter/") else f"openrouter/{model}"
+    if provider == "groq":
+        return model if model.startswith("groq/") else f"groq/{model}"
+    if provider == "cerebras":
+        return model if model.startswith("cerebras/") else f"cerebras/{model}"
+    if provider == "mistral":
+        return model if model.startswith("mistral/") else f"mistral/{model}"
+    if provider == "cohere":
+        return model if model.startswith("cohere/") else f"cohere/{model}"
+    return f"openai/{model}"
+
+
+def _openai_compat_base(provider: str, keys: Optional[Dict[str, str]] = None) -> Optional[str]:
+    keys = keys or {}
+    if provider == "groq":
+        return "https://api.groq.com/openai/v1"
+    if provider == "nvidia":
+        return "https://integrate.api.nvidia.com/v1"
+    if provider == "cohere":
+        return "https://api.cohere.ai/compatibility/v1"
+    if provider == "openrouter":
+        return "https://openrouter.ai/api/v1"
+    if provider == "zai":
+        return "https://api.z.ai/api/paas/v4"
+    if provider == "cerebras":
+        return "https://api.cerebras.ai/v1"
+    if provider == "mistral":
+        return "https://api.mistral.ai/v1"
+    if provider == "cloudflare":
+        acc_id = keys.get("cloudflare_account_id", "")
+        if not acc_id:
+            return None
+        return f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/ai/v1"
+    return None
+
+
+def _status_from_litellm_exception(exc: Exception) -> int:
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and status > 0:
+        return status
+    if "timeout" in name or "timeout" in text:
+        return 408
+    if "ratelimit" in name or "429" in text:
+        return 429
+    if "serviceunavailable" in name or "503" in text:
+        return 503
+    if "authentication" in name or "401" in text:
+        return 401
+    if "permission" in name or "403" in text:
+        return 403
+    if "notfound" in name or "404" in text:
+        return 404
+    if "connect" in name or "unreachable" in text:
+        return 503
+    return 500
+
+
+def _call_via_litellm(
+    provider: str,
+    api_key: str,
+    model: str,
+    messages: List[Dict[str, Any]],
+    temperature: float = 0.2,
+    max_tokens: int = 4096,
+    extra_headers: Optional[Dict[str, str]] = None,
+    timeout: Any = CLOUD_REQUEST_TIMEOUT,
+    images: Optional[List[Any]] = None,
+    keys: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Primary cloud adapter. Returns None when LiteLLM is absent/disabled or the
+    provider needs Vega's custom path (Ollama keep_alive, Gemini vision, curl TLS).
+    """
+    if provider == "ollama" or images:
+        return None
+    if not litellm_is_available():
+        return None
+    litellm_mod = _try_import_litellm()
+    if litellm_mod is None:
+        return None
+
+    read_timeout = CLOUD_READ_TIMEOUT_SEC
+    if isinstance(timeout, (tuple, list)) and timeout:
+        try:
+            read_timeout = float(timeout[-1])
+        except (TypeError, ValueError):
+            read_timeout = CLOUD_READ_TIMEOUT_SEC
+    elif isinstance(timeout, (int, float)):
+        read_timeout = float(timeout)
+
+    kwargs: Dict[str, Any] = {
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "timeout": read_timeout,
+        "num_retries": 0,
+        "api_key": api_key,
+    }
+    if extra_headers:
+        kwargs["extra_headers"] = extra_headers
+
+    native_prefixes = {"groq", "gemini", "openrouter", "cerebras", "mistral", "cohere"}
+    if provider in native_prefixes:
+        kwargs["model"] = _litellm_model_id(provider, model)
+    else:
+        base = _openai_compat_base(provider, keys)
+        if not base:
+            return None
+        kwargs["model"] = _litellm_model_id(provider, model)
+        kwargs["api_base"] = base
+        kwargs["custom_llm_provider"] = "openai"
+
+    try:
+        response = litellm_mod.completion(**kwargs)
+        choices = getattr(response, "choices", None) or []
+        if not choices and isinstance(response, dict):
+            choices = response.get("choices") or []
+        content = ""
+        if choices:
+            first = choices[0]
+            message = getattr(first, "message", None)
+            if message is None and isinstance(first, dict):
+                message = first.get("message") or {}
+                content = _coerce_text(message.get("content", "") if isinstance(message, dict) else message)
+            else:
+                content = _coerce_text(getattr(message, "content", "") if message is not None else "")
+                if not content and isinstance(first, dict):
+                    content = _coerce_text(first.get("message", {}).get("content", ""))
+        if not content and isinstance(response, dict):
+            content = _coerce_text(response)
+        if content:
+            return {
+                "status": "success",
+                "content": content,
+                "status_code": 200,
+                "adapter": "litellm",
+            }
+        return {
+            "status": "error",
+            "error": "Empty choices in LiteLLM response",
+            "status_code": 200,
+            "adapter": "litellm",
+        }
+    except Exception as exc:
+        status_code = _status_from_litellm_exception(exc)
+        return {
+            "status": "error",
+            "error": f"LiteLLM {type(exc).__name__}",
+            "status_code": status_code,
+            "adapter": "litellm",
+        }
+
+
+def _with_fast_retry(call_fn, retries: int = 1) -> Dict[str, Any]:
+    """One extra attempt on timeout / 429 / 503 before the cascade moves on."""
+    last: Dict[str, Any] = {"status": "error", "error": "no attempt", "status_code": 500}
+    attempts = max(0, int(retries)) + 1
+    for _ in range(attempts):
+        last = call_fn()
+        if last.get("status") == "success" and last.get("content"):
+            return last
+        if last.get("status_code") not in TRANSIENT_STATUS_CODES:
+            return last
+    return last
+
+
+def _complete_with_provider(
+    provider: str,
+    model: str,
+    api_key: str,
+    messages: List[Dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    system_instruction: Optional[str] = None,
+    images: Optional[List[Any]] = None,
+    keys: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """LiteLLM-first completion with the existing direct HTTP callers as fallback."""
+    keys = keys or {}
+    extra_headers = None
+    if provider == "openrouter":
+        extra_headers = {"HTTP-Referer": "http://localhost:8000", "X-Title": "Vega"}
+
+    def _direct() -> Dict[str, Any]:
+        if provider == "groq":
+            return _call_openai_compat(
+                base_url="https://api.groq.com/openai/v1",
+                api_key=api_key,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        if provider == "nvidia":
+            return _call_openai_compat(
+                base_url="https://integrate.api.nvidia.com/v1",
+                api_key=api_key,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        if provider == "cohere":
+            return _call_openai_compat(
+                base_url="https://api.cohere.ai/compatibility/v1",
+                api_key=api_key,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        if provider == "cloudflare":
+            acc_id = keys.get("cloudflare_account_id", "")
+            cf_url = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/ai/v1"
+            return _call_openai_compat(
+                base_url=cf_url,
+                api_key=api_key,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        if provider == "zai":
+            return _call_openai_compat(
+                base_url="https://api.z.ai/api/paas/v4",
+                api_key=api_key,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        if provider == "openrouter":
+            res = _call_openai_compat(
+                base_url="https://openrouter.ai/api/v1",
+                api_key=api_key,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                extra_headers=extra_headers,
+            )
+            if res.get("status_code") == 403 or (res.get("error") and "cloudflare" in str(res.get("error")).lower()):
+                logger.info("OpenRouter 403 / Cloudflare challenge; falling back to curl.exe with Schannel TLS")
+                curl_res = _call_openrouter_curl(
+                    api_key=api_key,
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                if curl_res.get("status") == "success":
+                    curl_res.setdefault("adapter", "direct")
+                    return curl_res
+            return res
+        if provider == "gemini":
+            g_res = chat_gemini(
+                messages=messages,
+                api_key=api_key,
+                model=model,
+                temperature=temperature,
+                system_instruction=system_instruction,
+                images=images,
+            )
+            if g_res.get("status") == "success":
+                return {"status": "success", "content": g_res.get("content", ""), "status_code": 200, "adapter": "direct"}
+            return {
+                "status": "error",
+                "error": g_res.get("error", "Gemini error"),
+                "status_code": g_res.get("status_code", 500),
+                "adapter": "direct",
+            }
+        if provider == "ollama":
+            try:
+                payload = {"model": model, "messages": messages, "stream": False, "keep_alive": "2m"}
+                o_res = requests.post(f"{OLLAMA_BASE}/api/chat", json=payload, timeout=35)
+                if o_res.status_code == 200:
+                    return {
+                        "status": "success",
+                        "content": o_res.json().get("message", {}).get("content", ""),
+                        "status_code": 200,
+                        "adapter": "direct",
+                    }
+                return {"status": "error", "error": f"Ollama HTTP {o_res.status_code}", "status_code": o_res.status_code, "adapter": "direct"}
+            except Exception as exc:
+                return {"status": "error", "error": f"Ollama connection error: {exc}", "status_code": 503, "adapter": "direct"}
+        if provider in ("cerebras", "mistral"):
+            base_u = "https://api.cerebras.ai/v1" if provider == "cerebras" else "https://api.mistral.ai/v1"
+            return _call_openai_compat(
+                base_url=base_u,
+                api_key=api_key,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        return {"status": "error", "error": f"Unknown provider {provider}", "status_code": 400, "adapter": "direct"}
+
+    def _once() -> Dict[str, Any]:
+        via = _call_via_litellm(
+            provider=provider,
+            api_key=api_key,
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_headers=extra_headers,
+            images=images,
+            keys=keys,
+        )
+        if via is not None:
+            # OpenRouter Cloudflare 403 still needs the Schannel curl rescue path.
+            if provider == "openrouter" and via.get("status") != "success" and (
+                via.get("status_code") == 403 or "cloudflare" in str(via.get("error") or "").lower()
+            ):
+                result = _direct()
+                if isinstance(result, dict):
+                    result.setdefault("adapter", "direct")
+                    if result.get("status") == "success":
+                        return result
+            return via
+        result = _direct()
+        if isinstance(result, dict):
+            result.setdefault("adapter", "direct")
+        return result
+
+    return _with_fast_retry(_once, retries=1)
 
 
 def _call_openrouter_curl(
@@ -759,9 +1132,10 @@ def generate_for_task(
             "provider": prov,
             "model": ci_model,
             "badge": "CI Mock",
+            "adapter": "ci",
             "status": "success",
             "fallback_occurred": False,
-            "attempts": [{"provider": prov, "model": ci_model, "status": "success"}],
+            "attempts": [{"provider": prov, "model": ci_model, "status": "success", "adapter": "ci"}],
             "error": None,
             "task_type": "ocr_vision" if has_images else task_type
         }
@@ -951,117 +1325,27 @@ def generate_for_task(
         # Try models for this provider
         for mod in all_models:
             attempt_record = {"provider": prov, "model": mod, "status": "running"}
+            effective_tokens = max_tokens
+            if prov == "groq" and "gpt-oss-20b" in (mod or ""):
+                effective_tokens = max(max_tokens, 256)
 
-            if prov == "groq":
-                effective_tokens = max_tokens
-                if "gpt-oss-20b" in mod:
-                    effective_tokens = max(max_tokens, 256)
-                res = _call_openai_compat(
-                    base_url="https://api.groq.com/openai/v1",
-                    api_key=key,
-                    model=mod,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=effective_tokens
-                )
-            elif prov == "nvidia":
-                res = _call_openai_compat(
-                    base_url="https://integrate.api.nvidia.com/v1",
-                    api_key=key,
-                    model=mod,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens
-                )
-            elif prov == "cohere":
-                res = _call_openai_compat(
-                    base_url="https://api.cohere.ai/compatibility/v1",
-                    api_key=key,
-                    model=mod,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens
-                )
-            elif prov == "cloudflare":
-                acc_id = keys.get("cloudflare_account_id", "")
-                cf_url = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/ai/v1"
-                res = _call_openai_compat(
-                    base_url=cf_url,
-                    api_key=key,
-                    model=mod,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens
-                )
-            elif prov == "zai":
-                res = _call_openai_compat(
-                    base_url="https://api.z.ai/api/paas/v4",
-                    api_key=key,
-                    model=mod,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens
-                )
-            elif prov == "openrouter":
-                res = _call_openai_compat(
-                    base_url="https://openrouter.ai/api/v1",
-                    api_key=key,
-                    model=mod,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    extra_headers={"HTTP-Referer": "http://localhost:8000", "X-Title": "Vega"}
-                )
-                if res.get("status_code") == 403 or (res.get("error") and "cloudflare" in str(res.get("error")).lower()):
-                    logger.info("OpenRouter 403 / Cloudflare challenge; falling back to curl.exe with Schannel TLS")
-                    curl_res = _call_openrouter_curl(
-                        api_key=key,
-                        model=mod,
-                        messages=messages,
-                        temperature=temperature,
-                        max_tokens=max_tokens
-                    )
-                    if curl_res.get("status") == "success":
-                        res = curl_res
-            elif prov == "gemini":
-                g_res = chat_gemini(
-                    messages=messages,
-                    api_key=key,
-                    model=mod,
-                    temperature=temperature,
-                    system_instruction=system_instruction,
-                    images=images
-                )
-                if g_res.get("status") == "success":
-                    res = {"status": "success", "content": g_res.get("content", ""), "status_code": 200}
-                else:
-                    res = {"status": "error", "error": g_res.get("error", "Gemini error"), "status_code": g_res.get("status_code", 500)}
-            elif prov == "ollama":
-                try:
-                    payload = {"model": mod, "messages": messages, "stream": False, "keep_alive": "2m"}
-                    o_res = requests.post(f"{OLLAMA_BASE}/api/chat", json=payload, timeout=35)
-                    if o_res.status_code == 200:
-                        res = {"status": "success", "content": o_res.json().get("message", {}).get("content", ""), "status_code": 200}
-                    else:
-                        res = {"status": "error", "error": f"Ollama HTTP {o_res.status_code}", "status_code": o_res.status_code}
-                except Exception as exc:
-                    res = {"status": "error", "error": f"Ollama connection error: {exc}", "status_code": 503}
-            elif prov in ("cerebras", "mistral"):
-                base_u = "https://api.cerebras.ai/v1" if prov == "cerebras" else "https://api.mistral.ai/v1"
-                res = _call_openai_compat(
-                    base_url=base_u,
-                    api_key=key,
-                    model=mod,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens
-                )
-            else:
-                res = {"status": "error", "error": f"Unknown provider {prov}", "status_code": 400}
+            res = _complete_with_provider(
+                provider=prov,
+                model=mod,
+                api_key=key,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=effective_tokens,
+                system_instruction=system_instruction,
+                images=images,
+                keys=keys,
+            )
 
             # Check outcome
             if res.get("status") == "success" and res.get("content"):
+                adapter = res.get("adapter") or "direct"
                 attempt_record["status"] = "success"
+                attempt_record["adapter"] = adapter
                 attempts.append(attempt_record)
                 badge = "Cloud"
                 if prov == "ollama":
@@ -1075,6 +1359,7 @@ def generate_for_task(
                     "provider": prov,
                     "model": mod,
                     "badge": badge,
+                    "adapter": adapter,
                     "status": "success",
                     "fallback_occurred": fallback_occurred or (idx > 0) or (mod != all_models[0]),
                     "attempts": attempts,
@@ -1084,6 +1369,7 @@ def generate_for_task(
             else:
                 attempt_record["status"] = "failed"
                 attempt_record["error"] = res.get("error")
+                attempt_record["adapter"] = res.get("adapter") or "direct"
                 attempts.append(attempt_record)
                 fallback_occurred = True
                 status_c = res.get("status_code")
@@ -1105,6 +1391,7 @@ def generate_for_task(
         "status": "error",
         "fallback_occurred": True,
         "attempts": attempts,
+        "adapter": "none",
         "error": "All configured brain providers failed or lacked valid credentials",
         "task_type": task_type
     }

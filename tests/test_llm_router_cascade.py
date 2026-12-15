@@ -19,8 +19,11 @@ class TestLLMRouterCascade(unittest.TestCase):
 
     def setUp(self):
         engine.clear_invalid_provider_key()
+        self._disable_litellm = patch("llm.engine._call_via_litellm", return_value=None)
+        self._disable_litellm.start()
 
     def tearDown(self):
+        self._disable_litellm.stop()
         engine.clear_invalid_provider_key()
 
     def test_unconfigured_keys_skipped_with_zero_http_calls(self):
