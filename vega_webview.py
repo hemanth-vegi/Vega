@@ -58,11 +58,11 @@ NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 IS_HEADLESS = "--headless" in sys.argv or os.environ.get("HEADLESS") == "1" or os.environ.get("VEGA_HEADLESS") == "1"
 LOCK_PORT = 47631   # the same "only one Vega" port the old window uses, so the two never run together
 PORT = int(os.environ.get("PORT", 47632))        # the web page
-BIND_HOST = os.environ.get("HOST", "0.0.0.0" if IS_HEADLESS else "127.0.0.1")
+BIND_HOST = "127.0.0.1"
 WEB_DIR = os.path.join(BASE_DIR, "web")
 URL = f"http://{BIND_HOST}:{PORT}"
 APP_URL = f"http://{BIND_HOST}:{PORT}/?window=vega_standalone"
-VERSION = "2026-11-18-v7"   # also embedded in the page so stale Edge app windows reload updated frontend code
+VERSION = "2026-12-19-v20"  # also embedded in the page so stale Edge app windows reload updated frontend code
 
 # ---------------------------------------------------------------- log (kept small: it was 18 MB before)
 log = logging.getLogger("vega")
@@ -148,7 +148,10 @@ from bottle import route, request, response, static_file  # noqa: E402
 from socketserver import ThreadingMixIn  # noqa: E402
 from wsgiref.simple_server import WSGIServer, WSGIRequestHandler, make_server  # noqa: E402
 
-from vega_core import Vega, ReminderClock, save_config_value, here, strip_thinking, EXTRA_PROVIDERS, clean_command, _coerce_text  # noqa: E402
+from vega_core import (  # noqa: E402
+    Vega, ReminderClock, save_config_value, here, strip_thinking, EXTRA_PROVIDERS,
+    clean_command, _coerce_text, ensure_local_data_initialized, get_user_name,
+)
 from vega_chats import ChatStore  # noqa: E402
 import vega_voice  # noqa: E402
 from vega_voice import Mouth, Ears, WakeListener, shorten_for_speech, beep  # noqa: E402
@@ -213,6 +216,9 @@ practice_lab = PracticeLab()
 
 mouth = Mouth(rate=cfg.get("speech_rate", 1.0), voice=cfg.get("voice", "female"))
 mouth.on_error = lambda m: notice(m, "warn")
+# The pill follows TTS as it really happens, not just the Speak toggle:
+mouth.on_speech_start = lambda: broadcast_event("speech_state", {"speaking": True})
+mouth.on_speech_stop = lambda: broadcast_event("speech_state", {"speaking": False})
 ears = Ears(cfg.get("whisper_model", "small.en"), cfg.get("wake_model", "base.en"))
 vega_voice.PLAIN_PHRASES.update(str(p).lower() for p in cfg.get("wake_plain", []) if 1 < len(str(p).split()) <= 4)
 vega_voice.BLOCKED.update(str(w).lower() for w in cfg.get("not_wake_words", []) if str(w).lower() != "vega")
@@ -258,7 +264,10 @@ _LOCK_ALLOWED_API = {
     "/api/orchestrator/status", "/api/orchestrator/status/",
     "/api/jarvis/status", "/api/jarvis/status/",
     "/api/jarvis/tasks", "/api/jarvis/tasks/",
-    "/api/voice/mic-arb", "/api/voice/mic-arb/", "/api/voice/sleep", "/api/voice/sleep/",
+    "/api/voice/sleep", "/api/voice/sleep/",
+    "/api/pill/show", "/api/pill/hide", "/api/pill/toggle", "/api/pill/state", "/api/pill/quick",
+    "/api/pill/diagnostic", "/api/pill/focus", "/api/pill/drag", "/api/pill/reset_pos",
+    "/api/window/show_main",
     "/api/career/github/sync", "/api/career/github/sync/",
     "/api/career/github/repos", "/api/career/github/repos/",
     "/api/career/github/repo/toggle", "/api/career/github/repo/toggle/",
@@ -289,7 +298,7 @@ def protect_locked_api():
             headers={"Content-Type": "application/json; charset=UTF-8"},
         )
     # Reset inactivity timestamp on EVERY active API request when unlocked
-    # (chat sends, Career clicks, HUD actions, voice commands, and Settings updates)
+    # (chat sends, Career clicks, voice commands, and Settings updates)
     if not S["locked"] and request.path.startswith("/api/") and request.path != "/api/events":
         touch()
 
@@ -335,18 +344,9 @@ def in_background():
     return not window_open() or not S["focused"]
 
 
-def pop(title, text, seconds=10, force=False):
-    """The small bubble at the bottom-right (only when her window isn't in front, unless force)."""
-    if popups is None or not popups.ok:
-        return
-    if not force and (not in_background() or not cfg.get("bubbles", True)):
-        return
-    popups.bubble(title, text, seconds)
-
-
 def lock_msg(text):
     broadcast_event("lock_msg", {"text": text})
-    pop("Vega is locked", text, 7)
+    notice(text, "warn")
 
 
 def ready_text():
@@ -357,12 +357,10 @@ def ready_text():
                 return "Silent — Say “Hey Vega”"
         except Exception:
             pass
-        if globals().get("_MIC_OWNER") == "hud":
-            return "HUD Voice Active"
     return "Locked" if S["locked"] else ("Ready - just talk" if direct_mode() else "Ready - say “Hey Vega”")
 
 
-_MIC_OWNER: str = "background"
+
 _RECENT_SPOKEN_MESSAGES: dict[str, tuple[float, str]] = {}
 _RECENT_SPOKEN_MESSAGES_LOCK = threading.Lock()
 
@@ -720,11 +718,8 @@ def on_a_call():
 
 
 def direct_mode():
-    """'Just talk' (no 'Hey Vega'): only if turned on, window in front, not locked, not playing, not on call, not in HUD/TTS mode, not during/after TTS, and not sleeping."""
-    global _MIC_OWNER
-    if "_MIC_OWNER" in globals() and _MIC_OWNER in ("hud", "tts"):
-        return False
-    if mouth.busy() or (time.time() - S.get("last_spoke", 0.0) < 1.0):
+    """'Just talk' (no 'Hey Vega'): only if enabled, foreground, unlocked, and not during playback or sleep."""
+    if mouth.busy():
         return False
     try:
         from voice.friend_voice import is_sleeping
@@ -738,10 +733,7 @@ def direct_mode():
 
 def wake_busy():
     """True = don't listen for "Hey Vega" right now."""
-    if mouth.busy():
-        S["last_spoke"] = time.time()
-    return bool(S["busy"] or S["listening"] or mouth.busy() or time.time() - S["last_spoke"] < 1.2
-                or on_a_call())
+    return bool(S["busy"] or S["listening"] or mouth.busy() or on_a_call())
 
 
 def wake_voice_score(audio):
@@ -768,13 +760,11 @@ def on_wake(audio=None):
             threading.Thread(target=wake_unlock, args=(audio,), daemon=True).start()
         else:  # no voice unlock: show the lock screen so he can type the PIN
             lock_msg("I'm locked. Type your PIN to unlock me.")
-            pop("Vega is locked", "Open Vega and type your PIN.", 6)
         return
     mouth.stop()
     status("Yes? I'm listening…", "listening")
     broadcast_event("wake_word_detected", {})
     broadcast_event("wake", {})
-    pop("Vega", "Yes? I'm listening…", 9)
 
     def timeout():
         if not S["busy"]:
@@ -800,7 +790,6 @@ def wake_unlock(audio):
         S["unlock_clip"] = None
         unlock("voice")
         notice(f"Unlocked by your voice (match {score:.2f}).")
-        pop("Vega", "Unlocked. Welcome back! 👋", 4)
         user_name = os.environ.get("VEGA_USER_NAME", "")
         welcome_say = f"Welcome back, {user_name}." if user_name else "Welcome back."
         mouth.say(welcome_say)
@@ -847,9 +836,6 @@ def on_voice_command(text, audio=None):
     if not text:
         return
 
-    if globals().get("_MIC_OWNER") == "hud":
-        return
-
     if is_duplicate_spoken_message(text, "voice"):
         log_debug("duplicate spoken command ignored by voice handler")
         return
@@ -879,6 +865,12 @@ def on_voice_command(text, audio=None):
     vega_voice.log_problem(f"command received: “{text[:80]}” (locked={S['locked']}, voice_only={sec.voice_only()}, busy={S['busy']})")
     if S["busy"]:  # a stuck old answer must not block new voice commands
         vega.stop()
+    try:  # the command alone is routed: leading/trailing wake phrases are not part of it
+        stripped = vega_voice.strip_wake_phrases(text)
+        if stripped:
+            text = stripped
+    except Exception:
+        pass
     if S["locked"]:
         if audio is not None and sec.voice_unlock_ready():
             def check():
@@ -903,7 +895,6 @@ def on_voice_command(text, audio=None):
             threading.Thread(target=check, daemon=True).start()
         else:
             lock_msg("I'm locked. Type your PIN to unlock me.")
-            pop("Vega is locked", "Open Vega and type your PIN.", 6)
             mouth.say("I need your PIN to unlock the system first.")
         return
     if NOT_FOR_YOU.search(text):
@@ -914,17 +905,14 @@ def on_voice_command(text, audio=None):
         if sec.voice_packages_missing():
             status(ready_text(), "ready")
             notice("Voice-only security is enabled, but required voice packages are missing. Install them or disable voice-only in Settings.", "warn")
-            pop("Voice check unavailable", "Required voice packages are missing. Install them or disable voice-only security.", 6)
             return
         if not voice.has_voiceprint():
             status(ready_text(), "ready")
             notice("Voice-only security is enabled, but no voiceprint was found. Record your voiceprint in Settings or disable voice-only.", "warn")
-            pop("Voiceprint missing", "Record your voiceprint in Settings to use voice-only commands.", 6)
             return
         if audio is None:
             status(ready_text(), "ready")
             notice("Voice-only security is enabled, but no voice audio was captured to verify your identity. Please repeat the command.", "warn")
-            pop("Voice verification failed", "No audio received for voice verification. Please try again.", 6)
             return
 
         def gate():  # "Only obey my voice" is on: check it's the owner before doing anything
@@ -936,7 +924,6 @@ def on_voice_command(text, audio=None):
             if err or score is None:
                 status(ready_text(), "ready")
                 notice(f"Voice verification failed ({err or 'scoring error'}). Command blocked for security.", "warn")
-                pop("Voice check error", f"Could not verify your voice ({err or 'scoring error'}). Please try again.", 6)
                 return
             if score >= min(0.24, sec.voice_threshold()) or (time.time() - S["last_verified"] < 300 and score >= 0.12):
                 S["last_verified"] = time.time()
@@ -945,7 +932,6 @@ def on_voice_command(text, audio=None):
                 status(ready_text(), "ready")
                 notice(f"Heard “{text}”, but that didn't sound like you (voice match {score:.2f}), so I ignored it. "
                        "Say “Hey Vega” and the command together, a little slower.", "warn")
-                pop("Vega", "That didn't sound like you, so I ignored it. Say it again.", 6)
         threading.Thread(target=gate, daemon=True).start()
         return
 
@@ -974,6 +960,7 @@ def set_voice_language(mode, persist=False):
     ears.set_language_mode(mode)
     cfg["voice_language"] = mode
     cfg["understand_telugu"] = mode in ("auto", "telugu")
+    mouth.telugu = mode == "telugu"  # explicit Telugu spoken output: translate replies, then te voice
     if persist:
         save_config_value("voice_language", mode)
         save_config_value("understand_telugu", cfg["understand_telugu"])
@@ -1021,8 +1008,14 @@ def speak(out, prompt_text=None):
                 selected_voice = DEFAULT_VOICE_ID
             mouth.use_local_sapi = selected_voice == WINDOWS_SAPI_VOICE_ID
             if not mouth.use_local_sapi:
-                mouth.english_voice = selected_voice
-                mouth.telugu_voice = selected_voice
+                if str(selected_voice).startswith("te-"):
+                    # A Telugu neural voice gets no audio for Latin text: English replies keep a valid
+                    # English voice; the Telugu voice is used only for Telugu-script spoken text.
+                    mouth.english_voice = "en-IN-NeerjaNeural"
+                    mouth.telugu_voice = selected_voice
+                else:
+                    mouth.english_voice = selected_voice
+                    mouth.telugu_voice = selected_voice
         except Exception:
             mouth.use_local_sapi = False
         user_p = _coerce_text(prompt_text or getattr(vega, "_last_user_prompt", "") or "").lower()
@@ -1034,13 +1027,15 @@ def speak(out, prompt_text=None):
         speech_text = _coerce_text(out.get("say") if isinstance(out, dict) else None) or _coerce_text(out.get("text") if isinstance(out, dict) else out)
         language = (out.get("voice_lang") if isinstance(out, dict) else None) or cfg.get("voice_language", "auto")
         if language == "telugu":
-            speech_lang = "te"
+            speech_lang = "te"  # explicit Telugu output: translate the reply, then the Telugu voice
         elif language == "english":
             speech_lang = "en"
         else:
-            typed_telugu = bool(re.search(r"[\u0c00-\u0c7f]", user_p))
-            tenglish_terms = vega.tenglish_gloss(user_p)
-            speech_lang = "te" if ears.last_lang == "te" or typed_telugu or len(tenglish_terms) >= 2 else "en"
+            # Auto: the Telugu voice only for replies that actually contain Telugu script. A prompt
+            # that merely mentions "Telugu" ("play a Telugu song") must NOT switch the voice: pure
+            # Latin replies stay on the Indian English voice (a te-IN voice synthesizes no audio
+            # for Latin text and Edge-TTS fails with "No audio was received").
+            speech_lang = "te" if speech_text and re.search(r"[\u0c00-\u0c7f]", speech_text) else "en"
         mouth.say(shorten_for_speech(speech_text, full_speech=full), lang=speech_lang)
 
 
@@ -1051,7 +1046,6 @@ def run_command(text, spoken=True):
         touch()
         broadcast_event("voice_input", {"text": text, "chat_id": active_chat_id})
         status("Thinking…", "thinking")
-        pop("You said", f"“{text}”\nThinking…", 15)
         try:
             if OPEN_SELF.match(text):
                 open_window()
@@ -1066,11 +1060,17 @@ def run_command(text, spoken=True):
             chat = add_to_chat("you", text)
             resp_text = _coerce_text(out.get("text", "") if isinstance(out, dict) else out)
             store.add(chat, "vega", resp_text)
-            broadcast_event("voice_response", {"text": resp_text, "source_label": out.get("source_label", "Vega") if isinstance(out, dict) else "Vega",
-                                               "model": out.get("model") if isinstance(out, dict) else "",
-                                               "chat_id": chat["id"], "open_tab": "lablog" if isinstance(out, dict) and out.get("open_lablog") else None})
+            response_event = {
+                "text": resp_text,
+                "source_label": out.get("source_label", "Vega") if isinstance(out, dict) else "Vega",
+                "model": out.get("model") if isinstance(out, dict) else "",
+                "chat_id": chat["id"],
+                "open_tab": "lablog" if isinstance(out, dict) and out.get("open_lablog") else None,
+            }
+            if isinstance(out, dict) and "vision_used" in out:
+                response_event["vision_used"] = bool(out["vision_used"])
+            broadcast_event("voice_response", response_event)
             speak(out, prompt_text=text)
-            pop("Vega", resp_text, 12)
             after_answer(out, spoken)
         except Exception as e:
             log_error(f"voice command error: {e}\n{traceback.format_exc()}")
@@ -1090,18 +1090,23 @@ def record_and_transcribe():
         return "", None, "already listening"
     S["listening"] = True
     S["mic_stop"] = threading.Event()
-    mouth.stop()
-    status("Listening… speak now (I stop when you stop)", "listening")
     try:
-        if not wake.pause_for_capture():
+        mouth.stop()
+        status("Listening… speak now (I stop when you stop)", "listening")
+        # Brief bounded wait with a clean event/lock: the wake listener aborts any in-flight
+        # transcription when paused, so this never has to fight "Vega's listener" for the mic.
+        if not wake.pause_for_capture(1.5):
             return "", None, "The microphone is still in use by Vega's listener. Please try again."
         status(f"Loading offline Whisper model {ears.main_model_name()}…", "thinking")
         ears.model(ears.main_model_name())
         status("Listening… speak now (I stop when you stop)", "listening")
+        cooldown = vega_voice.SPEECH_ECHO_COOLDOWN_SECONDS - (time.time() - mouth.last_spoke)
+        if cooldown > 0:
+            time.sleep(cooldown)
         audio = ears.listen_once(S["mic_stop"])
         if audio is None:
             return "", None, None
-        status("Understanding…", "thinking")
+        status("Transcribing…", "thinking")
         waiting = getattr(vega, "pending_action", None)
         text = ears.transcribe(audio, prompt="Yes. No. Yes, go ahead. No, cancel." if waiting else None)
         return (text or "").strip(), audio, None
@@ -1119,7 +1124,7 @@ def hotkey_mic():
     """Ctrl + Alt + V from any app."""
     touch()
     if S["locked"]:
-        pop("Vega is locked", "Say “Hey Vega” to unlock with your voice, or open Vega and type your PIN.", 7, force=True)
+        notice("Vega is locked. Say “Hey Vega” to unlock with your voice, or open Vega and type your PIN.", "warn")
         return
     if S["listening"]:
         record_and_transcribe()  # stops the recording
@@ -1128,18 +1133,14 @@ def hotkey_mic():
         beep("wake")
     except Exception:
         pass
-    pop("Vega", "Listening… speak now.\n(I stop when you stop, or press Ctrl + Alt + V again.)", 10)
-
     def work():
         text, audio, err = record_and_transcribe()
         if err and err != "already listening":
             notice(f"Microphone problem: {err}", "warn")
-            pop("Vega", f"Microphone problem: {err}", 6)
         elif text:
             on_voice_command(text, audio)
         elif not err:
             notice("I didn't hear anything. Press Ctrl + Alt + V and try again, a bit closer.")
-            pop("Vega", "I didn't hear anything. Press Ctrl + Alt + V and try again.", 5)
     threading.Thread(target=work, daemon=True).start()
 
 
@@ -1180,7 +1181,11 @@ def warm_up_ears():
 
 # ---------------------------------------------------------------- shortcuts from any app
 def quick_bar():
-    """Ctrl + Alt + Space: the small floating box to type to Vega (or her window, if pop-ups can't run)."""
+    """Ctrl + Alt + Space: bring the active Vega surface forward. With the floating pill up that is
+    the pill; otherwise the Quick Bar / main window, exactly as before."""
+    if pill_state.get("visible"):
+        pill_bring_to_front()
+        return
     if popups is not None and popups.ok:
         popups.toggle_quickbar()
     else:
@@ -1188,7 +1193,7 @@ def quick_bar():
         broadcast_event("focus_input", {})
 
 
-def quick_submit(text):
+def quick_submit(text, request_surface=None):
     """Something typed in the Quick Bar."""
     text = (text or "").strip()
     if S["locked"]:
@@ -1206,12 +1211,17 @@ def quick_submit(text):
             open_window()
             out = {"text": "Opening Vega."}
         else:
-            out = vega.handle(text, source="laptop")
+            out = vega.handle(text, source="laptop", request_surface=request_surface)
         chat = add_to_chat("you", text)
         store.add(chat, "vega", out.get("text", ""))
         broadcast_event("voice_input", {"text": text, "chat_id": chat["id"]})
-        broadcast_event("voice_response", {"text": out.get("text", ""), "source_label": out.get("source_label", "Vega"),
-                                           "model": out.get("model", ""), "chat_id": chat["id"]})
+        response_event = {
+            "text": out.get("text", ""), "source_label": out.get("source_label", "Vega"),
+            "model": out.get("model", ""), "chat_id": chat["id"],
+        }
+        if "vision_used" in out:
+            response_event["vision_used"] = bool(out["vision_used"])
+        broadcast_event("voice_response", response_event)
         popups.bar_result(out.get("text", ""))
         speak(out)
         if out.get("open_lablog"):
@@ -1225,8 +1235,43 @@ def quick_submit(text):
         status(ready_text(), "ready")
 
 
+def hotkey_screen_ask():
+    """Run one user-requested screen question without recording or saving pixels."""
+    if S["locked"]:
+        notice("Vega is locked. Say “Hey Vega” to unlock before asking about the screen.", "warn")
+        return
+    if pill_supported():
+        pill_show()
+    threading.Thread(
+        target=lambda: quick_submit("What's on my screen right now?"),
+        daemon=True,
+        name="ScreenAskHotkey",
+    ).start()
+
+
+def hotkey_pill_focus():
+    """Ctrl + Alt + K: show and focus the floating pill so #pill-input is ready for typing."""
+    if pill_supported():
+        if not pill_state.get("visible"):
+            pill_show()
+        window = pill_state.get("window")
+        if window is not None:
+            try:
+                if pill_state["gui_ready"].wait(3):
+                    _pill_focus_native(window)
+                    _pill_reassert_topmost(window)
+            except Exception as exc:
+                pill_state["error"] = str(exc)
+                log_error(f"pill hotkey focus: {type(exc).__name__}: {exc}")
+        broadcast_event("pill_focus", {"focus_input": True})
+        return True
+    open_window()
+    broadcast_event("focus_input", {})
+    return False
+
+
 def start_global_hotkeys():
-    """Ctrl + Alt + V = Mic.  Ctrl + Alt + Space = Quick Bar.  (Not Ctrl + Shift + V: browsers use that to paste.)"""
+    """Ctrl + Alt + V = Mic, Ctrl + Alt + Space = Quick Bar, Ctrl + Alt + S = Screen Ask, Ctrl + Alt + K = Focus Pill."""
     if not IS_WINDOWS:
         return
 
@@ -1236,7 +1281,7 @@ def start_global_hotkeys():
             from ctypes import wintypes
             user32 = ctypes.windll.user32
             MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x4000
-            VK_V, VK_SPACE, WM_HOTKEY = 0x56, 0x20, 0x0312
+            VK_V, VK_SPACE, VK_S, VK_K, WM_HOTKEY = 0x56, 0x20, 0x53, 0x4B, 0x0312
             if not user32.RegisterHotKey(None, 1, MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, VK_V):
                 log_debug("Ctrl+Alt+V is already used by another app")
             quickbar_hotkey_id = 2
@@ -1248,6 +1293,18 @@ def start_global_hotkeys():
                 else:
                     quickbar_hotkey_id = 0
                     log_debug("Ctrl+Shift+Space is also busy; use Vega's tray menu for Quick Bar")
+            screen_ask_hotkey_id = 4
+            if not user32.RegisterHotKey(
+                None, screen_ask_hotkey_id, MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, VK_S,
+            ):
+                screen_ask_hotkey_id = 0
+                log_debug("Ctrl+Alt+S is already used by another app")
+            pill_focus_hotkey_id = 5
+            if not user32.RegisterHotKey(
+                None, pill_focus_hotkey_id, MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, VK_K,
+            ):
+                pill_focus_hotkey_id = 0
+                log_debug("Ctrl+Alt+K is already used by another app")
             msg = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == WM_HOTKEY:
@@ -1255,6 +1312,10 @@ def start_global_hotkeys():
                         hotkey_mic()
                     elif quickbar_hotkey_id and msg.wParam == quickbar_hotkey_id:
                         quick_bar()
+                    elif screen_ask_hotkey_id and msg.wParam == screen_ask_hotkey_id:
+                        hotkey_screen_ask()
+                    elif pill_focus_hotkey_id and msg.wParam == pill_focus_hotkey_id:
+                        hotkey_pill_focus()
         except Exception as e:
             log_error(f"shortcut error: {e}")
     threading.Thread(target=loop, daemon=True).start()
@@ -1264,12 +1325,11 @@ def start_global_hotkeys():
 def on_reminder(text):
     notice(f"Reminder: {text}", "warn")
     broadcast_event("reminder", {"text": text})
-    pop("⏰ Reminder", "Unlock Vega to see it." if S["locked"] else text, 30, force=True)
     try:
         beep("reminder")
     except Exception:
         pass
-    user_name = os.environ.get("VEGA_USER_NAME", "")
+    user_name = get_user_name("")
     rem_prompt = f"{user_name}, you have a reminder. Unlock me to see it." if user_name else "You have a reminder. Unlock me to see it."
     rem_unlocked = f"{user_name}, reminder: {text}" if user_name else f"Reminder: {text}"
     mouth.say(rem_prompt if S["locked"] else rem_unlocked)
@@ -1326,7 +1386,6 @@ def on_briefing():
             out = vega.morning_briefing()
             chat = add_to_chat("vega", out["text"])
             broadcast_event("voice_response", {"text": out["text"], "source_label": "Briefing", "chat_id": chat["id"]})
-            pop("Good morning ☀️", out["text"], 20)
             speak(out)
             if phone:
                 phone.send(out["text"])
@@ -1342,7 +1401,6 @@ def on_note(note):
     """Vega speaking up by herself (the evening Lab Log check)."""
     chat = add_to_chat("vega", note["text"])
     broadcast_event("voice_response", {"text": note["text"], "source_label": "Vega", "chat_id": chat["id"]})
-    pop("Vega", note["text"], 20)
     if not S["locked"] and cfg.get("voice_on", True):
         mouth.say(shorten_for_speech(note.get("say") or note["text"]))
     if phone:
@@ -1415,6 +1473,1183 @@ def index():
         resp.set_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
         resp.set_header("Pragma", "no-cache")
         return resp
+
+
+# ---------------------------------------------------------------- the floating pill
+PILL_DEFAULT_W = 460
+PILL_DEFAULT_H = 64
+PILL_CORNER_RADIUS = 20        # logical px, matches CSS border-radius: 20px
+PILL_TASKBAR_GAP = 8           # kept free between the pill and the taskbar
+PILL_FALLBACK_TASKBAR_H = 48   # assumed taskbar height when the real one cannot be read
+PILL_FALLBACK_SCREEN = (1920, 1080)
+PILL_URL = f"http://{BIND_HOST}:{PORT}/pill"
+VEGA_ICON_PATH = os.path.join(WEB_DIR, "vega_infinity.ico")
+VEGA_ICON_PNG_PATH = os.path.join(WEB_DIR, "vega_infinity.png")
+
+pill_state = {"window": None, "gui_thread": None, "gui_ready": threading.Event(),
+              "visible": False, "error": "", "position": None, "native_icon": None,
+              "clip_hooked_native": None}
+
+
+def pill_supported():
+    """The pill needs a real Windows desktop; headless runs and CI never try to open one."""
+    if not IS_WINDOWS or IS_HEADLESS or os.environ.get("VEGA_CI_MODE") == "1":
+        return False
+    if pill_state.get("error"):
+        return False  # the pill GUI failed earlier this run: don't keep poking a broken GUI
+    return True
+
+
+def primary_screen_size():
+    """Primary-screen size in the logical pixels expected by pywebview."""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        screen_w, screen_h = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # SM_CXSCREEN / SM_CYSCREEN
+        if screen_w and screen_h:
+            scale = primary_dpi_scale()
+            screen_w, screen_h = round(screen_w / scale), round(screen_h / scale)
+            return int(screen_w), int(screen_h)
+    except Exception:
+        pass
+    return PILL_FALLBACK_SCREEN
+
+
+def primary_dpi_scale():
+    """Return the primary/system DPI scale used to convert Win32 pixels to pywebview units."""
+    if not IS_WINDOWS:
+        return 1.0
+    try:
+        import ctypes
+        dpi = ctypes.windll.user32.GetDpiForSystem()
+        if dpi:
+            return max(1.0, float(dpi) / 96.0)
+    except Exception:
+        pass
+    return 1.0
+
+
+def primary_work_area(screen_w=None, screen_h=None):
+    """Return the primary monitor's usable rectangle in pywebview logical pixels."""
+    if not screen_w or not screen_h:
+        screen_w, screen_h = primary_screen_size()
+    try:
+        import ctypes
+        from ctypes import wintypes
+        rect = wintypes.RECT()
+        user32 = ctypes.windll.user32
+        SPI_GETWORKAREA = 0x0030
+        if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+            left, top, right, bottom = map(int, (rect.left, rect.top, rect.right, rect.bottom))
+            scale = primary_dpi_scale()
+            left, top, right, bottom = (round(value / scale) for value in (left, top, right, bottom))
+            left, top = max(0, left), max(0, top)
+            right, bottom = min(int(screen_w), right), min(int(screen_h), bottom)
+            if right > left and bottom > top:
+                return left, top, right, bottom
+    except Exception:
+        pass
+    bottom = primary_work_bottom(screen_h)
+    return 0, 0, int(screen_w), min(int(screen_h), bottom)
+
+
+def primary_work_bottom(screen_h):
+    """Bottom of the usable desktop above the taskbar (falls back to a 48 px taskbar)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        rect = wintypes.RECT()
+        SPI_GETWORKAREA = 0x0030
+        if ctypes.windll.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+            scale = primary_dpi_scale()
+            bottom = round(int(rect.bottom) / scale)
+            if 0 < bottom <= screen_h:
+                return bottom
+    except Exception:
+        pass
+    return max(0, int(screen_h) - PILL_FALLBACK_TASKBAR_H)
+
+
+def pill_geometry(width=PILL_DEFAULT_W, height=PILL_DEFAULT_H, screen_w=None, screen_h=None,
+                  work_bottom=None, work_area=None):
+    """Where the pill docks: bottom-centre of the primary screen, just above the Windows taskbar,
+    always fully inside the work area. Screen coordinates use pywebview logical pixels."""
+    if not screen_w or not screen_h:
+        screen_w, screen_h = primary_screen_size()
+    screen_w, screen_h = int(screen_w), int(screen_h)
+    if work_area is None:
+        if work_bottom is None:
+            work_area = primary_work_area(screen_w, screen_h)
+        else:
+            work_area = (0, 0, screen_w, min(max(0, int(work_bottom)), screen_h))
+    left, top, right, bottom = (int(value) for value in work_area)
+    left, top = min(max(0, left), screen_w), min(max(0, top), screen_h)
+    right, bottom = min(max(left, right), screen_w), min(max(top, bottom), screen_h)
+    area_w, area_h = right - left, bottom - top
+    if area_w < 1 or area_h < 1:
+        left, top, area_w, area_h = 0, 0, max(1, screen_w), max(1, screen_h)
+    width = max(1, min(int(width) if width else PILL_DEFAULT_W, screen_w, area_w))
+    height = max(1, min(int(height) if height else PILL_DEFAULT_H, screen_h, area_h))
+    x = left + (area_w - width) // 2
+    y = top + max(0, area_h - PILL_TASKBAR_GAP - height)
+    return x, y, width, height
+
+
+def clamp_pill_position(x, y, width=PILL_DEFAULT_W, height=PILL_DEFAULT_H,
+                        screen_w=None, screen_h=None, work_area=None):
+    """Keep a dragged pill fully inside the primary screen's usable work area."""
+    if not screen_w or not screen_h:
+        screen_w, screen_h = primary_screen_size()
+    screen_w, screen_h = int(screen_w), int(screen_h)
+    if work_area is None:
+        work_area = primary_work_area(screen_w, screen_h)
+    left, top, right, bottom = (int(value) for value in work_area)
+    left, top = min(max(0, left), screen_w), min(max(0, top), screen_h)
+    right, bottom = min(max(left, right), screen_w), min(max(top, bottom), screen_h)
+    if right <= left or bottom <= top:
+        left, top, right, bottom = 0, 0, screen_w, screen_h
+    width = max(1, min(int(width), right - left))
+    height = max(1, min(int(height), bottom - top))
+    x = min(max(int(x), left), right - width)
+    y = min(max(int(y), top), bottom - height)
+    return x, y
+
+
+def pill_current_geometry():
+    """Return the remembered drag location, clamped for the current desktop size."""
+    x, y, width, height = pill_geometry()
+    position = pill_state.get("position")
+    if position is None:
+        return x, y, width, height
+    x, y = clamp_pill_position(position[0], position[1], width, height)
+    pill_state["position"] = (x, y)
+    return x, y, width, height
+
+
+def _pill_gui_loop():
+    """Run pywebview's GUI loop on the main thread after pre-creating its hidden window."""
+    import webview
+    import inspect
+    pill_state["gui_thread"] = threading.current_thread()
+    try:
+        kwargs = {"icon": VEGA_ICON_PATH} if "icon" in inspect.signature(webview.start).parameters else {}
+        webview.start(_pill_gui_ready, **kwargs)
+    except Exception as e:
+        pill_state["error"] = str(e)
+        pill_state["visible"] = False
+        log_error(f"pill GUI: {type(e).__name__}: {e}")
+    finally:
+        pill_state["gui_thread"] = None
+        pill_state["window"] = None
+        pill_state["visible"] = False
+        pill_state["gui_ready"].clear()
+
+
+def _pill_gui_ready():
+    """Runs inside pywebview once its GUI is initialized: release anyone waiting to touch the window."""
+    pill_state["gui_ready"].set()
+
+
+def _pill_window_handle(window):
+    native = getattr(window, "native", None) if window is not None else None
+    if native is None:
+        return None
+    return _pill_native_handle(native)
+
+
+def _pill_native_handle(native):
+    try:
+        handle = native.Handle
+        return int(handle.ToInt64())
+    except Exception:
+        try:
+            return int(native.Handle)
+        except Exception:
+            return None
+
+
+def _pill_user32():
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.IsWindow.argtypes = (wintypes.HWND,)
+    user32.IsWindow.restype = wintypes.BOOL
+    return user32
+
+
+def _pill_valid_handle(native, user32):
+    """Return a fresh valid HWND, retrying once after a WinForms handle recreation."""
+    from ctypes import wintypes
+
+    for _ in range(2):
+        hwnd = _pill_native_handle(native)
+        if hwnd is not None and user32.IsWindow(wintypes.HWND(hwnd)):
+            return hwnd
+    if hwnd is None:
+        raise RuntimeError("The pill's native Windows handle is unavailable.")
+    raise RuntimeError("The pill's native Windows handle is no longer valid.")
+
+
+def _pill_set_extended_style(native, style_mask, style_value):
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = _pill_user32()
+    get_window_long = getattr(user32, "GetWindowLongPtrW", None)
+    set_window_long = getattr(user32, "SetWindowLongPtrW", None)
+    if get_window_long is None:
+        get_window_long = user32.GetWindowLongW
+    if set_window_long is None:
+        set_window_long = user32.SetWindowLongW
+    get_window_long.argtypes = (wintypes.HWND, ctypes.c_int)
+    get_window_long.restype = ctypes.c_ssize_t
+    set_window_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+    set_window_long.restype = ctypes.c_ssize_t
+    GWL_EXSTYLE = -20
+    handle = wintypes.HWND(_pill_valid_handle(native, user32))
+    set_last_error = getattr(ctypes, "set_last_error", lambda _error: None)
+    get_last_error = getattr(ctypes, "get_last_error", lambda: 0)
+    set_last_error(0)
+    ex_style = get_window_long(handle, GWL_EXSTYLE)
+    error = get_last_error()
+    if ex_style == 0 and error:
+        raise ctypes.WinError(error)
+    new_style = (ex_style | style_value) & ~style_mask
+    if new_style != ex_style:
+        handle = wintypes.HWND(_pill_valid_handle(native, user32))
+        set_last_error(0)
+        previous_style = set_window_long(handle, GWL_EXSTYLE, new_style)
+        error = get_last_error()
+        if previous_style == 0 and error:
+            raise ctypes.WinError(error)
+    return user32
+
+
+def _pill_assert_topmost(native):
+    """Keep the pill above ordinary windows without stealing keyboard focus."""
+    import ctypes
+    from ctypes import wintypes
+
+    native.TopMost = True
+    user32 = _pill_user32()
+    user32.SetWindowPos.argtypes = (
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint,
+    )
+    user32.SetWindowPos.restype = wintypes.BOOL
+    handle = wintypes.HWND(_pill_valid_handle(native, user32))
+    HWND_TOPMOST = wintypes.HWND(-1)
+    SWP_NOMOVE = 0x0002
+    SWP_NOSIZE = 0x0001
+    SWP_NOACTIVATE = 0x0010
+    if not user32.SetWindowPos(
+        handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    ):
+        raise ctypes.WinError(getattr(ctypes, "get_last_error", lambda: 0)())
+    return handle
+
+
+def _pill_reassert_topmost(window):
+    native = getattr(window, "native", None)
+    if native is None:
+        if not IS_WINDOWS:
+            window.on_top = True
+        return
+    _invoke_pill_ui(window, lambda: _pill_assert_topmost(native))
+
+
+def _reassert_pill_topmost_if_visible():
+    window = pill_state.get("window")
+    if window is None or not pill_state.get("visible"):
+        return False
+    _pill_reassert_topmost(window)
+    return True
+
+
+try:
+    import vega_system as _vega_system_mod
+    _vega_system_mod.set_pill_topmost_callback(_reassert_pill_topmost_if_visible)
+except Exception:
+    pass
+
+
+def _pill_set_taskbar_hidden(native, hwnd=None):
+    """Hide the WinForms pill from taskbar/Alt+Tab without disabling activation."""
+    if getattr(native, "ShowInTaskbar", True) is not False:
+        native.ShowInTaskbar = False
+    _ = native.Handle
+    if not IS_WINDOWS:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    WS_EX_TOOLWINDOW = 0x00000080
+    WS_EX_APPWINDOW = 0x00040000
+    WS_EX_NOACTIVATE = 0x08000000
+    user32 = _pill_set_extended_style(
+        native, WS_EX_APPWINDOW | WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    )
+    user32.SetWindowPos.argtypes = (
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint,
+    )
+    user32.SetWindowPos.restype = wintypes.BOOL
+    handle = wintypes.HWND(_pill_valid_handle(native, user32))
+    SWP_NOMOVE = 0x0002
+    SWP_NOSIZE = 0x0001
+    SWP_NOZORDER = 0x0004
+    SWP_FRAMECHANGED = 0x0020
+    SWP_NOACTIVATE = 0x0010
+    if not user32.SetWindowPos(
+        handle, wintypes.HWND(0), 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+    ):
+        error = getattr(ctypes, "get_last_error", lambda: 0)()
+        raise ctypes.WinError(error)
+    _pill_assert_topmost(native)
+    return _pill_valid_handle(native, user32)
+
+
+def _pill_set_window_icon(native, hwnd=None):
+    """Apply Vega's ICO to the WinForms form and both native window icon slots."""
+    if not IS_WINDOWS:
+        return
+    if not os.path.isfile(VEGA_ICON_PATH):
+        raise FileNotFoundError(VEGA_ICON_PATH)
+    from System.Drawing import Icon
+
+    icon = pill_state.get("native_icon")
+    if icon is None:
+        icon = Icon(VEGA_ICON_PATH)
+        pill_state["native_icon"] = icon
+    native.Icon = icon
+    icon_handle = int(icon.Handle.ToInt64())
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = _pill_user32()
+    user32.SendMessageW.argtypes = (
+        wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t,
+    )
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    WM_SETICON = 0x0080
+    ICON_SMALL, ICON_BIG = 0, 1
+    for icon_size in (ICON_SMALL, ICON_BIG):
+        handle = wintypes.HWND(_pill_valid_handle(native, user32))
+        user32.SendMessageW(handle, WM_SETICON, icon_size, icon_handle)
+
+
+def _pill_apply_rounded_region(native, width=None, height=None):
+    """Apply Windows 11 rounded corners and an exact GDI rounded-rect window region."""
+    if not IS_WINDOWS or IS_HEADLESS or os.environ.get("VEGA_CI_MODE") == "1" or native is None:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = _pill_user32()
+    handle = wintypes.HWND(_pill_valid_handle(native, user32))
+
+    # Windows 11 DWM rounded corner preference (best-effort; degrades cleanly on Win10).
+    try:
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwmapi.DwmSetWindowAttribute.argtypes = (
+            wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        )
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        DWMWA_WINDOW_CORNER_PREFERENCE = 33
+        DWMWCP_ROUND = 2
+        preference = ctypes.c_int(DWMWCP_ROUND)
+        dwmapi.DwmSetWindowAttribute(
+            handle, DWMWA_WINDOW_CORNER_PREFERENCE,
+            ctypes.byref(preference), ctypes.sizeof(preference),
+        )
+    except Exception:
+        pass
+
+    # Determine DPI scale safely so ellipse diameter matches CSS border-radius: 20px.
+    scale = 1.0
+    try:
+        user32.GetDpiForWindow.argtypes = (wintypes.HWND,)
+        user32.GetDpiForWindow.restype = wintypes.UINT
+        dpi = user32.GetDpiForWindow(handle)
+        if isinstance(dpi, int) and dpi > 0:
+            scale = float(dpi) / 96.0
+        else:
+            raw_scale = getattr(native, "_scale", 0) or primary_dpi_scale()
+            scale = max(1.0, float(raw_scale))
+    except (TypeError, ValueError, Exception):
+        try:
+            scale = max(1.0, float(getattr(native, "_scale", 0) or primary_dpi_scale()))
+        except (TypeError, ValueError):
+            scale = 1.0
+
+    # Determine physical window dimensions.
+    w, h = 0, 0
+    try:
+        rect = wintypes.RECT()
+        user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+        user32.GetWindowRect.restype = wintypes.BOOL
+        if user32.GetWindowRect(handle, ctypes.byref(rect)) and rect.right > rect.left and rect.bottom > rect.top:
+            w = int(rect.right - rect.left)
+            h = int(rect.bottom - rect.top)
+    except Exception:
+        pass
+    if w <= 0 or h <= 0:
+        w = max(1, round((width or PILL_DEFAULT_W) * scale))
+        h = max(1, round((height or PILL_DEFAULT_H) * scale))
+
+    r = max(2, min(round(PILL_CORNER_RADIUS * 2 * scale), w, h))
+
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    gdi32.CreateRoundRectRgn.argtypes = (
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    )
+    gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
+    gdi32.DeleteObject.argtypes = (wintypes.HGDIOBJ,)
+    gdi32.DeleteObject.restype = wintypes.BOOL
+
+    user32.SetWindowRgn.argtypes = (wintypes.HWND, wintypes.HRGN, wintypes.BOOL)
+    user32.SetWindowRgn.restype = ctypes.c_int
+
+    handle = wintypes.HWND(_pill_valid_handle(native, user32))
+    hrgn = gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r)
+    if not hrgn:
+        return False
+    applied = user32.SetWindowRgn(handle, hrgn, True)
+    if not applied:
+        gdi32.DeleteObject(hrgn)
+        return False
+    return True
+
+
+def _pill_attach_clip_hooks(native):
+    """Idempotently re-apply rounded region clipping on WinForms resize / handle recreation."""
+    if not IS_WINDOWS or IS_HEADLESS or os.environ.get("VEGA_CI_MODE") == "1" or native is None:
+        return
+    if pill_state.get("clip_hooked_native") is native:
+        return
+
+    def _on_resize(*_args):
+        try:
+            _pill_apply_rounded_region(native)
+        except Exception:
+            pass
+
+    try:
+        native.Resize += _on_resize
+    except Exception:
+        pass
+    try:
+        native.HandleCreated += _on_resize
+    except Exception:
+        pass
+    pill_state["clip_hooked_native"] = native
+
+
+def _invoke_pill_ui(window, callback):
+    """Run native operations on the WinForms STA thread when pywebview exposes its form."""
+    native = getattr(window, "native", None)
+    if native is None:
+        return callback()
+    if bool(native.InvokeRequired):
+        from System import Action
+        native.Invoke(Action(callback))
+    else:
+        callback()
+
+
+def _pill_set_window_pos(hwnd, x, y, width, height, scale, show=True, native=None):
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = _pill_user32()
+    user32.SetWindowPos.argtypes = (
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint,
+    )
+    user32.SetWindowPos.restype = wintypes.BOOL
+    HWND_TOPMOST = wintypes.HWND(-1)
+    SWP_NOACTIVATE = 0x0010
+    SWP_SHOWWINDOW = 0x0040
+    flags = SWP_NOACTIVATE | (SWP_SHOWWINDOW if show else 0)
+    handle = wintypes.HWND(_pill_valid_handle(native, user32) if native is not None else hwnd)
+    if native is None and not user32.IsWindow(handle):
+        raise RuntimeError("The pill's native Windows handle is no longer valid.")
+    ok = user32.SetWindowPos(
+        handle, HWND_TOPMOST,
+        round(x * scale), round(y * scale), round(width * scale), round(height * scale),
+        flags,
+    )
+    if not ok:
+        raise ctypes.WinError(getattr(ctypes, "get_last_error", lambda: 0)())
+
+
+def _pill_window_position(hwnd, width, height, native=None):
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = _pill_user32()
+    rect = wintypes.RECT()
+    user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    user32.GetWindowRect.restype = wintypes.BOOL
+    handle = wintypes.HWND(_pill_valid_handle(native, user32) if native is not None else hwnd)
+    if native is None and not user32.IsWindow(handle):
+        raise RuntimeError("The pill's native Windows handle is no longer valid.")
+    if not user32.GetWindowRect(handle, ctypes.byref(rect)):
+        raise ctypes.WinError(getattr(ctypes, "get_last_error", lambda: 0)())
+    user32.GetDpiForWindow.argtypes = (wintypes.HWND,)
+    user32.GetDpiForWindow.restype = wintypes.UINT
+    handle = wintypes.HWND(_pill_valid_handle(native, user32) if native is not None else hwnd)
+    if native is None and not user32.IsWindow(handle):
+        raise RuntimeError("The pill's native Windows handle is no longer valid.")
+    dpi = user32.GetDpiForWindow(handle)
+    scale = float(dpi) / 96.0 if dpi else primary_dpi_scale()
+    return clamp_pill_position(round(rect.left / scale), round(rect.top / scale), width, height)
+
+
+def _pill_drag_native(window):
+    """Enter the native caption-move loop from the dedicated orb drag handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    native = getattr(window, "native", None)
+    if native is None:
+        raise RuntimeError("The pill's native Windows handle is unavailable.")
+    user32 = _pill_user32()
+    user32.ReleaseCapture.argtypes = ()
+    user32.ReleaseCapture.restype = wintypes.BOOL
+    user32.SendMessageW.argtypes = (
+        wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t,
+    )
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+
+    def begin_drag():
+        user32.ReleaseCapture()
+        hwnd = _pill_valid_handle(native, user32)
+        user32.SendMessageW(
+            wintypes.HWND(hwnd), 0x00A1, 2, 0,
+        )  # WM_NCLBUTTONDOWN / HTCAPTION
+
+    _invoke_pill_ui(window, begin_drag)
+    _, _, width, height = pill_geometry()
+    hwnd = _pill_valid_handle(native, user32)
+    position = _pill_window_position(hwnd, width, height, native=native)
+    pill_state["position"] = position
+    return position
+
+
+def _pill_move_native(window, geometry, animate=False):
+    x, y, width, height = geometry
+    native = getattr(window, "native", None)
+    hwnd = _pill_window_handle(window)
+    if IS_WINDOWS and hwnd is None:
+        raise RuntimeError("The pill's native Windows handle is unavailable.")
+    if IS_WINDOWS:
+        scale = float(getattr(native, "_scale", 0) or primary_dpi_scale())
+        if animate:
+            try:
+                start_x, start_y = _pill_window_position(
+                    hwnd, width, height, native=native,
+                )
+            except Exception:
+                start_x, start_y = x, y
+            for step in range(1, 13):
+                progress = step / 12
+                _pill_set_window_pos(
+                    hwnd, round(start_x + (x - start_x) * progress),
+                    round(start_y + (y - start_y) * progress), width, height, scale,
+                    show=bool(pill_state.get("visible")),
+                    native=native,
+                )
+                time.sleep(0.012)
+        else:
+            _pill_set_window_pos(hwnd, x, y, width, height, scale,
+                                 show=bool(pill_state.get("visible")), native=native)
+        if native is not None:
+            try:
+                _invoke_pill_ui(
+                    window,
+                    lambda: _pill_apply_rounded_region(native, width=width, height=height),
+                )
+            except Exception:
+                pass
+    else:
+        _invoke_pill_ui(window, lambda: window.move(x, y))
+
+
+def _pill_show_native(window, geometry):
+    x, y, width, height = geometry
+    shown_handle = []
+
+    def show_on_ui_thread():
+        native = getattr(window, "native", None)
+        if native is None:
+            window.move(x, y)
+            window.on_top = True
+            window.show()
+            return
+        _pill_set_taskbar_hidden(native)
+        _pill_set_window_icon(native)
+        window.on_top = True
+        native.TopMost = True
+        native.Show()
+        hwnd = _pill_native_handle(native)
+        if IS_WINDOWS and hwnd is None:
+            raise RuntimeError("The pill's native Windows handle is unavailable.")
+        _pill_set_window_pos(
+            hwnd, x, y, width, height, float(native._scale), native=native,
+        )
+        _pill_assert_topmost(native)
+        try:
+            _pill_attach_clip_hooks(native)
+            _pill_apply_rounded_region(native, width=width, height=height)
+        except Exception as exc:
+            log_error(f"pill rounded clip: {type(exc).__name__}: {exc}")
+        shown_handle.append(_pill_native_handle(native))
+        from vega_context import register_vega_window
+        register_vega_window(shown_handle[-1])
+
+    _invoke_pill_ui(window, show_on_ui_thread)
+    return shown_handle[0] if shown_handle else _pill_window_handle(window)
+
+
+def _pill_browser_control(native):
+    """Find pywebview's embedded browser control without focusing unrelated form controls."""
+    candidates = []
+    for name in ("webview", "browser", "browser_view", "browserView"):
+        try:
+            candidates.append(getattr(native, name))
+        except Exception:
+            pass
+
+    def controls_of(parent):
+        controls = getattr(parent, "Controls", None)
+        if controls is None:
+            return
+        try:
+            for index in range(int(controls.Count)):
+                yield controls[index]
+        except Exception:
+            return
+
+    pending = list(candidates)
+    while pending:
+        control = pending.pop(0)
+        if control is None or control is native:
+            continue
+        name = type(control).__name__.lower()
+        if ("webview" in name or "browser" in name) and callable(getattr(control, "Focus", None)):
+            return control
+        pending.extend(controls_of(control) or ())
+    return None
+
+
+def _pill_clear_noactivate(hwnd, native=None):
+    """Remove WS_EX_NOACTIVATE if a host or future style change added it."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = _pill_user32()
+    get_window_long = getattr(user32, "GetWindowLongPtrW", None)
+    set_window_long = getattr(user32, "SetWindowLongPtrW", None)
+    if get_window_long is None:
+        get_window_long = user32.GetWindowLongW
+    if set_window_long is None:
+        set_window_long = user32.SetWindowLongW
+    get_window_long.argtypes = (wintypes.HWND, ctypes.c_int)
+    get_window_long.restype = ctypes.c_ssize_t
+    set_window_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+    set_window_long.restype = ctypes.c_ssize_t
+    GWL_EXSTYLE = -20
+    WS_EX_NOACTIVATE = 0x08000000
+    handle = wintypes.HWND(_pill_valid_handle(native, user32) if native is not None else hwnd)
+    if native is None and not user32.IsWindow(handle):
+        raise RuntimeError("The pill's native Windows handle is no longer valid.")
+    set_last_error = getattr(ctypes, "set_last_error", lambda _error: None)
+    get_last_error = getattr(ctypes, "get_last_error", lambda: 0)
+    set_last_error(0)
+    ex_style = get_window_long(handle, GWL_EXSTYLE)
+    error = get_last_error()
+    if ex_style == 0 and error:
+        raise ctypes.WinError(error)
+    if ex_style & WS_EX_NOACTIVATE:
+        handle = wintypes.HWND(_pill_valid_handle(native, user32) if native is not None else hwnd)
+        if native is None and not user32.IsWindow(handle):
+            raise RuntimeError("The pill's native Windows handle is no longer valid.")
+        set_last_error(0)
+        previous_style = set_window_long(handle, GWL_EXSTYLE, ex_style & ~WS_EX_NOACTIVATE)
+        error = get_last_error()
+        if previous_style == 0 and error:
+            raise ctypes.WinError(error)
+
+
+def _pill_set_foreground(hwnd, native=None):
+    """Ask Windows to foreground the pill, attaching input queues if foreground locking blocks it."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = _pill_user32()
+    user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    handle = wintypes.HWND(_pill_valid_handle(native, user32) if native is not None else hwnd)
+    if native is None and not user32.IsWindow(handle):
+        raise RuntimeError("The pill's native Windows handle is no longer valid.")
+    if user32.SetForegroundWindow(handle):
+        return
+
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentThreadId.argtypes = ()
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    handle = wintypes.HWND(_pill_valid_handle(native, user32) if native is not None else hwnd)
+    if native is None and not user32.IsWindow(handle):
+        raise RuntimeError("The pill's native Windows handle is no longer valid.")
+    target_thread = user32.GetWindowThreadProcessId(handle, None)
+    current_thread = kernel32.GetCurrentThreadId()
+    attached = bool(target_thread and current_thread and
+                    user32.AttachThreadInput(current_thread, target_thread, True))
+    try:
+        handle = wintypes.HWND(_pill_valid_handle(native, user32) if native is not None else hwnd)
+        if native is None and not user32.IsWindow(handle):
+            raise RuntimeError("The pill's native Windows handle is no longer valid.")
+        user32.SetForegroundWindow(handle)
+    finally:
+        if attached:
+            user32.AttachThreadInput(current_thread, target_thread, False)
+
+
+def _pill_focus_native(window):
+    """Activate the pill and focus its embedded browser control on the WinForms UI thread."""
+    native = getattr(window, "native", None)
+    if native is None:
+        raise RuntimeError("The pill's native WinForms form is unavailable.")
+    def focus_on_ui_thread():
+        if IS_WINDOWS:
+            hwnd = _pill_valid_handle(native, _pill_user32())
+            _pill_clear_noactivate(hwnd, native=native)
+            hwnd = _pill_valid_handle(native, _pill_user32())
+            _pill_set_foreground(hwnd, native=native)
+        native.Activate()
+        browser = _pill_browser_control(native)
+        if browser is None:
+            raise RuntimeError("The pill's embedded WebView2 browser control is unavailable.")
+        browser.Focus()
+
+    _invoke_pill_ui(window, focus_on_ui_thread)
+
+
+def _pill_is_window_visible(hwnd, native=None):
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = _pill_user32()
+    user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    handle = wintypes.HWND(_pill_valid_handle(native, user32) if native is not None else hwnd)
+    if native is None and not user32.IsWindow(handle):
+        raise RuntimeError("The pill's native Windows handle is no longer valid.")
+    return bool(user32.IsWindowVisible(handle))
+
+
+def _pill_wait_until_visible(hwnd, timeout=0.5, native=None):
+    if not IS_WINDOWS or hwnd is None:
+        return True
+    deadline = time.monotonic() + timeout
+    while True:
+        if _pill_is_window_visible(hwnd, native=native):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _log_pill_diagnostics(operation):
+    geometry = pill_geometry()
+    window = pill_state.get("window")
+    native = getattr(window, "native", None) if window is not None else None
+    hwnd = _pill_window_handle(window)
+    visible = None
+    rect_values = None
+    dpi_scale = primary_dpi_scale()
+    if IS_WINDOWS and native is not None:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = _pill_user32()
+            user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+            user32.GetWindowRect.restype = wintypes.BOOL
+            user32.GetDpiForWindow.argtypes = (wintypes.HWND,)
+            user32.GetDpiForWindow.restype = wintypes.UINT
+            handle = wintypes.HWND(_pill_valid_handle(native, user32))
+            visible = bool(user32.IsWindowVisible(handle))
+            rect = wintypes.RECT()
+            handle = wintypes.HWND(_pill_valid_handle(native, user32))
+            if user32.GetWindowRect(handle, ctypes.byref(rect)):
+                rect_values = (rect.left, rect.top, rect.right, rect.bottom)
+            handle = wintypes.HWND(_pill_valid_handle(native, user32))
+            dpi = user32.GetDpiForWindow(handle)
+            if dpi:
+                dpi_scale = float(dpi) / 96.0
+            hwnd = _pill_native_handle(native)
+        except Exception as e:
+            log_error(f"pill diagnostics Win32 query failed: {type(e).__name__}: {e}")
+    log_debug(
+        f"pill {operation}: geometry={geometry}, dpi_scale={dpi_scale:.3f}, "
+        f"hwnd={hwnd}, IsWindowVisible={visible}, GetWindowRect={rect_values}"
+    )
+
+
+def create_pill_window():
+    """Pre-create the hidden pill before pywebview.start() initializes its Windows GUI loop."""
+    if not pill_supported():
+        return False
+    if threading.current_thread() is not threading.main_thread():
+        error = "The pill window must be created on the main thread."
+        pill_state["error"] = error
+        log_error(f"pill create: {error}")
+        return False
+    if pill_state.get("window") is not None:
+        return True
+    try:
+        import webview
+        x, y, width, height = pill_geometry()
+        webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
+        window = webview.create_window(
+            "Vega Pill", PILL_URL, width=width, height=height, x=x, y=y,
+            hidden=True, resizable=False, frameless=True, easy_drag=False, on_top=True,
+            background_color="#111216", focus=True,
+        )
+        if window is None:
+            raise RuntimeError("pywebview did not create the pill window.")
+        pill_state["window"] = window
+        try:
+            window.events.loaded += lambda *_args: log_debug("pill /pill WebView loaded")
+        except Exception as e:
+            log_error(f"pill load-event registration failed: {type(e).__name__}: {e}")
+        try:
+            def _on_pill_resized(w=None, h=None, *_args):
+                if not IS_WINDOWS or IS_HEADLESS or os.environ.get("VEGA_CI_MODE") == "1":
+                    return
+                native = getattr(window, "native", None)
+                if native is None:
+                    return
+                try:
+                    _invoke_pill_ui(
+                        window,
+                        lambda: _pill_apply_rounded_region(native, width=w, height=h),
+                    )
+                except Exception:
+                    pass
+            window.events.resized += _on_pill_resized
+        except Exception as e:
+            log_error(f"pill resize-event registration failed: {type(e).__name__}: {e}")
+        pill_state["error"] = ""
+        return True
+    except Exception as e:
+        pill_state["error"] = str(e)
+        pill_state["visible"] = False
+        log_error(f"pill create: {type(e).__name__}: {e}")
+        return False
+
+
+def pill_show():
+    """Reveal the pre-created floating pill and confirm its Windows HWND is visible."""
+    if not pill_supported():
+        pill_state["visible"] = False
+        return False
+    window = pill_state.get("window")
+    if window is None:
+        pill_state["error"] = "The pill window was not pre-created."
+        pill_state["visible"] = False
+        log_error(f"pill show: {pill_state['error']}")
+        return False
+    try:
+        if not pill_state["gui_ready"].wait(3):
+            raise RuntimeError("pywebview GUI did not become ready.")
+        geometry = pill_current_geometry()
+        hwnd = _pill_show_native(window, geometry)
+        if IS_WINDOWS and not _pill_wait_until_visible(
+            hwnd, native=getattr(window, "native", None),
+        ):
+            raise RuntimeError("The pill window was shown but Windows did not report it visible.")
+        pill_state["visible"] = True
+        pill_state["error"] = ""
+        broadcast_event("pill_state", {"visible": True})
+        return True
+    except Exception as e:
+        pill_state["error"] = str(e)
+        pill_state["visible"] = False
+        log_error(f"pill show: {type(e).__name__}: {e}")
+        return False
+
+
+def pill_hide():
+    """Hide the pill without killing Vega."""
+    try:
+        window = pill_state.get("window")
+        if window is not None:
+            if not pill_state["gui_ready"].wait(3):
+                raise RuntimeError("pywebview GUI did not become ready.")
+            native = getattr(window, "native", None)
+            _invoke_pill_ui(window, native.Hide if native is not None else window.hide)
+        pill_state["visible"] = False
+    except Exception as e:
+        pill_state["error"] = str(e)
+        log_error(f"pill hide: {type(e).__name__}: {e}")
+        return False
+    broadcast_event("pill_state", {"visible": False})
+    return True
+
+
+def pill_toggle():
+    """Show the pill when it is hidden, hide it when it is up."""
+    if pill_state["visible"]:
+        pill_hide()
+        return False
+    return pill_show()
+
+
+def pill_bring_to_front():
+    """Ctrl + Alt + Space with the pill up: re-dock it and bring it forward."""
+    window = pill_state.get("window")
+    if not window or not pill_state["visible"]:
+        return False
+    try:
+        if not pill_state["gui_ready"].wait(3):
+            raise RuntimeError("pywebview GUI did not become ready.")
+        hwnd = _pill_show_native(window, pill_current_geometry())
+        if IS_WINDOWS and not _pill_wait_until_visible(
+            hwnd, native=getattr(window, "native", None),
+        ):
+            raise RuntimeError("The pill window could not be brought back to the foreground.")
+        return True
+    except Exception as e:
+        pill_state["error"] = str(e)
+        log_error(f"pill front: {type(e).__name__}: {e}")
+        return False
+
+
+def minimize_main_window():
+    """Collapse Vega's main app window while the pill takes over; no-op when it isn't up."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        hit = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def each(hwnd, _):
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            n = user32.GetWindowTextLengthW(hwnd)
+            if 0 < n < 80:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if is_vega_app_window(buf.value, pid.value):
+                    user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+                    hit.append(hwnd)
+                    return False  # one main window is enough
+            return True
+
+        user32.EnumWindows(each, 0)
+        return bool(hit)
+    except Exception as e:
+        log_error(f"minimize main window: {e}")
+        return False
+
+
+def stop_pill_window():
+    """Tear the pill down cleanly so quitting never leaves a stray WebView2 host behind."""
+    pill_state["visible"] = False
+    window = pill_state.get("window")
+    pill_state["window"] = None
+    if window is None:
+        return
+    try:
+        window.destroy()  # when the last pywebview window goes, its GUI loop ends
+    except Exception as e:
+        log_error(f"pill teardown: {e}")
+
+
+@route("/pill")
+def pill_page():
+    log_debug("pill /pill page requested")
+    try:
+        with open(os.path.join(WEB_DIR, "pill.html"), encoding="utf-8") as f:
+            page = f.read().replace("__VEGA_BUILD_VERSION__", VERSION)
+        response.content_type = "text/html; charset=UTF-8"
+        response.set_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        response.set_header("Pragma", "no-cache")
+        return page
+    except OSError:
+        log_error("pill /pill page failed: pill.html could not be read")
+        response.content_type = "text/html; charset=UTF-8"
+        return "<html><body style='background:#111216;color:#e6e8f0;font-family:system-ui'>Vega pill files are missing.</body></html>"
+
+
+@route("/api/pill/show", method="POST")
+def pill_show_endpoint():
+    try:
+        shown = pill_show()
+        if shown:
+            _pill_reassert_topmost(pill_state.get("window"))
+        if shown and body().get("collapse_main", True):
+            minimize_main_window()
+        if not shown:
+            error = pill_state.get("error") or "Floating pill is unavailable in this environment."
+            return as_json({"ok": False, "error": error, "opened": False, "pill_visible": False,
+                            "supported": pill_supported(), "ci_mode": os.environ.get("VEGA_CI_MODE") == "1"})
+        return as_json({"ok": True, "opened": True, "pill_visible": True,
+                        "supported": pill_supported(), "ci_mode": os.environ.get("VEGA_CI_MODE") == "1"})
+    finally:
+        _log_pill_diagnostics("show")
+
+
+@route("/api/pill/hide", method="POST")
+def pill_hide_endpoint():
+    pill_hide()
+    return as_json({"ok": True, "pill_visible": bool(pill_state["visible"]), "supported": pill_supported()})
+
+
+@route("/api/pill/toggle", method="POST")
+def pill_toggle_endpoint():
+    try:
+        was_visible = bool(pill_state["visible"])
+        if was_visible:
+            hidden = pill_hide()
+            if not hidden:
+                error = pill_state.get("error") or "The floating pill could not be hidden."
+                return as_json({"ok": False, "error": error, "pill_visible": True,
+                                "visible_before": True, "supported": pill_supported()})
+            return as_json({"ok": True, "pill_visible": False,
+                            "visible_before": True, "supported": pill_supported()})
+        shown = pill_show()
+        if not shown:
+            error = pill_state.get("error") or "Floating pill is unavailable in this environment."
+            return as_json({"ok": False, "error": error, "pill_visible": False,
+                            "visible_before": False, "supported": pill_supported()})
+        return as_json({"ok": True, "pill_visible": True,
+                        "visible_before": False, "supported": pill_supported()})
+    finally:
+        _log_pill_diagnostics("toggle")
+
+
+@route("/api/pill/state", method="GET")
+def pill_state_endpoint():
+    return as_json({"ok": True, "pill_visible": bool(pill_state["visible"]), "supported": pill_supported(),
+                    "width": PILL_DEFAULT_W, "height": PILL_DEFAULT_H})
+
+
+@route("/api/pill/focus", method="POST")
+def pill_focus_endpoint():
+    if not pill_supported():
+        return as_json({"ok": False, "focused": False, "supported": False,
+                        "ci_mode": os.environ.get("VEGA_CI_MODE") == "1"})
+    window = pill_state.get("window")
+    if window is None:
+        return as_json({"ok": False, "focused": False, "supported": True,
+                        "error": "The floating pill window is unavailable."})
+    try:
+        if not pill_state["gui_ready"].wait(3):
+            raise RuntimeError("pywebview GUI did not become ready.")
+        _pill_focus_native(window)
+        _pill_reassert_topmost(window)
+        return as_json({"ok": True, "focused": True, "supported": True})
+    except Exception as exc:
+        pill_state["error"] = str(exc)
+        log_error(f"pill focus: {type(exc).__name__}: {exc}")
+        return as_json({"ok": False, "focused": False, "supported": True, "error": str(exc)})
+
+
+@route("/api/pill/drag", method="POST")
+def pill_drag_endpoint():
+    if not pill_supported():
+        return as_json({"ok": False, "error": "Floating pill dragging is unavailable.",
+                        "supported": False})
+    window = pill_state.get("window")
+    if window is None or not pill_state.get("visible"):
+        return as_json({"ok": False, "error": "The floating pill is not visible.",
+                        "supported": True})
+    try:
+        if not pill_state["gui_ready"].wait(3):
+            raise RuntimeError("pywebview GUI did not become ready.")
+        position = _pill_drag_native(window)
+        _pill_reassert_topmost(window)
+        return as_json({"ok": True, "x": position[0], "y": position[1], "supported": True})
+    except Exception as exc:
+        log_error(f"pill drag: {type(exc).__name__}: {exc}")
+        return as_json({"ok": False, "error": str(exc), "supported": True})
+
+
+@route("/api/pill/reset_pos", method="POST")
+def pill_reset_pos_endpoint():
+    """Clear the remembered drag location and return the pill to its default dock."""
+    pill_state["position"] = None
+    geometry = pill_geometry()
+    window = pill_state.get("window")
+    if window is None or not pill_supported():
+        return as_json({"ok": True, "x": geometry[0], "y": geometry[1],
+                        "pill_visible": bool(pill_state.get("visible")),
+                        "supported": pill_supported()})
+    try:
+        if not pill_state["gui_ready"].wait(3):
+            raise RuntimeError("pywebview GUI did not become ready.")
+        _pill_move_native(window, geometry, animate=True)
+        return as_json({"ok": True, "x": geometry[0], "y": geometry[1],
+                        "pill_visible": bool(pill_state.get("visible")), "supported": True})
+    except Exception as exc:
+        log_error(f"pill reset position: {type(exc).__name__}: {exc}")
+        return as_json({"ok": False, "error": str(exc), "supported": True})
+
+
+@route("/api/pill/diagnostic", method="POST")
+def pill_diagnostic_endpoint():
+    message = str(body().get("message") or "").replace("\r", " ").replace("\n", " ")[:1000]
+    if message:
+        log_error(f"pill /pill browser diagnostic: {message}")
+    return as_json({"ok": True})
+
+
+@route("/api/window/show_main", method="POST")
+def window_show_main():
+    """The pill's expand button: open / focus the full Vega dashboard."""
+    opened = False
+    if IS_WINDOWS and not IS_HEADLESS and os.environ.get("VEGA_CI_MODE") != "1":
+        try:
+            open_window()
+            opened = True
+        except Exception as e:
+            log_error(f"show_main: {e}")
+    broadcast_event("focus_input", {})
+    return as_json({"ok": True, "opened": opened, "ci_mode": os.environ.get("VEGA_CI_MODE") == "1"})
+
+
+@route("/api/pill/quick", method="POST")
+def pill_quick_command():
+    """The pill's click-to-type quick command: same guarded path as the Quick Bar, run off-thread."""
+    text = str(body().get("text") or "").strip()
+    if not text:
+        return as_json({"ok": False, "error": "empty"})
+    if S["locked"]:
+        return as_json({"ok": False, "locked": True, "error": "Vega is locked. Say “Hey Vega” to unlock."})
+
+    def work():
+        try:
+            quick_submit(text, request_surface="pill")
+        except Exception as e:
+            log_error(f"pill quick: {e}")
+    threading.Thread(target=work, daemon=True).start()
+    return as_json({"ok": True, "queued": True})
 
 
 @route("/api/events")
@@ -1685,7 +2920,7 @@ def mic_start():
     if err:
         return as_json({"ok": False, "error": err, "text": ""})
     return as_json({"ok": True, "text": text, "language": ears.last_lang,
-                    "model": ears.main_model_name(), "backend": "faster-whisper local CPU int8"})
+                    "model": ears.main_model_name(), "backend": ears.last_backend})
 
 
 @route("/api/mic/stop", method="POST")
@@ -1942,7 +3177,9 @@ def send_message():
         cached_imgs = get_cached_chat_images(target_chat_id)
         if cached_imgs:
             from vega_control import is_system_command
-            if not is_system_command(clean_command(text)):
+            from vega_context import classify_awareness_intent
+            awareness_intent = classify_awareness_intent(text)
+            if not is_system_command(clean_command(text)) and awareness_intent is None:
                 images = list(cached_imgs)
 
     spoken = bool(data.get("spoken"))
@@ -2100,15 +3337,16 @@ def send_message():
             else:
                 ears.hint, ears.hotwords = vega.speech_hint(), vega.speech_hotwords()
                 actual_prompt = text
-                if chat_mode == "work":
+                screen_question = vega.screen_analysis_requested(text)
+                if chat_mode == "work" and not screen_question:
                     from llm.engine import AIDER_SYSTEM_INSTRUCTIONS
                     if "SEARCH/REPLACE block format" not in actual_prompt:
                         actual_prompt = f"{AIDER_SYSTEM_INSTRUCTIONS}\n\nTask instructions:\n{text}"
-                if active_resume_sess:
+                if active_resume_sess and not screen_question:
                     resume_sys = build_resume_system_instruction(active_resume_sess["session_id"])
                     if resume_sys:
                         actual_prompt = f"{resume_sys}\n\nUser request:\n{actual_prompt}"
-                out = vega.handle(actual_prompt, source="laptop", on_token=lambda full: q.put(("token", full)), spoken=spoken, images=images, preferred_provider=preferred_provider, preferred_model=preferred_model, mode=chat_mode)
+                out = vega.handle(actual_prompt, source="laptop", on_token=lambda full: q.put(("token", full)), spoken=spoken, images=images, preferred_provider=preferred_provider, preferred_model=preferred_model, mode=chat_mode, request_surface=surface)
             q.put(("done", out))
         except Exception as e:
             log_error(f"vega.handle error: {e}\n{traceback.format_exc()}")
@@ -2166,13 +3404,18 @@ def send_message():
                 after_answer(val, spoken)
                 from llm.engine import parse_aider_diff
                 diff_data = parse_aider_diff(ans) if chat_mode == "work" else None
-                yield sse_line({"done": True, "text": ans, "source_label": val.get("source_label") or "Vega",
-                                "model": val.get("model", ""), "vram_warning": vram_warning,
-                                "diff_proposal": diff_data,
-                                "resume_patch": applied_patch,
-                                "resume_draft": updated_draft,
-                                "open_tab": "lablog" if val.get("open_lablog") else None,
-                                "lock": bool(val.get("lock_app"))})
+                done_event = {
+                    "done": True, "text": ans, "source_label": val.get("source_label") or "Vega",
+                    "model": val.get("model", ""), "vram_warning": vram_warning,
+                    "diff_proposal": diff_data,
+                    "resume_patch": applied_patch,
+                    "resume_draft": updated_draft,
+                    "open_tab": "lablog" if val.get("open_lablog") else None,
+                    "lock": bool(val.get("lock_app")),
+                }
+                if "vision_used" in val:
+                    done_event["vision_used"] = bool(val["vision_used"])
+                yield sse_line(done_event)
                 break
             else:
                 store.add(chat, "vega", f"Something went wrong: {val}", mode=chat_mode)
@@ -2226,7 +3469,7 @@ def voice_unlock_route():
         return as_json({"ok": False, "error": "Voice unlock isn't set up. Type your PIN."})
     S["listening"] = True
     try:
-        if not wake.pause_for_capture():
+        if not wake.pause_for_capture(1.5):
             return as_json({"ok": False, "error": "The microphone is still in use. Please try again."})
         audio = ears.listen_once(wait_seconds=6, silence=1.2)
         if audio is None:
@@ -2265,7 +3508,7 @@ def voice_enroll_clip():
     S["listening"] = True
     mouth.stop()
     try:
-        if not wake.pause_for_capture():
+        if not wake.pause_for_capture(1.5):
             return as_json({"ok": False, "error": "The microphone is still in use. Please try again."})
         audio = ears.listen_once(wait_seconds=8, silence=1.2, max_seconds=10)
         if audio is None or len(audio) < 16000:
@@ -2640,7 +3883,10 @@ def quit_route():
 def quit_vega():
     log_debug("quit")
     try:
+        stop_pill_window()            # the pill's WebView2 host and its GUI loop
         mouth.stop()
+        wake.set_enabled(False)       # the "Hey Vega" listener releases the mic before the process dies
+        wake.resume_after_capture()
         if tray:
             tray.stop()
     except Exception:
@@ -2656,7 +3902,7 @@ def test_microphone():
     try:
         import numpy as np
         import sounddevice as sd
-        if not wake.pause_for_capture():
+        if not wake.pause_for_capture(1.5):
             return as_json({"ok": False, "error": "The microphone is still in use. Please try again."})
         channels = vega_voice.mic_input_channels(sd)
         rec = sd.rec(int(3 * 16000), samplerate=16000, channels=channels, dtype="float32")
@@ -3414,11 +4660,11 @@ from tools.pdf_reader import extract_pdf
 from tools.pdf_builder import build_resume_pdf
 from career.db import (
     save_job, get_job, list_jobs,
-    update_job_status, get_watchlist, add_watchlist_company,
-    get_career_metrics, set_career_setting
+    update_job_status, dismiss_job, get_watchlist, add_watchlist_company,
+    remove_watchlist_company, get_career_metrics, set_career_setting
 )
 from career.url_fetcher import parse_job_input
-from career.connectors import scan_all_feeds
+from career.connectors import scan_all_feeds, validate_ats_slug
 from career.scam_shield import audit_job_listing
 from career.matcher import load_profile, match_job_and_tailor
 from career.gmail_sync import get_gmail_status, sync_gmail_label
@@ -3532,7 +4778,8 @@ def career_scan_feeds_endpoint():
     try:
         data = body() if request.method == "POST" else {}
         include_adzuna = bool(data.get("include_adzuna", False)) if data else (request.query.get("include_adzuna", "0") in ("1", "true"))
-        res = scan_all_feeds(include_adzuna=include_adzuna)
+        force_refresh = bool(data.get("force_refresh", False)) if data else (request.query.get("force_refresh", "0") in ("1", "true"))
+        res = scan_all_feeds(include_adzuna=include_adzuna, force_refresh=force_refresh)
         if res.get("status") == "already_running":
             all_jobs = list_jobs()
             metrics = get_career_metrics()
@@ -3545,10 +4792,19 @@ def career_scan_feeds_endpoint():
         discovered = res.get("jobs", [])
         saved_count = 0
         for dj in discovered:
-            audit = audit_job_listing(dj.get("raw_text", ""), company=dj.get("company", ""), role=dj.get("role", ""), url=dj.get("url", ""))
+            audit = audit_job_listing(
+                dj.get("raw_text", ""),
+                company=dj.get("company", ""),
+                role=dj.get("role", ""),
+                url=dj.get("url", ""),
+                posted_at=dj.get("posted_at"),
+            )
             dj["scam_risk"] = audit.get("risk_level", "LOW_RISK")
+            dj["trust_label"] = audit.get("trust_label", "SAFE")
             dj["scam_score"] = audit.get("scam_score", 0)
             dj["scam_flags"] = audit.get("red_flags", [])
+            dj["freshness"] = audit.get("freshness", dj.get("freshness", "UNKNOWN_AGE"))
+            dj["age_days"] = audit.get("age_days", dj.get("age_days"))
 
             if dj["scam_risk"] == "HIGH_RISK":
                 dj["status"] = "Ignored_Scam"
@@ -3556,13 +4812,21 @@ def career_scan_feeds_endpoint():
                 dj["matched_skills"] = []
                 dj["missing_skills"] = []
             else:
-                match = match_job_and_tailor(dj.get("raw_text", ""), company=dj.get("company", ""), role=dj.get("role", ""))
+                match = match_job_and_tailor(
+                    dj.get("raw_text", ""),
+                    company=dj.get("company", ""),
+                    role=dj.get("role", ""),
+                    department=dj.get("department", ""),
+                    employment_type=dj.get("employment_type", ""),
+                )
                 dj["match_score"] = match.get("match_score", 0)
+                dj["track"] = match.get("track", dj.get("track", "other_tech"))
+                dj["level"] = match.get("level", dj.get("level", "mid"))
                 dj["matched_skills"] = match.get("matched_skills", [])
                 dj["missing_skills"] = match.get("missing_skills", [])
                 dj["cover_note"] = match.get("cover_note", "")
                 dj["interview_prep"] = match.get("interview_prep", [])
-                dj["status"] = "New"
+                dj["status"] = None  # preserve existing user-set status on re-scans
 
             save_job(dj)
             saved_count += 1
@@ -3573,6 +4837,7 @@ def career_scan_feeds_endpoint():
             "status": "ok",
             "saved_count": saved_count,
             "total_discovered": res.get("total_discovered", 0),
+            "telemetry": res.get("telemetry", {}),
             "notice": res.get("notice", ""),
             "jobs": all_jobs,
             "metrics": metrics
@@ -3627,6 +4892,9 @@ def career_analyze_endpoint():
             "url": final_url,
             "raw_text": text,
             "scam_risk": risk,
+            "trust_label": audit.get("trust_label", "SAFE"),
+            "freshness": audit.get("freshness", "UNKNOWN_AGE"),
+            "age_days": audit.get("age_days"),
             "scam_score": score,
             "scam_flags": flags,
             "status": "Ignored_Scam" if risk == "HIGH_RISK" else "New"
@@ -3636,6 +4904,8 @@ def career_analyze_endpoint():
         if risk != "HIGH_RISK":
             match = match_job_and_tailor(text, company=company, role=role)
             job_record["match_score"] = match.get("match_score", 0)
+            job_record["track"] = match.get("track", "other_tech")
+            job_record["level"] = match.get("level", "mid")
             job_record["matched_skills"] = match.get("matched_skills", [])
             job_record["missing_skills"] = match.get("missing_skills", [])
             job_record["cover_note"] = match.get("cover_note", "")
@@ -3827,13 +5097,13 @@ def career_update_status_endpoint():
         return as_json({"status": "error", "error": str(exc)})
 
 
-@route("/api/career/watchlist", method=["GET", "POST", "OPTIONS"])
+@route("/api/career/watchlist", method=["GET", "POST", "DELETE", "OPTIONS"])
 def career_watchlist_endpoint():
     if request.method == "OPTIONS":
         return as_json({"status": "ok"})
     try:
         if request.method == "POST":
-            data = body()
+            data = body() or {}
             c_name = data.get("company_name", "").strip()
             ats = data.get("ats_type", "greenhouse").strip().lower()
             slug = data.get("board_slug", "").strip()
@@ -3841,8 +5111,62 @@ def career_watchlist_endpoint():
                 return as_json({"status": "error", "error": "company_name and board_slug are required."})
             add_watchlist_company(c_name, ats, slug)
             return as_json({"status": "ok", "watchlist": get_watchlist()})
+        elif request.method == "DELETE":
+            data = body() or {}
+            cid = data.get("id") or request.query.get("id")
+            c_name = (data.get("company_name") or request.query.get("company_name") or "").strip()
+            ok = remove_watchlist_company(company_name=c_name, company_id=int(cid) if cid else None)
+            return as_json({"status": "ok" if ok else "not_found", "watchlist": get_watchlist()})
         else:
             return as_json({"status": "ok", "watchlist": get_watchlist()})
+    except Exception as exc:
+        return as_json({"status": "error", "error": str(exc)})
+
+
+@route("/api/career/watchlist/remove", method=["POST", "OPTIONS"])
+def career_watchlist_remove_endpoint():
+    if request.method == "OPTIONS":
+        return as_json({"status": "ok"})
+    try:
+        data = body() or {}
+        cid = data.get("id")
+        c_name = (data.get("company_name") or "").strip()
+        ok = remove_watchlist_company(company_name=c_name, company_id=int(cid) if cid else None)
+        return as_json({"status": "ok" if ok else "not_found", "watchlist": get_watchlist()})
+    except Exception as exc:
+        return as_json({"status": "error", "error": str(exc)})
+
+
+@route("/api/career/watchlist/validate", method=["POST", "OPTIONS"])
+def career_watchlist_validate_endpoint():
+    if request.method == "OPTIONS":
+        return as_json({"status": "ok"})
+    try:
+        data = body() or {}
+        ats = (data.get("ats_type") or "greenhouse").strip().lower()
+        slug = (data.get("board_slug") or "").strip()
+        if not slug:
+            return as_json({"ok": False, "status": "error", "error": "board_slug is required."})
+        result = validate_ats_slug(ats, slug)
+        result["status"] = "ok" if result.get("ok") else "error"
+        return as_json(result)
+    except Exception as exc:
+        return as_json({"ok": False, "status": "error", "error": str(exc)})
+
+
+@route("/api/career/dismiss", method=["POST", "OPTIONS"])
+def career_dismiss_endpoint():
+    if request.method == "OPTIONS":
+        return as_json({"status": "ok"})
+    try:
+        data = body() or {}
+        job_id = data.get("job_id")
+        dismissed = bool(data.get("dismissed", True))
+        if not job_id:
+            return as_json({"status": "error", "error": "job_id is required."})
+        ok = dismiss_job(int(job_id), dismissed=dismissed)
+        metrics = get_career_metrics()
+        return as_json({"status": "ok" if ok else "not_found", "metrics": metrics})
     except Exception as exc:
         return as_json({"status": "error", "error": str(exc)})
 
@@ -4259,46 +5583,6 @@ def lab_flashcards_review_endpoint():
         return as_json({"status": "error", "error": str(exc)})
 
 
-@route("/api/voice/mic-arb", method=["GET", "POST", "OPTIONS"])
-@route("/api/voice/mic-arb/", method=["GET", "POST", "OPTIONS"])
-def voice_mic_arb_endpoint():
-    """
-    Arbitrates microphone ownership between HUD live visualizer/MediaRecorder and
-    the background 'Hey Vega' wake listener to eliminate audio contention and double-listening.
-    Supports owners: 'hud', 'chat', 'speaking', 'tts', 'background', 'idle', 'release'.
-    """
-    global _MIC_OWNER
-    if request.method == "OPTIONS":
-        return as_json({"status": "ok"})
-    try:
-        if request.method == "POST":
-            data = body() or {}
-            owner = str(data.get("owner") or "background").strip().lower()
-            if owner in ("hud", "chat", "speaking", "tts"):
-                _MIC_OWNER = owner
-                if "wake" in globals() and wake:
-                    try:
-                        wake.pause_for_capture(timeout=2.0)
-                    except Exception:
-                        pass
-                status("HUD Voice Active" if owner in ("hud", "chat") else ready_text(), "ready")
-                return as_json({"ok": True, "owner": _MIC_OWNER})
-            elif owner in ("background", "idle", "release"):
-                _MIC_OWNER = "background"
-                if "wake" in globals() and wake:
-                    try:
-                        wake.resume_after_capture()
-                    except Exception:
-                        pass
-                status(ready_text(), "ready")
-                return as_json({"ok": True, "owner": _MIC_OWNER})
-            status(ready_text(), "ready")
-            return as_json({"ok": True, "owner": _MIC_OWNER})
-        return as_json({"ok": True, "owner": _MIC_OWNER})
-    except Exception as exc:
-        return as_json({"ok": False, "error": str(exc), "owner": _MIC_OWNER})
-
-
 @route("/api/interview/start", method=["POST", "OPTIONS"])
 def interview_start_endpoint():
     if request.method == "OPTIONS":
@@ -4678,7 +5962,10 @@ def voice_transcribe_endpoint():
         from voice.friend_voice import (
             transcribe_audio_groq, is_self_echo, is_sleep_phrase, is_sleeping, is_hey_vega_phrase, set_sleep_state
         )
-        res = transcribe_audio_groq(audio_bytes, filename=filename)
+        cfg = store.load_config() if hasattr(store, "load_config") else {}
+        voice_lang = (cfg.get("language") or cfg.get("voice_language") or "auto")
+        voice_hint = vega.speech_hint() if hasattr(vega, "speech_hint") else None
+        res = transcribe_audio_groq(audio_bytes, filename=filename, language=voice_lang, prompt=voice_hint)
         if res.get("ok") and res.get("text"):
             tx = res["text"]
             if is_self_echo(tx):
@@ -4752,20 +6039,23 @@ def voice_listen_local_endpoint():
         if S.get("listening"):
             return as_json({"ok": False, "error": "Microphone is already actively recording."})
         S["listening"] = True
-        mouth.stop()
         try:
+            mouth.stop()
+            status("Listening… speak now", "listening")
             if "wake" in globals() and wake:
-                if not wake.pause_for_capture(timeout=2.5):
+                if not wake.pause_for_capture(timeout=1.5):
                     return as_json({"ok": False, "error": "Microphone is busy in background listener. Please retry."})
-            audio = ears.listen_once(wait_seconds=6, silence=1.2, max_seconds=10)
+            audio = ears.listen_once(wait_seconds=6, silence=1.35, max_seconds=12)
             if audio is None or len(audio) < 1600:
                 return as_json({"ok": False, "error": "No speech detected from microphone."})
+            status("Transcribing…", "thinking")
             text = ears.transcribe_command(audio)
             return as_json({"ok": True, "text": _coerce_text(text).strip(), "source": "local_mic"})
         finally:
             S["listening"] = False
             if "wake" in globals() and wake:
                 wake.resume_after_capture()
+            status(ready_text(), "ready")
     except Exception as exc:
         return as_json({"ok": False, "error": f"Local listen error: {exc}"})
 
@@ -4813,6 +6103,58 @@ def workspace_action_endpoint():
         return as_json({"ok": False, "error": str(exc)})
 
 
+@route("/api/proactive/check", method=["GET", "POST", "OPTIONS"])
+@route("/api/proactive/check/", method=["GET", "POST", "OPTIONS"])
+def proactive_check_endpoint():
+    """Return due reminders, pending Jarvis tasks, and contacts summary safely even when tables are empty."""
+    if request.method == "OPTIONS":
+        return as_json({"ok": True, "status": "ok"})
+    reminders_out = []
+    jarvis_tasks_out = []
+    contacts_count = 0
+    try:
+        from storage.db import get_db
+        with get_db() as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT id, text, due_time, due_timestamp, recurring, status "
+                    "FROM reminders WHERE status = 'pending' ORDER BY due_timestamp ASC LIMIT 25"
+                ).fetchall()
+                reminders_out = [dict(r) for r in rows]
+            except Exception:
+                reminders_out = []
+            try:
+                rows = conn.execute(
+                    "SELECT task_id, prompt, status, mode, updated_at "
+                    "FROM jarvis_tasks WHERE status IN ('awaiting_approval', 'running', 'queued') "
+                    "ORDER BY updated_at DESC LIMIT 25"
+                ).fetchall()
+                jarvis_tasks_out = [dict(r) for r in rows]
+            except Exception:
+                jarvis_tasks_out = []
+            try:
+                row = conn.execute("SELECT COUNT(*) FROM contacts").fetchone()
+                contacts_count = int(row[0]) if row else 0
+            except Exception:
+                contacts_count = 0
+    except Exception:
+        pass
+    try:
+        from vega_core import read_personal_json
+        saved_contacts = read_personal_json("contacts.json", {})
+        if isinstance(saved_contacts, dict):
+            contacts_count = max(contacts_count, len(saved_contacts))
+    except Exception:
+        pass
+    return as_json({
+        "ok": True,
+        "status": "ok",
+        "reminders": reminders_out,
+        "jarvis_tasks": jarvis_tasks_out,
+        "contacts_count": contacts_count,
+    })
+
+
 # the page's files (defined LAST: a catch-all defined earlier swallowed /api/chat/<id>, so old chats never opened)
 @route("/web/<filename:path>")
 @route("/<filename:re:(?!api/).*>")
@@ -4841,14 +6183,12 @@ def run_tray():
     global tray
     try:
         import pystray
-        from PIL import Image, ImageDraw
-        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-        dr = ImageDraw.Draw(img)
-        dr.ellipse((2, 2, 62, 62), fill=(79, 135, 255, 255))
-        dr.line((18, 18, 32, 48), fill="white", width=7)
-        dr.line((46, 18, 32, 48), fill="white", width=7)
+        from PIL import Image
+        with Image.open(VEGA_ICON_PNG_PATH) as source:
+            img = source.convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
         tray = pystray.Icon("Vega", img, "Vega (click to open)", menu=pystray.Menu(
             pystray.MenuItem("Open Vega", lambda *_: open_window(), default=True),
+            pystray.MenuItem("Floating pill", lambda *_: pill_toggle()),
             pystray.MenuItem("Speak answers", lambda *_: set_speaking(not cfg.get("voice_on", True)),
                              checked=lambda *_: bool(cfg.get("voice_on", True))),
             pystray.MenuItem("Quick Bar (Ctrl + Alt + Space)", lambda *_: quick_bar()),
@@ -4865,6 +6205,7 @@ def run_tray():
 # ---------------------------------------------------------------- start
 def main():
     try:
+        ensure_local_data_initialized()
         init_db()
         migrate_from_json()
     except Exception as e:
@@ -4914,11 +6255,21 @@ def main():
         global popups
         popups = Popups(on_open=open_window, on_submit=quick_submit, on_mic=hotkey_mic)
         popups.start()
+        from vega_context import set_vega_window_detector, start_foreground_watcher
+        set_vega_window_detector(is_vega_app_window)
+        start_foreground_watcher()
+        import vega_system
+        vega_system.set_pill_topmost_callback(_reassert_pill_topmost_if_visible)
         start_global_hotkeys()
         start_phone()
         log_debug(f"ready on {URL} (locked={S['locked']})")
         open_window()
-        run_tray()  # keeps Vega running after the window is closed
+        if create_pill_window():
+            # pywebview owns the main-thread GUI loop on Windows; the tray can run alongside it.
+            threading.Thread(target=run_tray, daemon=True, name="VegaTray").start()
+            _pill_gui_loop()
+        else:
+            run_tray()  # keeps Vega running after the window is closed when the pill is unavailable
 
 
 if __name__ == "__main__":

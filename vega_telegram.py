@@ -287,7 +287,10 @@ class TelegramBridge(threading.Thread):
         fd, path = tempfile.mkstemp(suffix=".mp3")
         os.close(fd)
         try:
-            voice = self.vega.cfg.get("telugu_voice", "te-IN-ShrutiNeural") if self.vega.cfg.get("speak_telugu") else "en-IN-NeerjaNeural"
+            from vega_voice import voice_for_script
+            voice = voice_for_script(
+                self.vega.cfg.get("telugu_voice", "te-IN-ShrutiNeural") if self.vega.cfg.get("speak_telugu") else "en-IN-NeerjaNeural",
+                clean)  # a te voice gets no audio for a Latin reply: keep a valid English voice
             async def _synth():
                 comm = edge_tts.Communicate(clean, voice)
                 await comm.save(path)

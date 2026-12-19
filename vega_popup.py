@@ -1,16 +1,10 @@
 """
-Vega 2.0's small pop-ups, like the old window had:
-
-  - the bubble: a little box at the bottom-right, on top of other apps ("Yes? I'm listening…", what you said,
-    Vega's answer, reminders). Click it to open Vega, right-click to hide it.
-  - the Quick Bar (Ctrl + Alt + Space): a small floating box to type to Vega without opening her window.
-
-They run in their own thread with their own tkinter loop. Other threads only call bubble(), toggle_quickbar()
-and hide(): those just put a job in a queue, so they are safe to call from anywhere.
+The Quick Bar (Ctrl + Alt + Space) is a small floating box to type to Vega
+without opening her window. It runs in its own thread with a tkinter loop;
+other threads enqueue actions so they are safe to call from anywhere.
 """
 
 import queue
-import re
 import threading
 
 C = dict(bg="#131419", panel="#1A1C23", line="#262832", ink="#F0F3F9", muted="#949AA6", accent="#7BA4F8",
@@ -24,18 +18,10 @@ class Popups(threading.Thread):
         self.jobs = queue.Queue()
         self.ok = False
         self.root = None
-        self._bubble = None
-        self._bubble_job = None
         self.bar = None
         self.bar_visible = False
 
     # ---------------- called from any thread
-    def bubble(self, title, text, seconds=10):
-        self.jobs.put(lambda: self._show_bubble(title, text, seconds))
-
-    def hide(self):
-        self.jobs.put(self._hide_bubble)
-
     def toggle_quickbar(self):
         self.jobs.put(self._toggle_bar)
 
@@ -75,51 +61,6 @@ class Popups(threading.Thread):
         except queue.Empty:
             pass
         self.root.after(80, self._poll)
-
-    # ---------------- bubble
-    def _show_bubble(self, title, text, seconds):
-        tk = self.tk
-        b = self._bubble
-        if b is None or not b.winfo_exists():
-            b = self._bubble = tk.Toplevel(self.root)
-            b.overrideredirect(True)
-            b.attributes("-topmost", True)
-            b.configure(bg=C["line"])
-            inner = tk.Frame(b, bg=C["panel"], padx=16, pady=12)
-            inner.pack(fill="both", expand=True, padx=1, pady=1)
-            head = tk.Frame(inner, bg=C["panel"])
-            head.pack(fill="x")
-            self._b_title = tk.Label(head, font=self.bold, bg=C["panel"], fg=C["accent"], anchor="w")
-            self._b_title.pack(side="left", fill="x", expand=True)
-            close = tk.Label(head, text="✕", font=self.bold, bg=C["panel"], fg=C["muted"], cursor="hand2", padx=4)
-            close.pack(side="right")
-            close.bind("<Button-1>", lambda e: (self._hide_bubble(), "break")[1])
-            self._b_text = tk.Label(inner, font=self.font, bg=C["panel"], fg=C["ink"], anchor="w", justify="left",
-                                    wraplength=360)
-            self._b_text.pack(fill="x", pady=(4, 0))
-            self._b_hint = tk.Label(inner, text="Click to open Vega", font=self.small, bg=C["panel"], fg=C["muted"],
-                                    anchor="w")
-            self._b_hint.pack(fill="x", pady=(6, 0))
-            for w in (b, inner, self._b_title, self._b_text, self._b_hint):
-                w.bind("<Button-1>", lambda e: (self._hide_bubble(), self.on_open()))   # click: open Vega
-                w.bind("<Button-3>", lambda e: self._hide_bubble())                     # right-click: just hide
-        self._b_title.configure(text=title)
-        short = re.sub(r"[*_`#]+", "", re.sub(r"\s+", " ", text or "")).strip()
-        self._b_text.configure(text=short if len(short) <= 260 else short[:257].rsplit(" ", 1)[0] + "…")
-        b.update_idletasks()
-        w, h = 400, b.winfo_reqheight()
-        x = b.winfo_screenwidth() - w - 24
-        y = b.winfo_screenheight() - h - 72
-        b.geometry(f"{w}x{h}+{x}+{y}")
-        b.deiconify()
-        b.lift()
-        if self._bubble_job:
-            self.root.after_cancel(self._bubble_job)
-        self._bubble_job = self.root.after(int(seconds * 1000), self._hide_bubble)
-
-    def _hide_bubble(self):
-        if self._bubble is not None and self._bubble.winfo_exists():
-            self._bubble.withdraw()
 
     # ---------------- Quick Bar
     def _toggle_bar(self):

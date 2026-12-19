@@ -5,11 +5,14 @@ and Telemetry Auto Cloud Brain Display.
 
 import json
 import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 from vega_control import is_system_command, normalize_app_name, resolve_app_executable
-from vega_core import Vega, get_user_name
+from vega_core import Vega, ensure_local_data_initialized, get_user_name
+from vega_voice import clean_for_speech
+from voice.friend_voice import extract_speech_text, sanitize_for_speech
 import tools.telemetry as telemetry
 
 
@@ -42,9 +45,36 @@ class TestPCActionRouter(unittest.TestCase):
         self.assertFalse(is_system_command("what is kubernetes"))
         self.assertFalse(is_system_command("explain docker networking"))
 
+    def test_volume_phrases_route_deterministically_without_llm(self):
+        phrases = ("keep the volume to 70", "put volume at 70%", "set volume to 70",
+                   "volume 70", "volume at 70", "volume to 70", "volume 70%",
+                   "volume penchu", "volume tagginchu", "mute", "unmute")
+        for phrase in phrases:
+            self.assertTrue(is_system_command(phrase), phrase)
+
+        with patch("vega_control.set_system_volume", return_value=(True, True, "verified at 70%")) as setter, \
+             patch.object(self.vega, "chat") as mock_chat:
+            for phrase in ("keep the volume to 70", "put volume at 70%"):
+                res = self.vega.handle(phrase)
+                self.assertIn("70%", res["text"])
+                self.assertTrue(res.get("executed"))
+                self.assertEqual(res.get("source_label"), "VEGA")
+                mock_chat.assert_not_called()
+            self.assertGreaterEqual(setter.call_count, 2)
+
+    def test_failed_volume_backend_does_not_claim_exact_success(self):
+        with patch("vega_control.set_system_volume", return_value=(True, False, "only fallback volume keys ran")), \
+             patch.object(self.vega, "chat") as mock_chat:
+            res = self.vega.handle("keep the volume to 70")
+            self.assertIn("could not be verified exactly", res["text"])
+            self.assertNotIn("I have set your system volume", res["text"])
+            self.assertFalse(res.get("executed"))
+            mock_chat.assert_not_called()
+
+    @patch("webbrowser.open", return_value=True)
     @patch("subprocess.Popen")
     @patch("os.startfile", create=True)
-    def test_open_brave_resolves_locally_zero_llm(self, mock_startfile, mock_popen):
+    def test_open_brave_resolves_locally_zero_llm(self, mock_startfile, mock_popen, mock_wb):
         mock_popen.return_value = MagicMock()
         with patch.object(self.vega, "chat") as mock_chat:
             res = self.vega.handle("open brave")
@@ -52,9 +82,10 @@ class TestPCActionRouter(unittest.TestCase):
             self.assertIn("rave", res["text"])
             mock_chat.assert_not_called()
 
+    @patch("webbrowser.open", return_value=True)
     @patch("subprocess.Popen")
     @patch("os.startfile", create=True)
-    def test_open_brave_browser_resolves_locally_zero_llm(self, mock_startfile, mock_popen):
+    def test_open_brave_browser_resolves_locally_zero_llm(self, mock_startfile, mock_popen, mock_wb):
         mock_popen.return_value = MagicMock()
         with patch.object(self.vega, "chat") as mock_chat:
             res = self.vega.handle("open brave browser")
@@ -62,9 +93,10 @@ class TestPCActionRouter(unittest.TestCase):
             self.assertIn("rave", res["text"])
             mock_chat.assert_not_called()
 
+    @patch("webbrowser.open", return_value=True)
     @patch("subprocess.Popen")
     @patch("os.startfile", create=True)
-    def test_open_whatsapp_resolves_locally_zero_llm(self, mock_startfile, mock_popen):
+    def test_open_whatsapp_resolves_locally_zero_llm(self, mock_startfile, mock_popen, mock_wb):
         mock_popen.return_value = MagicMock()
         with patch.object(self.vega, "chat") as mock_chat:
             res = self.vega.handle("open whatsapp")
@@ -72,21 +104,131 @@ class TestPCActionRouter(unittest.TestCase):
             self.assertIn("hatsApp", res["text"])
             mock_chat.assert_not_called()
 
+    @patch("webbrowser.open", return_value=True)
     @patch("subprocess.Popen")
     @patch("os.startfile", create=True)
-    def test_open_vscode_resolves_locally_zero_llm(self, mock_startfile, mock_popen):
+    def test_open_vscode_resolves_locally_zero_llm(self, mock_startfile, mock_popen, mock_wb):
         mock_popen.return_value = MagicMock()
         with patch.object(self.vega, "chat") as mock_chat:
             res = self.vega.handle("open vs code")
             self.assertIn("Opening", res["text"])
             mock_chat.assert_not_called()
 
-    def test_nonexistent_app_does_not_fall_through_to_llm(self):
+    @patch("webbrowser.open", return_value=True)
+    @patch("subprocess.Popen")
+    @patch("os.startfile", create=True)
+    def test_nonexistent_app_does_not_fall_through_to_llm(self, mock_startfile, mock_popen, mock_wb):
         with patch.object(self.vega, "chat") as mock_chat:
             res = self.vega.handle("open definitely_nonexistent_app_9999")
             self.assertIn("couldn't find", res["text"].lower())
             self.assertFalse(res.get("unknown", False))
             mock_chat.assert_not_called()
+
+    @patch("webbrowser.open", return_value=True)
+    @patch("subprocess.Popen")
+    @patch("os.startfile", create=True)
+    def test_open_vega_ide_never_opens_rider(self, mock_startfile, mock_popen, mock_wb):
+        mock_popen.return_value = MagicMock()
+        self.assertEqual(normalize_app_name("vega ide"), "vega ide")
+        self.assertEqual(normalize_app_name("vega-ide"), "vega ide")
+        resolved = resolve_app_executable("vega ide")
+        with patch.object(self.vega, "chat") as mock_chat:
+            res = self.vega.handle("open vega ide")
+            self.assertNotIn("Rider", res["text"])
+            self.assertNotIn("rider64", str(mock_popen.call_args_list).lower())
+            if resolved:
+                self.assertIn("Vega IDE", res["text"])
+            mock_chat.assert_not_called()
+
+        # Even if Vega IDE is absent on a test machine, it must never fuzzy-match Rider
+        with patch("vega_control.resolve_app_executable", return_value=None), \
+             patch.object(self.vega, "chat") as mock_chat:
+            res_missing = self.vega.handle("open vega ide")
+            self.assertNotIn("Rider", res_missing["text"])
+            self.assertIn("Vega IDE", res_missing["text"])
+            mock_chat.assert_not_called()
+
+
+class TestLocalDataPersistence(unittest.TestCase):
+    """Test local_data/ creation and empty defaults without overwriting user data or .env."""
+
+    def test_local_data_init_creates_clean_defaults_and_preserves_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = os.path.join(tmp, ".env")
+            with open(env_path, "w", encoding="utf-8") as f:
+                f.write("GEMINI_API_KEY=keep_me_untouched\n")
+
+            local_dir = ensure_local_data_initialized(tmp)
+            self.assertTrue(os.path.isdir(local_dir))
+            personal_path = os.path.join(local_dir, "personal.json")
+            contacts_path = os.path.join(local_dir, "contacts.json")
+            self.assertTrue(os.path.isfile(personal_path))
+            self.assertTrue(os.path.isfile(contacts_path))
+
+            with open(personal_path, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"name": "", "about": "", "style": ""})
+            with open(contacts_path, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {})
+            # Voiceprint stays absent until enrolled
+            self.assertFalse(os.path.exists(os.path.join(local_dir, "voiceprint.npy")))
+
+            # Modify saved profile and verify second init preserves it + preserves .env
+            with open(personal_path, "w", encoding="utf-8") as f:
+                json.dump({"name": "Alice", "about": "DevOps", "style": "Concise"}, f)
+            ensure_local_data_initialized(tmp)
+            with open(personal_path, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["name"], "Alice")
+            with open(env_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "GEMINI_API_KEY=keep_me_untouched\n")
+
+
+class TestSpeechSanitization(unittest.TestCase):
+    """Test Markdown table, horizontal rule, and code block stripping before TTS."""
+
+    def test_sanitize_for_speech_strips_tables_rules_and_code(self):
+        raw = (
+            "Here is the system report.\n\n"
+            "| Metric | Value |\n"
+            "| --- | --- |\n"
+            "| CPU | 12% |\n\n"
+            "---\n"
+            "```python\n"
+            "print('hello world')\n"
+            "```\n"
+            "See [the docs](https://example.com/docs) for **more** details.\n"
+            "**Interview phrasing tip:** Emphasize latency metrics."
+        )
+        cleaned = sanitize_for_speech(raw)
+        self.assertIn("Here is the system report.", cleaned)
+        self.assertIn("See the docs for more details.", cleaned)
+        self.assertNotIn("---", cleaned)
+        self.assertNotIn("|", cleaned)
+        self.assertNotIn("*", cleaned)
+        self.assertNotIn("print", cleaned)
+        self.assertNotIn("https://", cleaned)
+        self.assertNotIn("Interview phrasing tip", cleaned)
+        self.assertEqual(extract_speech_text(raw), cleaned)
+        self.assertEqual(clean_for_speech(raw), cleaned)
+
+
+class TestProactiveAndSQLitePersistence(unittest.TestCase):
+    """Test empty SQLite table safety and /api/proactive/check contract."""
+
+    def test_empty_db_tables_and_proactive_route_present(self):
+        from storage.db import get_db, init_db
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "test_vega.db")
+            init_db(db_path)
+            with get_db(db_path) as conn:
+                rems = conn.execute("SELECT id, text FROM reminders WHERE status = 'pending'").fetchall()
+                cnt = conn.execute("SELECT COUNT(*) FROM contacts").fetchone()[0]
+            self.assertEqual(len(rems), 0)
+            self.assertEqual(cnt, 0)
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "vega_webview.py"), "r", encoding="utf-8") as f:
+            wv = f.read()
+        self.assertIn('@route("/api/proactive/check"', wv)
 
 
 class TestUserPersonaAndFallback(unittest.TestCase):

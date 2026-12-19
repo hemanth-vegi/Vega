@@ -71,7 +71,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   window.appIsLocked = false;
   window.isUnlocked = () => !appIsLocked;
-  window.vegaActiveVoiceSurface = "chat";
   window.getActiveChatId = () => activeChatId;
   window.activeChatId = null;
 
@@ -166,7 +165,6 @@ document.addEventListener("DOMContentLoaded", () => {
   const modeWorkTab = modeCareerTab;
   const hybridModelSelect = document.getElementById("hybrid-model-select");
   const modePracticeTab = document.getElementById("mode-practice-tab");
-  const modeHudTab = document.getElementById("mode-hud-tab");
   const practiceWorkspace = document.getElementById("practice-workspace");
   const careerWorkspace = document.getElementById("career-workspace") || document.getElementById("work-workspace") || document.getElementById("agent-workspace");
   const workWorkspace = careerWorkspace;
@@ -198,6 +196,23 @@ document.addEventListener("DOMContentLoaded", () => {
   const pinChatBtn = document.getElementById("pin-chat-btn");
   const statusBadge = document.getElementById("status-badge");
   const statusBadgeText = document.getElementById("status-badge-text");
+  const composerWave = document.getElementById("composer-wave");
+  let currentBadgeState = "ready";
+  const activeJarvisTasks = new Set();
+
+  function syncComposerWave() {
+    if (!composerWave) return;
+    const active = !appIsLocked && (
+      isGenerating ||
+      isSending ||
+      activeJarvisTasks.size > 0 ||
+      currentBadgeState === "thinking" ||
+      currentBadgeState === "listening" ||
+      currentBadgeState === "working" ||
+      currentBadgeState === "executing"
+    );
+    composerWave.classList.toggle("is-active", active);
+  }
   const listeningToggleBtn = document.getElementById("listening-toggle-btn");
   const listeningText = document.getElementById("listening-text");
   const speakingToggleBtn = document.getElementById("speaking-toggle-btn");
@@ -239,9 +254,6 @@ document.addEventListener("DOMContentLoaded", () => {
       fetch("/api/mic/stop", { method: "POST" }).catch(() => {});
     }
   };
-  window.openOrb = () => { if (window.arcReactorHUD) window.arcReactorHUD.toggleFocusMode(true); };
-  window.closeOrb = () => { if (window.arcReactorHUD) window.arcReactorHUD.toggleFocusMode(false); };
-
   let lastVoice = { ready: false, reason: "" };
   function showLockScreen(voiceUnlockReady, voiceReason) {
     if (voiceUnlockReady === undefined) { voiceUnlockReady = lastVoice.ready; voiceReason = lastVoice.reason; }
@@ -270,17 +282,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     updateStatusBadge("Locked", "locked");
 
-    const compactStatus = document.getElementById("hud-compact-status");
-    const compactStatusText = document.getElementById("hud-compact-status-text");
-    if (compactStatus) compactStatus.className = "compact-hud-pill locked";
-    if (compactStatusText) compactStatusText.textContent = "Locked";
-
-    const orbStateBadge = document.getElementById("hud-state-badge");
-    if (orbStateBadge) {
-      orbStateBadge.textContent = "LOCKED";
-      orbStateBadge.className = "hud-state-badge locked";
-    }
-
     const modelBadge = document.getElementById("model-badge");
     const modelBadgeText = document.getElementById("model-badge-text");
     if (modelBadgeText) modelBadgeText.textContent = "Locked";
@@ -288,10 +289,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
     if (composerCaption) composerCaption.textContent = "Vega is locked — unlock to continue.";
-
-    if (window.arcReactorHUD && window.arcReactorHUD.setState) {
-      window.arcReactorHUD.setState("locked");
-    }
 
     if (window.VegaLabLog) window.VegaLabLog.close();
     if (settingsModal) settingsModal.classList.add("hidden");
@@ -302,16 +299,9 @@ document.addEventListener("DOMContentLoaded", () => {
   function handleVegaLocked() {
     appIsLocked = true;
     window.appIsLocked = true;
+    currentBadgeState = "locked";
+    syncComposerWave();
     updateStatusBadge("Locked", "locked");
-    const compactStatus = document.getElementById("hud-compact-status");
-    const compactStatusText = document.getElementById("hud-compact-status-text");
-    if (compactStatus) compactStatus.className = "compact-hud-pill locked";
-    if (compactStatusText) compactStatusText.textContent = "Locked";
-    const orbStateBadge = document.getElementById("hud-state-badge");
-    if (orbStateBadge) {
-      orbStateBadge.textContent = "LOCKED";
-      orbStateBadge.className = "hud-state-badge locked";
-    }
     const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
     if (composerCaption) composerCaption.textContent = "Vega is locked — unlock to continue.";
     showLockScreen();
@@ -355,11 +345,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     updateStatusBadge(readyText, "ready");
 
-    const compactStatus = document.getElementById("hud-compact-status");
-    const compactStatusText = document.getElementById("hud-compact-status-text");
-    if (compactStatus) compactStatus.className = "compact-hud-pill idle";
-    if (compactStatusText) compactStatusText.textContent = "Idle";
-
     const modelBadge = document.getElementById("model-badge");
     const modelBadgeText = document.getElementById("model-badge-text");
     if (modelBadgeText) modelBadgeText.textContent = "Online (Gemini)";
@@ -367,10 +352,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
     if (composerCaption) composerCaption.textContent = "Say “Hey Vega” · Talk: Ctrl+Alt+V · Open: Ctrl+Alt+Space";
     if (modelBadge) modelBadge.className = "badge online";
-
-    if (window.arcReactorHUD && window.arcReactorHUD.setState) {
-      window.arcReactorHUD.setState("idle");
-    }
 
     const messages = document.getElementById("messages-list");
     if (messages) {
@@ -402,10 +383,6 @@ document.addEventListener("DOMContentLoaded", () => {
       if (lockErrorMsg) lockErrorMsg.textContent = "";
     }
     updateStatusBadge(readyText, "ready");
-    const compactStatus = document.getElementById("hud-compact-status");
-    const compactStatusText = document.getElementById("hud-compact-status-text");
-    if (compactStatus) compactStatus.className = "compact-hud-pill idle";
-    if (compactStatusText) compactStatusText.textContent = "Idle";
     const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
     if (composerCaption) composerCaption.textContent = "Say “Hey Vega” · Talk: Ctrl+Alt+V · Open: Ctrl+Alt+Space";
     refreshChatList();
@@ -568,9 +545,6 @@ document.addEventListener("DOMContentLoaded", () => {
         } else if (type === "wake" || type === "wake_word_detected") {
           updateStatusBadge("Yes? I'm listening…", "listening");
           if (transcriptionStatus) transcriptionStatus.textContent = "Listening… speaking will auto-send your command.";
-          if (window.arcReactorHUD && window.arcReactorHUD.setListeningState) {
-            window.arcReactorHUD.setListeningState(true);
-          }
         } else if (type === "voice_input") {
           if (!data.chat_id || data.chat_id === activeChatId || !activeChatId) appendMessage("you", data.text);
           updateStatusBadge("Thinking…", "thinking");
@@ -608,15 +582,6 @@ document.addEventListener("DOMContentLoaded", () => {
           handleVegaLocked();
           showLockScreen(data ? data.voice_unlock_ready : undefined, data ? data.voice_reason : undefined);
           updateStatusBadge("Locked", "locked");
-          const compactStatus = document.getElementById("hud-compact-status");
-          const compactStatusText = document.getElementById("hud-compact-status-text");
-          if (compactStatus) compactStatus.className = "compact-hud-pill locked";
-          if (compactStatusText) compactStatusText.textContent = "Locked";
-          const orbStateBadge = document.getElementById("hud-state-badge");
-          if (orbStateBadge) {
-            orbStateBadge.textContent = "LOCKED";
-            orbStateBadge.className = "hud-state-badge locked";
-          }
           const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
           if (composerCaption) composerCaption.textContent = "Vega is locked — unlock to continue.";
           appendLockNotice("Vega locked automatically due to inactivity — unlock to continue.");
@@ -629,15 +594,7 @@ document.addEventListener("DOMContentLoaded", () => {
         } else if (type === "speaking") {
           updateSpeakingUI(data.on);
         } else if (type === "hotkey_mic") {
-          if (window.vegaActiveVoiceSurface === "orb" && window.arcReactorHUD) {
-            if (window.arcReactorHUD.state === 'listening') {
-              window.arcReactorHUD.stopVoiceCapture();
-            } else {
-              window.arcReactorHUD.startVoiceCapture();
-            }
-          } else {
-            toggleMic();
-          }
+          toggleMic();
         } else if (type === "toggle_quickbar" || type === "focus_input") {
           if (window.VegaLabLog) window.VegaLabLog.close();
           promptInput.focus();
@@ -676,6 +633,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function updateStatusBadge(text, badgeClass) {
     if (appIsLocked) {
+      currentBadgeState = "locked";
+      syncComposerWave();
       if (statusBadgeText) statusBadgeText.textContent = "Locked";
       if (statusBadge) statusBadge.className = "status-compact-pill locked";
       const modelBadge = document.getElementById("model-badge");
@@ -684,6 +643,8 @@ document.addEventListener("DOMContentLoaded", () => {
       if (modelBadge) modelBadge.className = "badge locked";
       return;
     }
+    currentBadgeState = badgeClass || "ready";
+    syncComposerWave();
     if (statusBadgeText) statusBadgeText.textContent = text;
     if (statusBadge) statusBadge.className = `status-compact-pill ${badgeClass || "ready"}`;
   }
@@ -890,12 +851,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function toggleMic() {
     if (appIsLocked) return;
-    if (window.vegaActiveVoiceSurface === "orb") {
-      if (window.arcReactorHUD && window.arcReactorHUD.triggerLocalMicFallback) {
-        window.arcReactorHUD.triggerLocalMicFallback();
-      }
-      return;
-    }
     if (!isRecording) {
       startRecording();
     } else {
@@ -906,11 +861,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function startRecording() {
     transcriptReviewActive = false;
+    if (window.VegaAudioManager) {
+      window.VegaAudioManager.stopAllSpeech(false);
+    }
+    fetch("/api/voice/stop", { method: "POST" }).catch(() => {});
     isRecording = true;
     micBtn.classList.add("recording");
     micBtn.title = "Listening... speak now (click again when you're done)";
     updateStatusBadge("Listening… speak now", "listening");
-    if (transcriptionStatus) transcriptionStatus.textContent = "Listening… speaking will auto-send your command.";
+    if (transcriptionStatus) transcriptionStatus.textContent = "Listening… speak clearly, then pause to auto-send.";
 
     fetch("/api/mic/start", { method: "POST" })
       .then(r => r.json())
@@ -922,21 +881,21 @@ document.addEventListener("DOMContentLoaded", () => {
           promptInput.dispatchEvent(new Event("input", { bubbles: true }));
           transcriptReviewActive = false;
           if (transcriptionStatus) {
-            transcriptionStatus.textContent = "Hands-free voice active · auto-sending commands";
+            transcriptionStatus.textContent = "Transcribing complete · auto-sending command";
           }
           // [AUTO-SEND] Automatically submit/dispatch without waiting for manual Enter keypress
           handleSend(true);
         } else if (res && res.error) {
-          if (transcriptionStatus) transcriptionStatus.textContent = "Offline transcription failed; no text was sent.";
-          appendNotice("Microphone problem: " + res.error, "warn");
+          if (transcriptionStatus) transcriptionStatus.textContent = "Voice capture failed — click mic to retry.";
+          appendNotice("Microphone problem: " + res.error + " (Click mic to retry.)", "warn");
         } else {
-          if (transcriptionStatus) transcriptionStatus.textContent = "Hands-free voice active · auto-sending commands";
+          if (transcriptionStatus) transcriptionStatus.textContent = "No speech caught — click mic to try again.";
           appendNotice("I didn't hear anything. Press the mic and try again, a bit closer.");
         }
       })
       .catch(() => {
         stopRecording();
-        if (transcriptionStatus) transcriptionStatus.textContent = "Hands-free voice active · auto-sending commands";
+        if (transcriptionStatus) transcriptionStatus.textContent = "Voice capture interrupted — click mic to retry.";
       });
   }
 
@@ -951,6 +910,13 @@ document.addEventListener("DOMContentLoaded", () => {
   const meetingNoteBanner = document.getElementById("meeting-note-banner");
   const meetingNoteBtn = document.getElementById("meeting-note-btn");
   const meetingNoteStatus = document.getElementById("meeting-note-status");
+  const meetingNoteDismissBtn = document.getElementById("meeting-note-dismiss-btn");
+  if (meetingNoteDismissBtn && meetingNoteBanner) {
+    meetingNoteDismissBtn.addEventListener("click", () => {
+      if (meetingNoteActive) return;
+      meetingNoteBanner.classList.add("is-dismissed");
+    });
+  }
   let meetingNoteActive = false;
   let meetingMediaRecorder = null;
   let meetingAudioChunks = [];
@@ -1039,7 +1005,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
       meetingNoteActive = true;
       meetingStartTs = Date.now();
-      if (meetingNoteBanner) meetingNoteBanner.classList.add("recording");
+      if (meetingNoteBanner) {
+        meetingNoteBanner.classList.remove("is-dismissed");
+        meetingNoteBanner.classList.add("recording");
+      }
       if (meetingNoteBtn) meetingNoteBtn.textContent = "Stop AI Meeting Note";
       if (meetingNoteStatus) meetingNoteStatus.textContent = "Recording AI Meeting Note · 00:00";
 
@@ -1439,8 +1408,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function updateBrainTelemetry(modelName) {
     const label = formatModelBadge(modelName) || modelName || "Ready";
-    const actualBrain = document.getElementById("hud-actual-brain");
-    if (actualBrain) actualBrain.textContent = label;
     window.vegaLastActiveBrain = label;
   }
   window.updateVegaBrainTelemetry = updateBrainTelemetry;
@@ -1486,7 +1453,6 @@ document.addEventListener("DOMContentLoaded", () => {
   const chatModelBtn = document.getElementById("chat-model-picker-btn");
   const chatModelLabel = document.getElementById("chat-model-picker-label");
   const chatModelDropdown = document.getElementById("chat-model-dropdown");
-  const hudBrainSelect = document.getElementById("hud-brain-select");
   const modelCatalog = VEGA_MODELS.map(model => ({ ...model }));
 
   let activeChatModelId = localStorage.getItem("vega_chat_model_v2") || "auto";
@@ -1517,7 +1483,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function syncHybridModelSelect(model) {
     if (!model) return;
-    [hybridModelSelect, hudBrainSelect].filter(Boolean).forEach(select => {
+    [hybridModelSelect].filter(Boolean).forEach(select => {
       select.replaceChildren(...VEGA_MODELS.map(item => {
         const option = new Option(item.label, item.id);
         option.disabled = !item.available;
@@ -1537,7 +1503,7 @@ document.addEventListener("DOMContentLoaded", () => {
       renderChatModelDropdown();
   }
 
-  [hybridModelSelect, hudBrainSelect].filter(Boolean).forEach(select => {
+  [hybridModelSelect].filter(Boolean).forEach(select => {
     select.addEventListener("change", handleBrainSelectChange);
   });
 
@@ -1785,17 +1751,30 @@ document.addEventListener("DOMContentLoaded", () => {
     handleSendWithText("Summarize what I wrote in my diary today.");
   });
 
-  // 4 Starter Cards
-  document.getElementById("card-briefing").addEventListener("click", () => {
-    handleSendWithText("Good morning! Give me the morning briefing.");
+  // 4 Starter Cards (Click & Keyboard Accessible)
+  const bindStarterCard = (id, fn) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("click", fn);
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        fn();
+      }
+    });
+  };
+  bindStarterCard("card-briefing", () => {
+    handleSendWithText("What's on my screen right now?");
   });
-  document.getElementById("card-python").addEventListener("click", () => {
-    handleSendWithText("Write a Python script to monitor CPU and GPU memory usage on Windows.");
+  bindStarterCard("card-python", () => {
+    handleSendWithText("Scan India tech internships for SWE, Cloud, and DevOps.");
   });
-  document.getElementById("card-tenglish").addEventListener("click", () => {
-    handleSendWithText("Nuvvu ela unnav vega? Cloud computing basics telugu lo explain cheyyi.");
+  bindStarterCard("card-tenglish", () => {
+    handleSendWithText("Switch to VS Code and lower volume.");
   });
-  document.getElementById("card-lablog").addEventListener("click", () => window.VegaLabLog.open());
+  bindStarterCard("card-lablog", () => {
+    handleSendWithText("Find my resume on this PC.");
+  });
 
   // Sidebar Daily Items
   const dailyHubModal = document.getElementById("daily-hub-modal");
@@ -1816,6 +1795,32 @@ document.addEventListener("DOMContentLoaded", () => {
   if (dailyHubModal) {
     dailyHubModal.addEventListener("click", (e) => {
       if (e.target === dailyHubModal) hideDailyHub();
+    });
+  }
+
+  // Mini Pill: collapse the dashboard into Vega's always-on-top floating pill
+  const miniPillBtn = document.getElementById("mini-pill-btn");
+  if (miniPillBtn) {
+    miniPillBtn.type = "button";
+    miniPillBtn.addEventListener("click", async () => {
+      try {
+        const response = await fetch("/api/pill/show", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ collapse_main: true })
+        });
+        const result = await response.json();
+        if (!response.ok || !result.ok || !result.pill_visible) {
+          throw new Error(result.error || `Server returned ${response.status}`);
+        }
+        updateStatusBadge("Floating pill is up", "ready");
+      } catch (err) {
+        console.error("Mini Pill failed to open:", err);
+        const message = err && err.message ? err.message : String(err);
+        if (window.appendNotice) window.appendNotice(`Mini Pill couldn't open: ${message}`, "warn");
+        updateStatusBadge("Mini Pill unavailable", "warn");
+        setTimeout(() => updateStatusBadge(readyText, "ready"), 3500);
+      }
     });
   }
 
@@ -1904,19 +1909,12 @@ document.addEventListener("DOMContentLoaded", () => {
     summariesModal.classList.remove("hidden");
   });
 
-  // Workspace Mode Switching (Chat | Career | Lab | HUD)
+  // Workspace Mode Switching (Chat | Career | Lab)
   let currentAppMode = "chat";
   function setAppMode(mode) {
     const quickSettingsPopover = document.getElementById("quick-settings-popover");
     if (quickSettingsPopover) quickSettingsPopover.classList.add("hidden");
 
-    if (mode === "hud") {
-      setAppMode("chat");
-      if (window.arcReactorHUD) {
-        window.arcReactorHUD.toggleFocusMode(true);
-      }
-      return;
-    }
     if (mode === "agent" || mode === "work") mode = "career";
     currentAppMode = mode;
 
@@ -1939,24 +1937,11 @@ document.addEventListener("DOMContentLoaded", () => {
       modePracticeTab.classList.toggle("active", isPractice);
       modePracticeTab.setAttribute("aria-selected", String(isPractice));
     }
-    if (modeHudTab) {
-      modeHudTab.classList.remove("active");
-      modeHudTab.setAttribute("aria-selected", "false");
-    }
-
-    const compactHudBar = document.getElementById("compact-hud-bar");
-    if (compactHudBar) compactHudBar.classList.toggle("hidden", !isChat);
-
     if (messagesContainer) messagesContainer.classList.toggle("hidden", !isChat);
     if (inputContainer) inputContainer.classList.toggle("hidden", !isChat);
     if (meetingNoteBanner) meetingNoteBanner.classList.toggle("hidden", !isChat);
     if (careerWorkspace) careerWorkspace.classList.toggle("hidden", !isCareer);
     if (practiceWorkspace) practiceWorkspace.classList.toggle("hidden", !isPractice);
-
-    // If leaving chat mode, ensure focus orb is closed
-    if (!isChat && window.arcReactorHUD && window.arcReactorHUD.isFocusActive) {
-      window.arcReactorHUD.toggleFocusMode(false);
-    }
 
     // Hybrid Brain automatic model routing
     if (hybridModelSelect) {
@@ -1966,18 +1951,8 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
 
-    // Sync HUD active mode badge
-    const hudBadge = document.getElementById("hud-active-mode-badge");
-    if (hudBadge) {
-      hudBadge.textContent = isCareer ? "CAREER MODE" : isPractice ? "LAB MODE" : "CHAT MODE";
-    }
-
     window.setAppMode = setAppMode;
     window.getAppMode = () => currentAppMode;
-
-    if (window.arcReactorHUD && window.arcReactorHUD.state) {
-      window.arcReactorHUD.setState(window.arcReactorHUD.state);
-    }
 
     // Hide Daily Hub and Chat-specific header controls in Career and Practice modes
     if (!isChat) {
@@ -2006,7 +1981,6 @@ document.addEventListener("DOMContentLoaded", () => {
   if (modeChatTab) modeChatTab.addEventListener("click", () => setAppMode("chat"));
   if (modeCareerTab) modeCareerTab.addEventListener("click", () => setAppMode("career"));
   if (modePracticeTab) modePracticeTab.addEventListener("click", () => setAppMode("practice"));
-  if (modeHudTab) modeHudTab.addEventListener("click", () => setAppMode("hud"));
 
   const practiceNavChat = document.getElementById("practice-nav-chat");
   if (practiceNavChat) practiceNavChat.addEventListener("click", () => setAppMode("chat"));
@@ -2164,6 +2138,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     isGenerating = true;
     isSending = true;
+    syncComposerWave();
     if (sendTimeoutTimer) clearTimeout(sendTimeoutTimer);
     sendTimeoutTimer = setTimeout(() => {
       if (isGenerating || isSending) {
@@ -2190,7 +2165,7 @@ document.addEventListener("DOMContentLoaded", () => {
           text: fullPrompt,
           shown: shown,
           mode: "chat",
-          surface: window.vegaActiveVoiceSurface || "chat",
+          surface: "chat",
           chat_id: activeChatId,
           spoken: spoken === true,
           images: imagesForBackend,
@@ -2214,15 +2189,6 @@ document.addEventListener("DOMContentLoaded", () => {
         appIsLocked = true;
         window.appIsLocked = true;
         updateStatusBadge("Locked", "locked");
-        const compactStatus = document.getElementById("hud-compact-status");
-        const compactStatusText = document.getElementById("hud-compact-status-text");
-        if (compactStatus) compactStatus.className = "compact-hud-pill locked";
-        if (compactStatusText) compactStatusText.textContent = "Locked";
-        const orbStateBadge = document.getElementById("hud-state-badge");
-        if (orbStateBadge) {
-          orbStateBadge.textContent = "LOCKED";
-          orbStateBadge.className = "hud-state-badge locked";
-        }
         const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
         if (composerCaption) composerCaption.textContent = "Vega is locked — unlock to continue.";
         showLockScreen();
@@ -2295,15 +2261,6 @@ document.addEventListener("DOMContentLoaded", () => {
           appIsLocked = true;
           window.appIsLocked = true;
           updateStatusBadge("Locked", "locked");
-          const compactStatus = document.getElementById("hud-compact-status");
-          const compactStatusText = document.getElementById("hud-compact-status-text");
-          if (compactStatus) compactStatus.className = "compact-hud-pill locked";
-          if (compactStatusText) compactStatusText.textContent = "Locked";
-          const orbStateBadge = document.getElementById("hud-state-badge");
-          if (orbStateBadge) {
-            orbStateBadge.textContent = "LOCKED";
-            orbStateBadge.className = "hud-state-badge locked";
-          }
           const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
           if (composerCaption) composerCaption.textContent = "Vega is locked — unlock to continue.";
           showLockScreen();
@@ -2316,15 +2273,6 @@ document.addEventListener("DOMContentLoaded", () => {
       finishStreaming();
       if (appIsLocked) {
         updateStatusBadge("Locked", "locked");
-        const compactStatus = document.getElementById("hud-compact-status");
-        const compactStatusText = document.getElementById("hud-compact-status-text");
-        if (compactStatus) compactStatus.className = "compact-hud-pill locked";
-        if (compactStatusText) compactStatusText.textContent = "Locked";
-        const orbStateBadge = document.getElementById("hud-state-badge");
-        if (orbStateBadge) {
-          orbStateBadge.textContent = "LOCKED";
-          orbStateBadge.className = "hud-state-badge locked";
-        }
         const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
         if (composerCaption) composerCaption.textContent = "Vega is locked — unlock to continue.";
       } else {
@@ -2336,6 +2284,9 @@ document.addEventListener("DOMContentLoaded", () => {
   // Inline Jarvis Task Card rendering
   function renderJarvisTaskCard(task) {
     if (!task || !task.task_id) return;
+    if (task.status === "running") activeJarvisTasks.add(task.task_id);
+    else activeJarvisTasks.delete(task.task_id);
+    syncComposerWave();
     const cardId = `jarvis-card-${task.task_id}`;
     let card = document.getElementById(cardId);
 
@@ -2457,7 +2408,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const avatar = document.createElement("div");
     avatar.className = "message-avatar";
-    avatar.textContent = isUser ? "H" : "V";
+    if (isUser) {
+      avatar.textContent = "You";
+    } else {
+      avatar.innerHTML = `<img src="/vega_infinity.svg" alt="Vega" width="26" height="26">`;
+    }
 
     const wrapper = document.createElement("div");
     wrapper.className = "message-content-wrapper";
@@ -2535,16 +2490,17 @@ document.addEventListener("DOMContentLoaded", () => {
     } else {
       const copyBtn = document.createElement("button");
       copyBtn.className = "msg-action-btn";
-      copyBtn.innerHTML = `Copy`;
+      const copyLabelHtml = `<svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy`;
+      copyBtn.innerHTML = copyLabelHtml;
       copyBtn.onclick = () => {
         navigator.clipboard.writeText(text);
         copyBtn.textContent = "✓ Copied";
-        setTimeout(() => copyBtn.innerHTML = `Copy`, 1500);
+        setTimeout(() => copyBtn.innerHTML = copyLabelHtml, 1500);
       };
 
       const regenBtn = document.createElement("button");
       regenBtn.className = "msg-action-btn";
-      regenBtn.innerHTML = `Try again`;
+      regenBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg> Try again`;
       regenBtn.onclick = () => {
         fetch("/api/regenerate", {
           method: "POST",
@@ -2575,7 +2531,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const avatar = document.createElement("div");
     avatar.className = "message-avatar";
-    avatar.textContent = "V";
+    avatar.innerHTML = `<img src="/vega_infinity.svg" alt="Vega" width="26" height="26">`;
 
     const wrapper = document.createElement("div");
     wrapper.className = "message-content-wrapper";
@@ -2622,6 +2578,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function finishStreaming() {
     isGenerating = false;
     isSending = false;
+    syncComposerWave();
     if (sendTimeoutTimer) {
       clearTimeout(sendTimeoutTimer);
       sendTimeoutTimer = null;
@@ -3293,16 +3250,28 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Theme Toggle
+  // Theme Toggle (Syncs .light-theme class and [data-theme] attribute)
+  function applyTheme(isLight) {
+    document.body.classList.toggle("light-theme", isLight);
+    document.body.classList.toggle("dark-theme", !isLight);
+    const themeVal = isLight ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", themeVal);
+    document.body.setAttribute("data-theme", themeVal);
+    const themeIcon = document.getElementById("theme-icon");
+    if (themeIcon) {
+      themeIcon.innerHTML = isLight
+        ? `<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>`
+        : `<circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>`;
+    }
+  }
+
   themeToggle.addEventListener("click", () => {
-    document.body.classList.toggle("light-theme");
-    const isLight = document.body.classList.contains("light-theme");
+    const isLight = !document.body.classList.contains("light-theme");
+    applyTheme(isLight);
     localStorage.setItem("vega-theme", isLight ? "light" : "dark");
   });
 
-  if (localStorage.getItem("vega-theme") === "light") {
-    document.body.classList.add("light-theme");
-  }
+  applyTheme(localStorage.getItem("vega-theme") === "light");
 
   // ==========================================
   // REAL LAB LOG IMPLEMENTATION WITH DAY NAVIGATION & STREAK
@@ -3468,9 +3437,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Full Lab Log Modal
   openLablogFullBtn.addEventListener("click", () => {
-    if (window.arcReactorHUD && window.arcReactorHUD.isActive) {
-      window.arcReactorHUD.toggleHUD(false);
-    }
     window.VegaLabLog.open(currentTrack, currentLabDayIdx);
   });
   closeLablogModalBtn.addEventListener("click", () => lablogModal.classList.add("hidden"));

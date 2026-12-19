@@ -96,6 +96,10 @@ def has_forbidden_script(text: str) -> bool:
     return bool(NON_LATIN_TELUGU_RE.search(text))
 
 
+# Actual Telugu script range (a te-IN neural voice synthesizes nothing for pure Latin text)
+TELUGU_SCRIPT_RE = re.compile(r"[\u0C00-\u0C7F]")
+
+
 # Multilingual Whisper Silence Hallucination Filter List
 WHISPER_SILENCE_HALLUCINATIONS = {
     "",
@@ -334,33 +338,63 @@ def is_wake_phrase(text: str) -> bool:
     return any(re.search(pat, t) for pat in wake_patterns)
 
 
+def sanitize_for_speech(response_text: str) -> str:
+    """
+    Sanitize LLM/chat text for spoken TTS output:
+    - Strips fenced code blocks, Markdown tables, horizontal rules (---/===/***),
+      coaching tips, URLs, Markdown links/formatting symbols, and emojis.
+    """
+    if not response_text or not isinstance(response_text, str):
+        return ""
+
+    text = str(response_text)
+    # Remove fenced code blocks completely (both closed and unclosed trailing blocks)
+    text = re.sub(r"```[\s\S]*?```", " ", text)
+    text = re.sub(r"```[\s\S]*$", " ", text)
+    # Convert Markdown links [label](url) -> label, then drop bare URLs
+    text = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", text)
+    text = re.sub(r"https?://\S+", " ", text)
+    # Remove HTML tags
+    text = re.sub(r"<[^>]+>", " ", text)
+
+    lines = []
+    for line in text.splitlines():
+        line_clean = line.strip()
+        if not line_clean:
+            continue
+        # Remove coaching tips from spoken output
+        norm_line = re.sub(r"^[*_#`\s]+", "", line_clean)
+        if re.match(r"^(?:\[(?:Interview\s+Phrasing\s+Tip|English\s+Tip)\]|(?:Interview\s+(?:phrasing\s+)?tip|English\s+tip)\s*:)", norm_line, re.IGNORECASE):
+            continue
+        # Skip horizontal rules (---, ===, ***, ___) and ASCII box lines
+        if re.match(r"^(?:[-*_=\u2500-\u257f]\s*){3,}$", line_clean):
+            continue
+        # Skip Markdown table separator rows and pipe-delimited Markdown table rows
+        if re.match(r"^\|?(?:\s*:?-{2,}:?\s*\|)+\s*(?::?-{2,}:?\s*\|?)?$", line_clean):
+            continue
+        if line_clean.startswith("|") and line_clean.endswith("|"):
+            continue
+        # Strip leading numbered/bullet markers cleanly
+        line_clean = re.sub(r"^\s*(?:[-•*]|\d+\.)\s+", "", line_clean)
+        lines.append(line_clean)
+
+    cleaned = " ".join(lines).strip()
+    # Unwrap inline code and drop inline divider runs / Markdown punctuation noise
+    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+    cleaned = re.sub(r"(?:-{2,}|={2,}|\*{2,}|_{2,})", " ", cleaned)
+    cleaned = cleaned.replace("°C", " degrees").replace("%", " percent").replace("→", " ")
+    cleaned = re.sub(r"[*_~#|>•]", " ", cleaned)
+    cleaned = re.sub("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\u2B50\u2B55\u2705\u274C]", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def extract_speech_text(response_text: str) -> str:
     """
     Strips 'Interview phrasing tip:' or '[Interview Phrasing Tip]' lines and Markdown
     formatting from text so spoken TTS audio remains short, natural, and conversational (1-3 sentences).
     """
-    if not response_text:
-        return ""
-
-    lines = []
-    for line in response_text.splitlines():
-        line_clean = line.strip()
-        # Strip leading markdown symbols when checking for tips
-        norm_line = re.sub(r"^[*_#`\s]+", "", line_clean)
-        # Remove coaching tips from spoken output
-        if re.match(r"^(?:\[(?:Interview\s+Phrasing\s+Tip|English\s+Tip)\]|(?:Interview\s+(?:phrasing\s+)?tip|English\s+tip)\s*:)", norm_line, re.IGNORECASE):
-            continue
-        # Remove code blocks from spoken output (summarize as code)
-        if line_clean.startswith("```"):
-            continue
-        lines.append(line)
-
-    text = "\n".join(lines).strip()
-    # Strip markdown emphasis symbols for speech
-    text = re.sub(r"[*_~`#]", "", text)
-    # Normalize multiple whitespaces
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    return sanitize_for_speech(response_text)
 
 
 def build_persona_instruction(mode: str = "friend", english_coach: bool = False, context: str = "") -> str:
@@ -492,6 +526,11 @@ def synthesize_speech(text: str, voice_name: str = DEFAULT_VOICE_ID, persona_mod
     # Normalize any legacy expressive voice to verified stable neural voice
     if voice_id == "en-IN-NeerjaExpressiveNeural":
         voice_id = "en-IN-NeerjaNeural"
+
+    # A te-IN voice synthesizes nothing for pure Latin text (Edge-TTS answers "No audio was
+    # received"): an English reply keeps a valid Indian English voice instead of failing.
+    if str(voice_id).startswith("te-") and not TELUGU_SCRIPT_RE.search(clean_text):
+        voice_id = DEFAULT_VOICE_ID
 
     # Determine language tag for browser speech synthesis fallback
     lang_tag = "en-IN"
@@ -643,9 +682,15 @@ def _audio_quality(audio_bytes: bytes) -> Tuple[float, float]:
     return duration, rms
 
 
-def transcribe_audio_groq(audio_bytes: bytes, filename: str = "audio.webm", language: str = "en") -> Dict[str, Any]:
+def transcribe_audio_groq(
+    audio_bytes: bytes,
+    filename: str = "audio.webm",
+    language: str = "auto",
+    prompt: Optional[str] = None,
+) -> Dict[str, Any]:
     """
-    Transcribes microphone audio via Groq Whisper (whisper-large-v3-turbo).
+    Transcribes microphone audio via Groq Whisper (whisper-large-v3-turbo),
+    supporting automatic English/Telugu detection and domain hotword prompting.
     Gracefully falls back to browser SpeechRecognition if offline, unconfigured, or failing.
     """
     # Hermetic CI Mode
@@ -695,16 +740,36 @@ def transcribe_audio_groq(audio_bytes: bytes, filename: str = "audio.webm", lang
         url = "https://api.groq.com/openai/v1/audio/transcriptions"
         headers = {"Authorization": f"Bearer {groq_api_key}"}
 
-        files = {"file": (filename, audio_bytes, "audio/webm")}
+        ext = os.path.splitext(filename or "")[1].lower()
+        mime_type = {
+            ".wav": "audio/wav",
+            ".mp3": "audio/mpeg",
+            ".ogg": "audio/ogg",
+            ".m4a": "audio/mp4",
+        }.get(ext, "audio/webm")
+        files = {"file": (filename, audio_bytes, mime_type)}
+
+        lang_norm = str(language or "auto").strip().lower()
         data = {
-            "response_format": "json",
+            "response_format": "verbose_json" if lang_norm == "auto" else "json",
             "temperature": "0.0",
-            "language": "te" if language == "te" else "en",
         }
+        hint_prompt = str(
+            prompt or "Hey Vega. Brave, Chrome, YouTube, Gmail, VS Code, Vega IDE, WhatsApp, Lab Log, "
+                      "Kubernetes, Docker, Python. open chey, open chesi, play chey, oka Telugu song, "
+                      "em song idhi, pampandi."
+        ).strip()
+        if hint_prompt:
+            data["prompt"] = hint_prompt[:440]
+        if lang_norm in ("te", "telugu"):
+            data["language"] = "te"
+        elif lang_norm in ("en", "english", "en-in", "en-us"):
+            data["language"] = "en"
 
         models = ("whisper-large-v3-turbo", "whisper-large-v3")
         timeout = httpx.Timeout(10.0, connect=4.0)
         last_error = "Groq Whisper did not return a response."
+        retry_attempted = False
         with httpx.Client(timeout=timeout) as client:
             for index, model_id in enumerate(models):
                 data["model"] = model_id
@@ -722,6 +787,30 @@ def transcribe_audio_groq(audio_bytes: bytes, filename: str = "audio.webm", lang
                 if resp.status_code == 200:
                     result = resp.json()
                     text = (result.get("text") or "").strip()
+                    detected_language = str(result.get("language") or "").strip().lower()
+                    language_base = detected_language.split("-", 1)[0]
+                    is_supported_language = language_base in ("en", "te", "english", "telugu")
+                    short_text = len(text) <= 80 and len(text.split()) <= 8
+                    has_european_diacritics = bool(re.search(r"[áéíóúðþöü]", text, re.IGNORECASE))
+                    unsupported_detected_language = bool(detected_language) and not is_supported_language
+                    if lang_norm == "auto" and not retry_attempted and (
+                        unsupported_detected_language or (short_text and has_european_diacritics)
+                    ):
+                        retry_attempted = True
+                        retry_data = dict(data, language="en", response_format="verbose_json")
+                        try:
+                            retry_resp = client.post(url, headers=headers, files=files, data=retry_data)
+                        except httpx.TimeoutException:
+                            last_error = f"Groq Whisper English retry timed out on {model_id}."
+                            continue
+                        except httpx.HTTPError as exc:
+                            last_error = f"Groq Whisper English retry connection error ({type(exc).__name__})."
+                            continue
+                        if retry_resp.status_code != 200:
+                            last_error = f"Groq Whisper English retry HTTP {retry_resp.status_code} on {model_id}."
+                            continue
+                        result = retry_resp.json()
+                        text = (result.get("text") or "").strip()
                     if is_silence_hallucination(text):
                         return {
                             "ok": False,

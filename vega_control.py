@@ -13,12 +13,15 @@ import difflib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
-import tempfile
 import time
+import webbrowser
 from datetime import datetime
+
+import vega_system
 
 try:
     import winreg
@@ -167,6 +170,8 @@ _END = r"(?:\s+(?:ra|raa|re|andi|bro|da|please|pls|plz|ippudu|now))*$"
 _DO = r"(?:\s*(?:cheyyi|cheyu|chey|cheyyandi|cheyandi|cheyyava|cheyyi ra|chesi pettu|chesey|cheseyi|pettu|kottu))?"
 TENGLISH_RULES = [
     # volume and sound
+    (r"^(?:volume|sound)\s+(?:to\s+|at\s+)?(\d{1,3})\s*(?:%|percent)?\s*(?:pettu|pettandi|cheyyi|chey|cheyu|set)" + _DO, r"set volume to \1"),
+    (r"^(?:brightness|light)\s+(?:to\s+|at\s+)?(\d{1,3})\s*(?:%|percent)?\s*(?:pettu|pettandi|cheyyi|chey|cheyu|set)" + _DO, r"set brightness to \1"),
     (r"^(?:sound|volume|voice|sownd)\s*(?:penchu|peddadi|ekkuva|increase|perugu|pencu|penchandi|up)" + _DO, "volume up"),
     (r"^(?:sound|volume|voice|sownd)\s*(?:tagginchu|thagginchu|takkuva|thakkuva|reduce|tagginchandi|down)" + _DO, "volume down"),
     (r"^(?:sound|volume|voice)\s*(?:aapu|aapey|aapu cheyyi|off|mute|band)" + _DO, "mute"),
@@ -178,9 +183,12 @@ TENGLISH_RULES = [
     (r"^(wifi|wi-fi|bluetooth|net|internet)\s*(on|off)" + _DO, r"turn \2 \1"),
     (r"^screen ?shot\s*(?:teeyi|teesuko|tiyyi|teeyu|teesko|kottu|cheyyi|chey|teeyandi)?", "take a screenshot"),
     # power
+    (r"^(?:shut ?down|shutdown)" + _DO, "shut down my laptop"),
     (r"^(?:laptop|system|computer|pc)\s*(?:off|shutdown|shut down|band|aapu|aapey)" + _DO, "shut down my laptop"),
     (r"^(?:laptop|system|computer|pc)?\s*restart" + _DO, "restart my laptop"),
     (r"^(?:laptop|system|computer|pc)\s*(?:sleep|nidra)\s*(?:lo)?" + _DO, "put my laptop to sleep"),
+    (r"^(?:pc|laptop|screen|system)\s*lock" + _DO, "lock pc"),
+    (r"^lock\s*(?:pc|laptop|screen|system)\s*(?:cheyyi|cheyu|chey|cheyyandi|cheyandi)$", "lock pc"),
     # alarms: "repu podduna 6 ki alarm pettu" -> "wake me up at 6 am tomorrow"
     (r"^(repu\s+|tomorrow\s+)?(podduna\s+|poddunna\s+|morning\s+|sayantram\s+|saayantram\s+|evening\s+|ratri\s+|raatri\s+|night\s+)?"
      r"(\d{1,2}(?::\d{2})?)\s*(?:ki|ku|gantalaki|gantaki|ganta ki)?\s*(?:alarm|alaram|alarm clock)\s*(?:pettu|set|pettandi)" + _DO,
@@ -194,6 +202,16 @@ TENGLISH_RULES = [
     (r"^(?:ivala|ivvala|eeroju|ee roju|today)\s*(?:task|pani|work)\s*(?:enti|emiti|cheppu|chupinchu)?", "what's my task today"),
     (r"^(?:na|naa|naaku|my)?\s*tasks?\s*(?:enti|emiti|cheppu|chupinchu)", "my tasks"),
     (r"^(?:news|varthalu|vaartalu)\s*(?:cheppu|chupinchu|enti)", "news"),
+    # multi-step YouTube play (deterministic): "Brave lo YouTube open chesi oka Telugu song play chey",
+    # "YouTube open chesi oka Telugu song play chey", "YouTube lo oka Telugu song play chey"
+    (r"^(.+?)\s+lo\s+youtube\s+open\s*(?:chesi|chesey|cheseyi|ches)(?:\s+pettu)?\s+(?:oka\s+|okka\s+)?(.+?)\s+play\s*"
+     r"(?:cheyyi|cheyu|chey|cheyyandi|chesey|cheseyi|pettu|veyyi)" + _DO,
+     lambda m: "open youtube in " + m.group(1).strip() + " and play " + m.group(2).strip()),
+    (r"^youtube\s+open\s*(?:chesi|chesey|cheseyi|ches)(?:\s+pettu)?\s+(?:oka\s+|okka\s+)?(.+?)\s+play\s*"
+     r"(?:cheyyi|cheyu|chey|cheyyandi|chesey|cheseyi|pettu|veyyi)" + _DO,
+     lambda m: "open youtube and play " + m.group(1).strip()),
+    (r"^youtube\s+lo\s+(?:oka\s+|okka\s+)?(.+?)\s+play\s*(?:cheyyi|cheyu|chey|cheyyandi|chesey|cheseyi|pettu|veyyi)" + _DO,
+     r"search youtube for \1"),
     # "X ki call cheyyi", "X open cheyyi", "X moosey", "X vinipinchu", "X vetuku": a Telugu word must be there,
     # so normal English sentences ("let's play", "the shop is open") are left alone
     (r"^(.+?)\s*(?:ki|ku|tho)?\s+(?:whatsapp\s+)?(?:call|phone|kal)\s*(?:cheyyi|chey|cheyu|kottu|cheyyandi|chesi pettu)$", r"call \1"),
@@ -229,6 +247,275 @@ def tenglish_to_command(t):
     return out
 
 
+# ---------------------------------------------------------------- structured compound-action planner
+# Compound English/Tenglish desktop commands ("chat gpt open chesi andhulo new chat",
+# "codex open chesi andhulo new chat open cheyyi", "brave lo youtube open chesi oka telugu song
+# play chey") parse into ONE structured plan — which browser, which app/site, and one sub-action
+# (play <clean query> or a fresh chat) — so the single-app `open <target>` matcher never sees the
+# whole sentence as a literal app name.
+PLANNER_BROWSERS = ("brave", "chrome", "edge", "firefox", "opera")
+_PLANNER_BROWSER_TOKENS = {"google chrome": "chrome", "microsoft edge": "edge", "prior": "brave",
+                           "brev": "brave", "breve": "brave", "bray": "brave", "imperial": "brave"}
+_PLANNER_BROWSER_RE = r"(?:google chrome|microsoft edge|brave|chrome|edge|firefox|opera|prior|brev|breve|bray|imperial)"
+PLANNER_APP_URLS = {
+    "youtube": "https://www.youtube.com/",
+    "chatgpt": "https://chatgpt.com/",
+    "codex": "https://chatgpt.com/codex",
+    "gmail": "https://mail.google.com/",
+    "gemini": "https://gemini.google.com/app",
+    "claude": "https://claude.ai/new",
+    "whatsapp": "https://web.whatsapp.com/",
+}
+PLANNER_FRESH_CHAT_URLS = {
+    "chatgpt": "https://chatgpt.com/",
+    "codex": "https://chatgpt.com/codex",
+    "claude": "https://claude.ai/new",
+    "gemini": "https://gemini.google.com/app",
+}
+PLANNER_APP_NAMES = {"youtube": "YouTube", "chatgpt": "ChatGPT", "codex": "Codex", "gmail": "Gmail",
+                     "gemini": "Gemini", "claude": "Claude", "whatsapp": "WhatsApp"}
+_PLANNER_VERB_SUFFIX = re.compile(
+    r"\s*(?:cheyyi|cheyyandi|cheyandi|cheyu|chesey|cheseyi|chesi|chey|pettu|veyyi|kottu|cheyyava|paadu|"
+    r"please|pls|plz|ra|raa|re|andi|bro|da|ippudu|now)+$", re.I)
+_PLANNER_CONNECTOR = re.compile(
+    r"\s*\b(?:chesi|chesey|cheseyi|andhulo|andulo|taruvata|taruvati|tarvata|appudu|and|then)\b\s*", re.I)
+_PLANNER_LEAD_FILLER = re.compile(r"^(?:please|pls|plz|oka|okka|okasari|oka sari|okaati)\s+", re.I)
+_PLANNER_TRAIL_FILLER = re.compile(
+    r"\s*(?:cheyyi|cheyyandi|cheyandi|cheyu|chesey|cheseyi|chesi|chey|pettu|veyyi|kottu|paadu|play|please|pls|plz|"
+    r"ra|raa|re|andi|bro|da|ippudu|now|andhulo|andulo|and|then)+$", re.I)
+_PLANNER_MID_NOISE = re.compile(
+    r"\b(?:chesi|chesey|cheseyi|cheyyi|cheyyandi|cheyandi|cheyu|chey|pettu|veyyi|kottu|paadu|andhulo|andulo|"
+    r"taruvata|taruvati|tarvata|appudu|lone|loki|oka|okka|okasari|open|launch|start)\b|\blo\b(?!\s*-)", re.I)
+_PLANNER_EDGE_LEAD = re.compile(
+    r"^(?:play|search|open|youtube|brave|chrome|edge|firefox|opera|google|and|then|lo|lone|loki)\s+", re.I)
+PLANNER_QUESTION_RE = re.compile(
+    r"^(?:what|what'?s|whats|when|where|which|how|why|is|are|will|do|does|did|can|could|should|shall|who|"
+    r"whom|whose)\b", re.I)
+COMPOUND_TENGLISH_MARKS = re.compile(r"\b(?:chesi|chesey|cheseyi|andhulo|andulo|taruvata|taruvati|tarvata|appudu)\b", re.I)
+COMPOUND_STEP_WORDS = re.compile(r"\b(?:open|play|new\s*chat|search)\b", re.I)
+
+
+def compound_action_shape(t):
+    """True for multi-step sentences (a Tenglish connector, or two action verbs joined by and/then)
+    that the single-app `open <target>` matcher must never treat as one literal app name."""
+    s = str(t or "").strip()
+    if not s:
+        return False
+    if COMPOUND_TENGLISH_MARKS.search(s):
+        return True
+    return len(COMPOUND_STEP_WORDS.findall(s)) >= 2 and bool(re.search(r"\b(?:and|then)\b", s, re.I))
+
+
+def clean_play_query(query):
+    """Search text only: strip filler / Tenglish action words ("brave lo youtube open chesi oka
+    telugu song play chey" searches just "telugu song"), never the song words themselves."""
+    q = re.sub(r"\s+", " ", str(query or "")).strip()
+    if not q:
+        return ""
+    prev = None
+    while prev != q:
+        prev = q
+        q = _PLANNER_LEAD_FILLER.sub("", q).strip()
+        q = _PLANNER_EDGE_LEAD.sub("", q).strip()
+        q = _PLANNER_TRAIL_FILLER.sub("", q).strip()
+        if len(q.split()) > 2:  # a whole sentence landed in the query: drop every action word
+            q = _PLANNER_MID_NOISE.sub(" ", q)
+        q = re.sub(r"\s+", " ", q).strip()
+    return q.strip(" ,.!?")
+
+
+def _plan_segment(seg):
+    """Classify one planner segment: ("browser", key) | ("open", target) | ("play", query) |
+    ("new_chat", None) | ("query", text) | (None, None). Never invents an action."""
+    s = re.sub(r"\s+", " ", str(seg or "")).strip(" ,.!")
+    if not s:
+        return None, None
+    prev = None
+    while prev != s:
+        prev = s
+        s = _PLANNER_LEAD_FILLER.sub("", s).strip()
+        s = _PLANNER_VERB_SUFFIX.sub("", s).strip()
+    if not s:
+        return None, None
+    # a fresh / new chat sub-step: "new chat", "new chat open cheyyi", "open a new chat", "kotha chat"
+    if re.match(r"^(?:(?:open|start|veyyi|pettu|ivvu|please)\s+)*(?:a\s+)?(?:new|kotha|kottha)\s+chat"
+                r"(?:\s+(?:open|start)(?:\s*chey[yv]?[iu]?)?)?$", s, re.I):
+        return "new_chat", None
+    # "play <query>" / "<query> play" ("oka telugu song play chey" trims to "telugu song play")
+    m = re.match(r"^(?:play|search(?:\s+youtube)?(?:\s+for)?)\s+(.+)$", s, re.I)
+    if m:
+        return "play", m.group(1).strip()
+    m = re.match(r"^(.+?)\s+play$", s, re.I)
+    if m and m.group(1).strip():
+        return "play", m.group(1).strip()
+    # "open <target>" — and a dangling "open" after a connector ("codex open")
+    m = re.match(r"^(?:open|launch|start|run|tera?vu|terichu|teravu)\s+(.+)$", s, re.I)
+    if m:
+        target = re.sub(r"\s+open$", "", m.group(1).strip(), flags=re.I).strip()
+        return "open", target
+    m = re.match(r"^(.+?)\s+open$", s, re.I)
+    if m and m.group(1).strip():
+        return "open", m.group(1).strip()
+    # bare words with no action verb at all: only usable as a play query for a known app
+    if not re.search(r"\b(?:open|launch|start|run|play|search|close|new|chat)\b", s, re.I):
+        return "query", s
+    return None, None
+
+
+def plan_compound_action(t):
+    """Deterministic fast-path parser for compound English/Tenglish desktop commands.
+    Returns {"browser": key|None, "app_or_site": name, "sub_action": {...}|None} or None when the
+    sentence isn't a compound action, is a question/complaint, or no confident app/site comes out."""
+    s = re.sub(r"\s+", " ", str(t or "")).strip()
+    if not s or not compound_action_shape(s):
+        return None
+    s = re.sub(r"^(?:hey\s+vega\s*[,!]*\s*|vega\s*[,!]*\s*|please\s+|can\s+you\s+|could\s+you\s+|"
+                r"will\s+you\s+|would\s+you\s+)+", "", s, flags=re.I).strip()
+    if not s or not compound_action_shape(s) or PLANNER_QUESTION_RE.match(s):
+        return None
+    s = s.replace("chat gpt", "chatgpt").replace("whats app", "whatsapp")
+    browser = None
+    m = re.match(r"^(" + _PLANNER_BROWSER_RE + r")\s*(?:browser|lo|lone|loki|lo pettu)?\s+(.+)$", s, flags=re.I)
+    if m:
+        key = _PLANNER_BROWSER_TOKENS.get(m.group(1).lower(), m.group(1).lower())
+        if key in PLANNER_BROWSERS:
+            browser = key
+            s = m.group(2).strip()
+    # connectors become commas first, so "... chesi andhulo ..." splits cleanly even back to back
+    parts = [p.strip(" ,.!?") for p in _PLANNER_CONNECTOR.sub(",", s).split(",")]
+    parts = [p for p in parts if p]
+    if not parts:
+        return None
+    app, sub = None, None
+    for part in parts:
+        if not app and not browser:
+            mb = re.match(r"^(" + _PLANNER_BROWSER_RE + r")\s*(?:browser|lo|lone|loki)?\s+(.+)$", part, flags=re.I)
+            if mb:
+                key = _PLANNER_BROWSER_TOKENS.get(mb.group(1).lower(), mb.group(1).lower())
+                if key in PLANNER_BROWSERS:
+                    browser = key
+                    part = mb.group(2).strip()
+        kind, val = _plan_segment(part)
+        if kind == "open":
+            target = str(val or "").strip()
+            mb = re.match(r"^(.+?)\s+(?:in|on|with|using)\s+(.+)$", target, re.I)
+            if mb:  # "open youtube in brave" keeps the browser with the plan
+                bkey = _PLANNER_BROWSER_TOKENS.get(mb.group(2).lower(), mb.group(2).lower())
+                if bkey in PLANNER_BROWSERS and not browser:
+                    browser = bkey
+                    target = mb.group(1).strip()
+            target = target.strip().lower()
+            if app and app != target:
+                return None  # two different open targets: outside the plan schema, route normally
+            app = target
+        elif kind == "new_chat":
+            sub = {"kind": "new_chat"}
+        elif kind == "play":
+            q = clean_play_query(val)
+            if q:
+                sub = {"kind": "play", "query": q}
+        elif kind == "query":
+            if app and not sub:  # "open youtube" + "telugu song" -> play it on youtube
+                q = clean_play_query(val)
+                if q:
+                    sub = {"kind": "play", "query": q}
+            else:
+                return None
+    if not app:
+        return None
+    return {"browser": browser, "app_or_site": app, "sub_action": sub}
+
+
+def validate_action_plan(data):
+    """Validate an LLM-proposed action plan against the planner schema. Returns the canonical plan
+    dict, or None when anything is off — an unvalidated plan never executes."""
+    if not isinstance(data, dict):
+        return None
+    app = re.sub(r"\s+", " ", str(data.get("app_or_site") or "")).strip().lower()
+    if not re.fullmatch(r"[a-z0-9 .+-]{1,40}", app or ""):
+        return None
+    browser = str(data.get("browser") or "").strip().lower()
+    browser = _PLANNER_BROWSER_TOKENS.get(browser, browser)
+    if browser not in PLANNER_BROWSERS:
+        browser = None
+    sub = data.get("sub_action") if isinstance(data.get("sub_action"), dict) else {}
+    kind = str(sub.get("kind") or "").strip().lower()
+    query = clean_play_query(sub.get("query"))
+    if kind in ("play", "search", "youtube"):
+        if not app or (app == "youtube" and not query):
+            return None
+        sub = {"kind": "play", "query": query}
+    elif kind in ("new_chat", "new chat", "newchat", "chat"):
+        sub = {"kind": "new_chat"}
+    elif kind in ("", "open", "none", "null", "empty"):
+        sub = None
+    else:
+        return None  # an unknown action kind never runs
+    return {"browser": browser, "app_or_site": app, "sub_action": sub}
+
+
+def find_browser_executable(key):
+    """Full Windows lookup for an installed browser executable: the standard install roots
+    (%ProgramFiles%, %ProgramFiles(x86)%, %LOCALAPPDATA%), the Registry App Paths key the browser's
+    own installer writes, then shutil.which. Read-only — nothing is launched, no shell is used."""
+    key = str(key or "").strip().lower()
+    exe = {"brave": "brave.exe", "chrome": "chrome.exe", "edge": "msedge.exe",
+           "firefox": "firefox.exe", "opera": "opera.exe"}.get(key)
+    if not exe:
+        return None
+    roots = [os.environ.get(v) for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
+    rel_paths = {
+        "brave": [r"BraveSoftware\\Brave-Browser\\Application\\brave.exe"],
+        "chrome": [r"Google\\Chrome\\Application\\chrome.exe"],
+        "edge": [r"Microsoft\\Edge\\Application\\msedge.exe"],
+        "firefox": [r"Mozilla Firefox\\firefox.exe"],
+        "opera": [r"Programs\\Opera\\opera.exe", r"Programs\\Opera GX\\opera.exe", r"Opera\\opera.exe"],
+    }.get(key, [])
+    for root in roots:
+        if root:
+            for rel in rel_paths:
+                cand = os.path.join(root, rel)
+                if os.path.isfile(cand):
+                    return cand
+    if winreg:  # Registry App Paths\brave.exe — its (Default) value, machine hive first
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths" + "\\" + exe) as hk:
+                    val, _ = winreg.QueryValueEx(hk, None)
+                    val = os.path.expandvars(str(val).strip().strip('"'))
+                    if val and os.path.isfile(val):
+                        return val
+            except OSError:
+                continue
+    try:
+        return shutil.which(exe)
+    except Exception:
+        return None
+
+
+def resolve_youtube_watch_url(query, timeout=3.0):
+    """Resolve the top YouTube result for a clean query to a direct watch?v=<videoId> URL.
+    3 s timeout by default; any failure returns None so the caller falls back to
+    results?search_query=. Plain HTTP GET only — no shell, no browser automation."""
+    q = re.sub(r"\s+", " ", str(query or "")).strip()
+    if not q:
+        return None
+    try:
+        import urllib.parse as _up
+        import urllib.request as _ur
+        url = "https://www.youtube.com/results?search_query=" + _up.quote(q)
+        req = _ur.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                                        "Accept-Language": "en-US,en;q=0.9"})
+        with _ur.urlopen(req, timeout=timeout) as resp:
+            html = resp.read(500000).decode("utf-8", "replace")
+        vid = re.search(r'"videoId":"([A-Za-z0-9_-]{11})"', html) or re.search(r"/watch\?v=([A-Za-z0-9_-]{11})", html)
+        if vid:
+            return "https://www.youtube.com/watch?v=" + vid.group(1)
+    except Exception:
+        return None
+    return None
+
+
 # ---------------------------------------------------------------- Windows helpers
 def _ps(script, wait=20):
     """Run a PowerShell script hidden and return (ok, output)."""
@@ -240,16 +527,174 @@ def _ps(script, wait=20):
         return False, str(e)
 
 
+def _send_key(vk, times=1, target="Windows input"):
+    """Send key presses through the verified 64-bit SendInput layer and return its receipt."""
+    return vega_system.send_key_receipt(vk, times=times, target=target)
+
+
 def _key(vk, times=1):
-    import ctypes
-    for _ in range(times):
-        ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
-        ctypes.windll.user32.keybd_event(vk, 0, 2, 0)
-        time.sleep(0.01)
+    receipt = _send_key(vk, times=times)
+    return receipt["ok"]
 
 
 VK_VOL_MUTE, VK_VOL_DOWN, VK_VOL_UP = 0xAD, 0xAE, 0xAF
-VK_NEXT, VK_PREV, VK_STOP, VK_PLAY = 0xB0, 0xB1, 0xB2, 0xB3
+VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MEDIA_PLAY_PAUSE = 0xB0, 0xB1, 0xB2, 0xB3
+VK_NEXT, VK_PREV, VK_STOP, VK_PLAY = (
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MEDIA_PLAY_PAUSE,
+)
+
+
+def normalize_volume_command(t):
+    """Normalize punctuation and common volume filler words for deterministic matching."""
+    text = clean_command(t) if callable(globals().get("clean_command")) else str(t or "").strip().lower()
+    text = text.replace("’", "'").replace("“", '"').replace("”", '"')
+    text = re.sub(r"[?!,.]+$", "", text)
+    text = re.sub(r"\b(?:please|could you|can you|would you|will you)\b", " ", text)
+    text = re.sub(r"\b(?:the|my)\b", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    m = re.search(r"^(?:keep|put|set|make)\s+(?:volume|sound)\s+(?:to|at)\s+(\d{1,3})\s*(?:%|percent)?$", text)
+    if m:
+        return f"set volume to {int(m.group(1))}"
+    m = re.search(r"^(?:volume|sound)\s+(?:to|at)\s+(\d{1,3})\s*(?:%|percent)?$", text)
+    if m:
+        return f"set volume to {int(m.group(1))}"
+    m = re.search(r"^(?:volume|sound)\s+(\d{1,3})\s*(?:%|percent)?$", text)
+    if m:
+        return f"set volume to {int(m.group(1))}"
+    m = re.search(r"^set\s+(?:volume|sound)\s+to\s+(\d{1,3})\s*(?:%|percent)?$", text)
+    if m:
+        return f"set volume to {int(m.group(1))}"
+    return text
+
+
+def get_system_volume():
+    """Read the verified Windows endpoint master volume, or return None."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import comtypes
+        from ctypes import POINTER, cast
+        from comtypes import CLSCTX_ALL
+        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+        try:
+            comtypes.CoInitialize()
+        except Exception:
+            pass
+        devices = AudioUtilities.GetSpeakers()
+        endpoint = getattr(devices, "EndpointVolume", None)
+        if endpoint is None:
+            interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            endpoint = cast(interface, POINTER(IAudioEndpointVolume))
+        value = endpoint.GetMasterVolumeLevelScalar()
+        return max(0.0, min(1.0, float(value)))
+    except Exception:
+        return None
+
+
+def set_system_volume(percent):
+    """Set and verify the Windows master volume. Returns (executed, verified, detail)."""
+    if not IS_WINDOWS:
+        return False, False, "The volume backend is Windows-only."
+    try:
+        n = max(0, min(100, int(percent)))
+    except (TypeError, ValueError):
+        return False, False, "The requested volume was not a valid percentage."
+    try:
+        import comtypes
+        from ctypes import POINTER, cast
+        from comtypes import CLSCTX_ALL
+        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+        try:
+            comtypes.CoInitialize()
+        except Exception:
+            pass
+        devices = AudioUtilities.GetSpeakers()
+        endpoint = getattr(devices, "EndpointVolume", None)
+        if endpoint is None:
+            interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            endpoint = cast(interface, POINTER(IAudioEndpointVolume))
+        endpoint.SetMasterVolumeLevelScalar(n / 100.0, None)
+        actual = endpoint.GetMasterVolumeLevelScalar()
+        if abs(float(actual) * 100.0 - n) <= 2.0:
+            return True, True, f"verified at {round(float(actual) * 100)}%"
+        return True, False, f"backend responded, but verification read {round(float(actual) * 100)}%"
+    except Exception as exc:
+        sent = _key(VK_VOL_DOWN, 50) and _key(VK_VOL_UP, round(n / 2))
+        if sent:
+            return True, False, "only fallback volume keys ran; exact percentage could not be verified"
+        return False, False, f"volume backend unavailable: {exc}"
+
+
+_LAST_MEDIA_RECEIPT = {}
+
+
+def send_media_key(action):
+    """Send one verified media transport command and return only the success receipt."""
+    receipt = send_media_key_receipt(action)
+    _LAST_MEDIA_RECEIPT.clear()
+    _LAST_MEDIA_RECEIPT.update(receipt, action=action, at=time.monotonic())
+    return receipt["ok"]
+
+
+def pop_media_receipt(action):
+    """The receipt behind the latest send_media_key(action) call (fresh and one-shot), or None."""
+    receipt = dict(_LAST_MEDIA_RECEIPT)
+    _LAST_MEDIA_RECEIPT.clear()
+    if receipt.get("action") == action and time.monotonic() - receipt.get("at", 0) < 5:
+        return receipt
+    return None
+
+
+def _try_smtc_media(action):
+    """Try the optional Windows SMTC session path (winsdk / winrt); None means unavailable."""
+    return vega_system.smtc_transport(action)
+
+
+_NO_TRACK_MESSAGES = {
+    "no_next": "There's no next track queued in {app}, so I didn't skip. A standalone video has nothing after it.",
+    "no_previous": "There's no previous track in {app}, so I didn't go back.",
+}
+
+
+def send_media_key_receipt(action):
+    """Verify SMTC or native-key transport and never claim success without a positive receipt."""
+    virtual_keys = {
+        "media_play_pause": VK_MEDIA_PLAY_PAUSE,
+        "media_next": VK_MEDIA_NEXT_TRACK,
+        "media_previous": VK_MEDIA_PREV_TRACK,
+    }
+    if action not in virtual_keys:
+        raise ValueError(f"Unknown media action: {action}")
+    log_problem = globals().get("log_problem")
+    if not IS_WINDOWS:
+        receipt = {"ok": False, "cSent": 0, "target": "Windows media transport", "key": hex(virtual_keys[action]), "error": "not Windows"}
+        if callable(log_problem):
+            log_problem("media transport: key=%s target=%s cSent=%s error=%s" % (
+                receipt["key"], receipt["target"], receipt["cSent"], receipt["error"]))
+        return receipt
+
+    smtc = _try_smtc_media(action)
+    if smtc and smtc[0]:
+        receipt = {"ok": True, "cSent": 1, "target": smtc[1], "key": hex(virtual_keys[action]), "error": "", "transport": "smtc"}
+        if callable(log_problem):
+            log_problem("media transport receipt: transport=SMTC key=%s target=%s accepted=true" % (
+                receipt["key"], receipt["target"]))
+        return receipt
+    if smtc and len(smtc) > 2 and smtc[2] in _NO_TRACK_MESSAGES:
+        # SMTC itself says that transport control is disabled: report it, do not fake a skip.
+        app = vega_system.friendly_app_from_source(smtc[1])
+        return {"ok": False, "cSent": 0, "target": smtc[1], "key": hex(virtual_keys[action]),
+                "error": smtc[2], "transport": "smtc", "reason": smtc[2],
+                "message": _NO_TRACK_MESSAGES[smtc[2]].format(app=app)}
+
+    target = smtc[1] if smtc else "foreground/Windows media session"
+    receipt = _send_key(virtual_keys[action], times=1, target=target)
+    receipt["transport"] = "SendInput"
+    if callable(log_problem):
+        log_problem("media transport receipt: transport=SendInput key=%s target=%s cSent=%s ok=%s error=%s" % (
+            receipt["key"], receipt["target"], receipt["cSent"], receipt["ok"], receipt["error"]))
+    return receipt
+
 
 RADIO_SCRIPT = r"""
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -266,38 +711,15 @@ $res = Await ($r.SetStateAsync('__STATE__')) ([Windows.Devices.Radios.RadioAcces
 Write-Output $res
 """
 
-SCREENSHOT_SCRIPT = r"""
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class Dpi { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'
-[Dpi]::SetProcessDPIAware() | Out-Null
-$b = [System.Windows.Forms.SystemInformation]::VirtualScreen
-$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
-$bmp.Save($env:VEGA_SHOT, [System.Drawing.Imaging.ImageFormat]::Png)
-$g.Dispose(); $bmp.Dispose()
-Write-Output 'ok'
-"""
-
-
 def take_screenshot():
-    """Capture the current desktop and return a Gemini-ready base64 PNG without keeping a copy."""
+    """Capture one explicitly requested desktop image in memory as a Gemini-ready JPEG."""
     if not IS_WINDOWS:
         raise RuntimeError("Screen capture is only available on Windows.")
-    with tempfile.TemporaryDirectory(prefix="vega-vision-") as folder:
-        path = os.path.join(folder, "desktop.png")
-        env = dict(os.environ, VEGA_SHOT=path)
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCREENSHOT_SCRIPT],
-            capture_output=True, text=True, timeout=20, env=env, creationflags=NO_WINDOW)
-        if result.returncode != 0 or not os.path.isfile(path):
-            detail = (result.stderr or result.stdout or "PowerShell did not create an image.").strip()
-            raise RuntimeError(detail[-300:])
-        with open(path, "rb") as image_file:
-            encoded = base64.b64encode(image_file.read()).decode("ascii")
-        if not encoded:
-            raise RuntimeError("The screen capture was empty.")
-        return {"data": encoded, "mime_type": "image/png"}
+    from vega_context import capture_screen_jpeg_bytes
+    image = capture_screen_jpeg_bytes()
+    if not image:
+        raise RuntimeError("The screen could not be captured.")
+    return {"data": base64.b64encode(image).decode("ascii"), "mime_type": "image/jpeg"}
 
 
 def normalize_app_name(raw_name: str) -> str:
@@ -307,7 +729,10 @@ def normalize_app_name(raw_name: str) -> str:
     n = raw_name.lower().strip()
     n = re.sub(r"[,._/\\-]+", " ", n)
     n = re.sub(r"\s+", " ", n).strip()
-    n = re.sub(r"^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+vega\s+|vega\s+)+", "", n).strip()
+    n = re.sub(r"^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+vega\s+)+", "", n).strip()
+    # Only strip leading "vega " when it acts as a wake prefix before a command verb, not part of an app name like "vega ide"
+    if re.match(r"^vega\s+(?:please|can\s+you|could\s+you|open|launch|start|run|close|call|show|find|what|set|mute|unmute)\b", n):
+        n = re.sub(r"^vega\s+", "", n).strip()
     n = re.sub(r"^(?:open|launch|start|run)\s+(?:up\s+)?", "", n).strip()
     n = re.sub(r"\s+(?:please|for\s+me|thanks?|thank\s+you)$", "", n).strip()
     n = re.sub(r"^(?:the\s+|my\s+|our\s+|this\s+)", "", n).strip()
@@ -315,6 +740,82 @@ def normalize_app_name(raw_name: str) -> str:
         n = re.sub(r"\s+(?:browser|app|application|software|program|exe)$", "", n).strip()
         n = re.sub(r"^(?:browser|app|application)\s+", "", n).strip()
     return n
+
+
+def _is_mybot_path(path: str) -> bool:
+    """Return True if path points inside the mybot repo itself."""
+    if not path:
+        return False
+    base = os.path.dirname(os.path.abspath(__file__)).lower().replace("/", "\\")
+    norm = os.path.abspath(str(path)).lower().replace("/", "\\")
+    return norm == base or norm.startswith(base + "\\")
+
+
+def _resolve_vega_ide_executable():
+    """Explicitly locate the Vega-IDE launcher/executable without fuzzy matching other IDEs like Rider."""
+    try:
+        import vega_ide
+        found = vega_ide.discover_ide("vega-ide")
+        if found and not _is_mybot_path(found):
+            return {"name": "Vega IDE", "type": "exe", "target": found}
+    except Exception:
+        pass
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    parent_dir = os.path.dirname(base_dir)
+
+    candidates = []
+    env_exe = os.environ.get("VEGA_IDE_EXE", "").strip()
+    if env_exe:
+        candidates.append(env_exe)
+
+    candidates.extend([
+        os.path.join(parent_dir, "Vega-IDE-Build", "vscode-win32-x64", "vega.exe"),
+        os.path.join(parent_dir, "Vega-IDE-Build", "vscode-win32-x64", "Code.exe"),
+    ])
+
+    for env_var in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+        root = os.environ.get(env_var, "")
+        if root:
+            candidates.extend([
+                os.path.join(root, "Programs", "Vega IDE", "vega.exe"),
+                os.path.join(root, "Vega IDE", "vega.exe"),
+                os.path.join(root, "Vega-IDE", "vega.exe"),
+            ])
+
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and not _is_mybot_path(cand):
+            return {"name": "Vega IDE", "type": "exe", "target": cand}
+
+    # Check apps_index.json strictly for Vega IDE (never fuzzy-matching Rider or mybot)
+    try:
+        index_path = os.path.join(base_dir, "apps_index.json")
+        if os.path.isfile(index_path):
+            with open(index_path, "r", encoding="utf-8") as f:
+                apps = json.load(f)
+            for a in apps:
+                aname = str(a.get("name", "")).strip()
+                aid = str(a.get("id", "")).strip()
+                norm_a = re.sub(r"[-_\s]+", " ", aname.lower()).strip()
+                if norm_a in ("vega ide", "vegaide") and aid and not _is_mybot_path(aid):
+                    target_type = "exe" if os.path.isfile(aid) else "app_id"
+                    return {"name": aname, "type": target_type, "target": aid}
+    except Exception:
+        pass
+
+    # Check Desktop / Start Menu shortcuts for Vega IDE.lnk
+    shortcut_roots = [
+        os.path.join(os.path.expanduser("~"), "Desktop"),
+        os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs"),
+    ]
+    for sroot in shortcut_roots:
+        if not sroot or not os.path.isdir(sroot):
+            continue
+        for fname in ("Vega IDE.lnk", "Vega-IDE.lnk"):
+            lnk = os.path.join(sroot, fname)
+            if os.path.isfile(lnk) and not _is_mybot_path(lnk):
+                return {"name": "Vega IDE", "type": "protocol", "target": lnk}
+
+    return None
 
 
 def resolve_app_executable(app_name: str):
@@ -325,6 +826,19 @@ def resolve_app_executable(app_name: str):
     """
     clean = normalize_app_name(app_name)
     if not clean:
+        return None
+
+    # 0. Dedicated Vega IDE & Antigravity resolution before generic alias/fuzzy lookup
+    if clean in ("vega ide", "vegaide"):
+        return _resolve_vega_ide_executable()
+    if clean in ("antigravity", "antigravity ide", "anti gravity"):
+        try:
+            import vega_ide
+            ag_exe = vega_ide.discover_ide("antigravity")
+            if ag_exe:
+                return {"name": "Antigravity", "type": "exe", "target": ag_exe}
+        except Exception:
+            pass
         return None
 
     # Common aliases & standard install locations on Windows
@@ -389,12 +903,14 @@ def resolve_app_executable(app_name: str):
                 aname = str(a.get("name", "")).strip()
                 aid = str(a.get("id", "")).strip()
                 if aname.lower() == clean:
-                    return {"name": aname, "type": "app_id", "target": aid}
+                    kind = "exe" if os.path.isfile(aid) else "app_id"
+                    return {"name": aname, "type": kind, "target": aid}
             for a in apps:
                 aname = str(a.get("name", "")).strip()
                 aid = str(a.get("id", "")).strip()
                 if aname.lower().startswith(clean + " ") or aname.lower().replace(" ", "") == clean.replace(" ", ""):
-                    return {"name": aname, "type": "app_id", "target": aid}
+                    kind = "exe" if os.path.isfile(aid) else "app_id"
+                    return {"name": aname, "type": kind, "target": aid}
     except Exception:
         pass
 
@@ -434,20 +950,36 @@ def launch_resolved_app(info: dict) -> bool:
     return False
 
 
+def launch_url_in_browser(url: str, exe_path: str) -> bool:
+    """Open a URL with an explicit browser executable. Argument list only (no shell), so the URL
+    and path can never be interpreted by a shell. Returns False when the executable won't start."""
+    if not url or not exe_path or not IS_WINDOWS:
+        return False
+    try:
+        subprocess.Popen([exe_path, url], creationflags=NO_WINDOW)
+        return True
+    except OSError:
+        return False
+
+
 def is_system_command(t: str) -> bool:
     """Detects if input is a PC control or app launch command."""
     if not t:
         return False
-    t_clean = t.lower().strip()
+    t_clean = normalize_volume_command(t)
     t_clean = re.sub(r"^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+vega\s+|vega\s+)+", "", t_clean).strip()
     patterns = [
         r"^(?:open|launch|start|run|close|quit|exit|kill)\s+.+",
         r"^(?:set|put|make|turn|switch)?\s*(?:the\s+)?(?:volume|sound|brightness|wifi|bluetooth|radios?).*",
         r"^(?:mute|unmute|louder|quieter|max volume|full volume|min volume).*",
+        r"^(?:volume|sound)\s+(?:penchu|tagginchu|thagginchu|down|up)\b.*",
         r"^(?:take|capture)?\s*(?:a\s+)?(?:screenshot|screen grab|screen capture).*",
         r"^(?:shut ?down|restart|reboot|sleep|hibernate|lock)\s*(?:the|my|this)?\s*(?:laptop|pc|computer|system)?.*",
         r"^(?:play|pause|stop|resume|next|previous)\s*(?:the\s+)?(?:track|song|music|media|video)?.*",
-        r"^(?:(?:whatsapp|video|voice)\s+)?call\s+.+",
+        r"^press\s+(?:the\s+)?(?:song|track|music|video)$",
+        r"^play\s+(?:the\s+)?next\s+(?:track|song|music|media|video)$",
+        r"^(?:(?:whatsapp|video|voice|phone)\s+)?call\s+.+",
+        r"^(?:make\s+a\s+)?(?:whatsapp\s+|video\s+|voice\s+)?call\s+to\s+.+",
         r"^(?:message|text|whatsapp)\s+.+",
         r"^(?:(?:open|launch|start|go to)\s+whatsapp|on\s+whatsapp|in\s+whatsapp)\s+(?:and\s+|then\s+)?(?:call|message|text|chat)\b.+",
         r"^(?:(?:add|save|new)\s+(?:a\s+)?contact|(?:remove|delete|forget)\s+contact)\b.+",
@@ -455,9 +987,21 @@ def is_system_command(t: str) -> bool:
         r"^(?:open\s+)?(?:my\s+)?(?:whatsapp\s+)?chat\s+with\s+.+",
         r"^(?:set|create|add)?\s*(?:a\s+)?(?:timer|alarm|reminder)\b.*",
         r"^(?:remind\s+me)\b.*",
-        r"^(?:cancel|stop|delete|clear|show|list)\s+(?:all\s+)?(?:timers?|alarms?|reminders?).*"
+        r"^(?:cancel|stop|delete|clear|show|list)\s+(?:all\s+)?(?:timers?|alarms?|reminders?).*",
+        r"^(?:start|launch|connect)\s+(?:the\s+)?(?:automation\s+)?browser\b.*",
+        r"^(?:open\s+gmail\s+and\s+|draft\s+(?:a|an)\s+(?:e?mail|mail)\b).*",
+        r"^(?:open\s+gemini\s+and\s+|ask\s+gemini\b).*",
+        r"^(?:list|show)\s+(?:all\s+)?(?:the\s+)?files\s+(?:in|inside|under)\s+.+",
+        r"^what\s+files\s+are\s+(?:in|inside|under)\s+.+",
+        r"^(?:create|make|new)\s+(?:a\s+)?(?:folder|directory|dir|file|text\s+file)\s+.+",
+        r"^(?:rename|move)\s+(?:the\s+)?(?:file|folder)?\s*.+\s+to\s+.+",
+        r"^(?:delete|remove|trash)\s+(?:the\s+)?(?:file|folder)\s+.+",
+        r"^(?:check\s+|show\s+)?git\s+(?:status|diff|log)\s+(?:in|for|on)\s+.+",
+        r"^run\s+(?:unit\s+)?tests?\b.*",
+        r"^(?:ask|tell)\s+(?:antigravity|vs\s*code|vscode|vega[-\s]?ide)\s+to\s+.+",
+        r"^send\s+(?:this\s+)?prompt\s+to\s+(?:antigravity|vs\s*code|vscode|vega[-\s]?ide)\b.*",
     ]
-    return any(re.match(p, t_clean) for p in patterns)
+    return any(re.match(p, t_clean) for p in patterns) or vega_system.is_system_phrase(t_clean)
 
 
 class ControlMixin:
@@ -466,11 +1010,11 @@ class ControlMixin:
     # ---------------- "Are you sure?"
     def ask_confirm(self, question, action, spoken_question=None, again=None):
         """Ask 'Are you sure?'. again: a regex; saying the same order again also counts as yes."""
-        self.pending_action = (action, time.time() + 90)
+        self.pending_action = (action, time.time() + 30)
         self.pending_source = getattr(self, "_source", None)
         self.pending_again = again
         self.pending_question = question
-        self.pending_reasked = False
+        self.pending_attempts = 0
         from vega_core import reply
         return reply(f"{question}\nSay “yes” to go ahead, or “no” to cancel.", spoken_question or f"{question} Say yes or no.",
                      confirm=True)
@@ -479,6 +1023,13 @@ class ControlMixin:
         """If Vega asked 'Are you sure?', handle the yes/no answer. Returns a reply or None."""
         from vega_core import reply
         pending = getattr(self, "pending_action", None)
+        new_command = re.match(
+            r"^(?:open|launch|start|run|play|pause|resume|stop|search|call|message|text|"
+            r"what|when|where|why|how|who|tell|show|set|turn|switch|focus|bring|"
+            r"minimi[sz]e|maximi[sz]e|snap|find|read|copy|volume|brightness|mute|unmute)\b",
+            t,
+        )
+        cancel_confirmation = re.match(r"^(?:cancel|never mind|nevermind|leave it|not now)\b", t)
         if not pending:
             # Check for follow-up confirmations or re-run requests ("do it", "I am telling you to close", "close cheyyi")
             if re.search(r"\b(?:do it|i am telling you to close|close cheyyi|i want you to close|close the tabs|close them|do what i said|close it)\b", t, re.I):
@@ -494,11 +1045,21 @@ class ControlMixin:
         action, until = pending
         self.pending_action = None
         if time.time() > until:
-            return None
+            self.pending_attempts = 0
+            return None if new_command else reply("That confirmation expired, so I cancelled it.")
         if getattr(self, "pending_source", None) not in (None, getattr(self, "_source", None)):
             self.pending_action = pending  # the question was asked on the other device (laptop / phone): not this answer
             return None
+
+        if cancel_confirmation:
+            self.pending_attempts = 0
+            return reply("Okay, cancelled.")
+        if new_command:
+            self.pending_attempts = 0
+            return None
+
         def go():
+            self.pending_attempts = 0
             try:
                 return action()
             except Exception as e:
@@ -511,22 +1072,20 @@ class ControlMixin:
         again = getattr(self, "pending_again", None)
         if again is not None and again.search(t) and not refuse and not NO.match(t):
             return go()
-        if NO.match(t) or re.search(r"\b(?:no|not|don'?t|cancel|wait|stop|leave|later|never)\b", t):
+        if refuse or NO.match(t) or re.search(r"\b(?:no|not|don'?t|wait|later)\b", t):
+            self.pending_attempts = 0
             return reply("Okay, cancelled.")
         # Follow-ups like "do it", "I am telling you to close", "close cheyyi" count as YES
         if (YES.match(t) or re.search(r"\b(?:do it|i am telling you to close|close cheyyi|i want you to close|close the tabs|close them|do what i said)\b", t, re.I)) and not re.match(r"^(?:ha\s*){2,}$|^haha", t):
             return go()
-        # If the user speaks an explicit new command (not an order to close or proceed), drop pending
-        if re.match(r"^(?:open|play|call|search|what|when|where|why|how|who|tell|show|set|turn)\b", t):
-            return None
-        if len(t.split()) <= 3 and not getattr(self, "pending_reasked", True):
-            # a short unclear answer (speech often mishears "yes"): ask once more instead of silently forgetting
-            self.pending_action = (action, time.time() + 90)
-            self.pending_reasked = True
+        if getattr(self, "pending_attempts", 0) < 1:
+            self.pending_attempts = 1
+            self.pending_action = (action, until)
             q = getattr(self, "pending_question", "Are you sure?")
             return reply(f"Sorry, I didn't catch that. {q}\nSay “yes” to go ahead, or “no” to cancel.",
                          f"Sorry, I didn't catch that. {q} Say yes or no.", confirm=True)
-        return None
+        self.pending_attempts = 0
+        return reply("I still didn't catch that, so I cancelled the pending action.")
 
     # ---------------- my words (slang he teaches)
     COMMON_WORDS = {"like", "i", "you", "me", "the", "a", "an", "is", "it", "to", "and", "of", "in", "on", "my", "we", "he", "she",
@@ -603,92 +1162,102 @@ class ControlMixin:
 
     def _volume_media(self, t, raw):
         from vega_core import reply
-        m = re.match(r"^(?:set\s+)?(?:the\s+)?(?:volume|sound)\s+(?:to\s+|at\s+)?(\d{1,3})\s*(?:%|percent)?$", t) or \
-            re.match(r"^(?:set|put|make)\s+(?:the\s+)?(?:volume|sound)\s+(?:to|at)\s+(\d{1,3})\s*(?:%|percent)?$", t)
+        t = normalize_volume_command(t)
+        m = re.match(r"^set\s+(?:the\s+)?(?:volume|sound)\s+to\s+(\d{1,3})\s*(?:%|percent)?$", t) or \
+            re.match(r"^(?:volume|sound)\s+(\d{1,3})\s*(?:%|percent)?$", t)
         full = re.match(r"^(?:full|max|maximum)\s+(?:volume|sound)$|^(?:volume|sound)\s+(?:full|max|maximum)$", t)
         if m or full:
             if self._need_windows():
                 return self._need_windows()
             n = 100 if full else max(0, min(100, int(m.group(1))))
-            _key(VK_VOL_DOWN, 50)
-            _key(VK_VOL_UP, round(n / 2))
-            return reply(f"Volume set to {n}%.")
-        up = re.match(r"^(?:turn\s+(?:the\s+)?volume\s+up|volume\s+up|increase\s+(?:the\s+)?(?:volume|sound)|louder|"
+            executed, verified, detail = set_system_volume(n)
+            if verified:
+                return reply(f"System volume is set to {n}%.", f"System volume is set to {n}%.",
+                             executed=True, source_label="VEGA", model="VEGA")
+            if executed:
+                return reply(f"I sent the volume change for {n}%, but it could not be verified exactly.",
+                             "I sent the volume change, but could not verify the exact percentage.",
+                             executed=False, source_label="VEGA", model="VEGA", volume_detail=detail)
+            return reply("I couldn't change the system volume because no verified audio backend was available.",
+                         "I couldn't change the system volume.",
+                         executed=False, source_label="VEGA", model="VEGA", volume_detail=detail)
+        up = re.match(r"^(?:turn\s+(?:the\s+)?volume\s+up|volume\s+(?:up|penchu|peddadi|ekkuva|increase)|increase\s+(?:the\s+)?(?:volume|sound)|louder|"
                       r"(?:sound|volume)\s+(?:up|increase|more)|raise\s+(?:the\s+)?volume|turn\s+it\s+up)(?:\s+(?:a\s+lot|more|little|bit|a\s+bit))?$", t)
-        down = re.match(r"^(?:turn\s+(?:the\s+)?volume\s+down|volume\s+down|decrease\s+(?:the\s+)?(?:volume|sound)|lower\s+(?:the\s+)?(?:volume|sound)|"
+        down = re.match(r"^(?:turn\s+(?:the\s+)?volume\s+down|volume\s+(?:down|tagginchu|thagginchu|takkuva|decrease|less)|decrease\s+(?:the\s+)?(?:volume|sound)|lower\s+(?:the\s+)?(?:volume|sound)|"
                         r"quieter|reduce\s+(?:the\s+)?(?:volume|sound)|(?:sound|volume)\s+(?:down|less|decrease)|turn\s+it\s+down)(?:\s+(?:a\s+lot|more|little|bit|a\s+bit))?$", t)
         if up or down:
             if self._need_windows():
                 return self._need_windows()
             steps = 10 if "a lot" in t else 5
-            _key(VK_VOL_UP if up else VK_VOL_DOWN, steps)
-            return reply(f"Volume {'up' if up else 'down'}.", "")
-        if re.match(r"^(?:mute|mute (?:the )?(?:sound|volume|laptop|audio)|silent|silence)$", t):
+            sent = _key(VK_VOL_UP if up else VK_VOL_DOWN, steps)
+            if sent:
+                return reply(f"Volume {'up' if up else 'down'} command sent.", "",
+                             executed=True, source_label="VEGA", model="VEGA")
+            return reply("I couldn't send the volume adjustment.", "",
+                         executed=False, source_label="VEGA", model="VEGA")
+        if re.match(r"^(?:mute|mute (?:the )?(?:sound|volume|laptop|audio)|silent|silence|sound off(?:\s+(?:chey|cheyyi|cheyu))?)$", t):
             if self._need_windows():
                 return self._need_windows()
-            _key(VK_VOL_MUTE)
-            return reply("Muted. Say “unmute” to bring the sound back.", "")
-        if re.match(r"^(?:unmute|unmute (?:the )?(?:sound|volume|laptop|audio)|sound on)$", t):
+            sent = _key(VK_VOL_MUTE)
+            if sent:
+                return reply("Mute command sent.", "Mute command sent.",
+                             executed=True, source_label="VEGA", model="VEGA")
+            return reply("I couldn't send the mute command.", "I couldn't send the mute command.",
+                         executed=False, source_label="VEGA", model="VEGA")
+        if re.match(r"^(?:unmute|unmute (?:the )?(?:sound|volume|laptop|audio)|sound on(?:\s+(?:chey|cheyyi|cheyu))?)$", t):
             if self._need_windows():
                 return self._need_windows()
-            _key(VK_VOL_UP)
-            _key(VK_VOL_DOWN)
-            return reply("Sound is back on.")
-        if re.match(r"^(?:pause|pause (?:the )?(?:music|song|video|it|this)|stop (?:the )?(?:music|song|video))$", t):
+            sent_up = _key(VK_VOL_UP)
+            sent_down = _key(VK_VOL_DOWN)
+            if sent_up and sent_down:
+                return reply("Unmute command sent.", "Unmute command sent.",
+                             executed=True, source_label="VEGA", model="VEGA")
+            return reply("I couldn't send the unmute command.", "I couldn't send the unmute command.",
+                         executed=False, source_label="VEGA", model="VEGA")
+        if re.match(r"^(?:pause|pause (?:the |that |this )?(?:music|song|video|track|audio|it|that|this)|stop(?: (?:the |that |this )?(?:music|song|video|track))?)$", t):
             if self._need_windows():
                 return self._need_windows()
-            _key(VK_PLAY)
-            return reply("Paused.", "")
-        if re.match(r"^(?:resume|continue|play|unpause|resume (?:the )?(?:music|song|video)|play (?:the )?(?:music|song|video) again)$", t):
+            if not send_media_key("media_play_pause"):
+                return reply("I couldn't pause playback: Windows did not confirm the transport command.",
+                             executed=False, source_label="VEGA", model="VEGA")
+            return reply("Paused.", "Paused.", executed=True, source_label="VEGA", model="VEGA")
+        if re.match(r"^(?:resume|continue|play|unpause|resume (?:the |that |this )?(?:music|song|video|track|it|that|this)|"
+                    r"press (?:the )?(?:song|track|video|music)|play (?:the |that |this )?(?:music|song|video|track|it|that|this)(?: again)?)$", t):
             if self._need_windows():
                 return self._need_windows()
-            _key(VK_PLAY)
-            return reply("Playing.", "")
+            if not send_media_key("media_play_pause"):
+                return reply("I couldn't resume playback: Windows did not confirm the transport command.",
+                             executed=False, source_label="VEGA", model="VEGA")
+            return reply("Playing.", "Playing.", executed=True, source_label="VEGA", model="VEGA")
         if re.match(r"^(?:next|skip)(?:\s+(?:the\s+|this\s+)?(?:song|track|video|one))?$|^play (?:the )?next (?:song|track|video)$", t):
             if self._need_windows():
                 return self._need_windows()
-            _key(VK_NEXT)
-            return reply("Next one.", "")
-        if re.match(r"^(?:previous|last|go back)(?:\s+(?:song|track|video))$|^play (?:the )?previous (?:song|track|video)$", t):
+            if not send_media_key("media_next"):
+                receipt = pop_media_receipt("media_next")
+                msg = (receipt or {}).get("message") or "I couldn't skip to the next track: Windows did not confirm the transport command."
+                return reply(msg, msg, executed=False, source_label="VEGA", model="VEGA")
+            return reply("Next one.", "Next one.", executed=True, source_label="VEGA", model="VEGA")
+        if re.match(r"^(?:previous|prev|last|go back)(?:\s+(?:song|track|video))$|^play (?:the )?previous (?:song|track|video)$", t):
             if self._need_windows():
                 return self._need_windows()
-            _key(VK_PREV)
-            _key(VK_PREV)
-            return reply("Previous one.", "")
+            if not send_media_key("media_previous"):
+                receipt = pop_media_receipt("media_previous")
+                msg = (receipt or {}).get("message") or "I couldn't go to the previous track: Windows did not confirm the transport command."
+                return reply(msg, msg, executed=False, source_label="VEGA", model="VEGA")
+            return reply("Previous one.", "Previous one.", executed=True, source_label="VEGA", model="VEGA")
         return None
 
     def _brightness(self, t, raw):
         from vega_core import reply
-        if not re.match(r"^(?:please\s+)?(?:set |make |turn |increase |decrease |reduce |lower |raise |put |change )?(?:the |my |screen |laptop )*"
-                        r"(?:brightness|bright)|^(?:dim|dimmer)(?: the| my)?(?: screen)?$|^(?:make (?:the |my )?screen )?(?:brighter|dimmer)$", t) \
-                or len(t.split()) > 8 or re.search(r"\b(?:why|don'?t|didn'?t|not|never)\b", t):
-            return None
-        m = re.search(r"(\d{1,3})\s*(?:%|percent)?", t)
-        up = re.search(r"\b(up|increase|more|higher|raise|brighter|full|max)\b", t)
-        down = re.search(r"\b(down|decrease|less|lower|reduce|dimmer|dim)\b", t)
-        if not (m or up or down):
+        cmd = vega_system.parse_brightness(t)
+        if not cmd:
             return None
         if self._need_windows():
             return self._need_windows()
-        ok, cur = _ps("(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1).CurrentBrightness")
-        try:
-            now = int(cur.strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            now = 50
-        if m:
-            n = int(m.group(1))
-        elif re.search(r"\b(full|max)\b", t):
-            n = 100
-        else:
-            n = now + (20 if up else -20)
-        n = max(5, min(100, n))
-        ok, out = _ps(
-            f"$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Select-Object -First 1; "
-            f"if ($m) {{ Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{ Timeout = [uint32]1; Brightness = [byte]{n} }} }}"
-        )
-        if not ok:
-            return reply("I couldn't change the brightness on this screen. Use the brightness keys (F-keys) on your laptop.")
-        return reply(f"Brightness set to {n}%.", "")
+        receipt = vega_system.apply_brightness(cmd)
+        msg = receipt["message"]
+        return reply(msg, msg if not receipt["ok"] else "", executed=receipt["ok"],
+                     source_label="VEGA", model="VEGA")
 
     def _radios(self, t, raw):
         from vega_core import reply
@@ -730,28 +1299,22 @@ class ControlMixin:
             return None
         if self._need_windows():
             return self._need_windows()
-        folder = os.path.join(os.path.expanduser("~"), "Pictures", "Vega Screenshots")
-        os.makedirs(folder, exist_ok=True)
-        path = os.path.join(folder, datetime.now().strftime("Screenshot %Y-%m-%d %H-%M-%S.png"))
-        env = dict(os.environ, VEGA_SHOT=path)  # the script saves the picture here
         try:
-            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCREENSHOT_SCRIPT],
-                           capture_output=True, text=True, timeout=20, env=env, creationflags=NO_WINDOW)
-        except Exception:
-            pass
-        if not os.path.exists(path):
+            image = take_screenshot()
+        except (OSError, RuntimeError, ImportError):
             return reply("I couldn't take a screenshot. Press Windows + Shift + S to take one yourself.")
-        out = reply(f"Screenshot saved in Pictures → Vega Screenshots:\n{os.path.basename(path)}", "Screenshot taken.")
-        out["photo"] = path
-        return out
+        image.clear()
+        return reply("Screenshot captured in memory only; it wasn't saved to disk.", "Screenshot captured in memory only.")
 
     def _power(self, t, raw):
         from vega_core import reply
         if re.match(r"^(?:cancel|abort|stop|don'?t)\s+(?:the\s+)?(?:shut ?down|shutdown|restart|reboot)$", t):
             if self._need_windows():
                 return self._need_windows()
-            subprocess.run(["shutdown", "/a"], creationflags=NO_WINDOW)
-            return reply("Cancelled. Your laptop stays on.")
+            receipt = vega_system.power_action("cancel")
+            if receipt["ok"]:
+                return reply("Cancelled. Your laptop stays on.", executed=True, source_label="VEGA", model="VEGA")
+            return reply(receipt["message"], executed=False, source_label="VEGA", model="VEGA")
         what = None
         question = re.match(r"^(?:how|what|why|when|where|which|should|shall|can i|could i|is it|does|do i|do you|explain|tell me)\b", t)
         if re.match(r"^(?:shut ?down|shutdown|power off|switch off|turn off)(?:\s+(?:my|the)\s+|\s+)?(?:laptop|computer|pc|system)?(?:\s+now)?$", t) \
@@ -772,19 +1335,19 @@ class ControlMixin:
             return self._need_windows()
 
         def do():
+            receipt = vega_system.power_action(what)
+            if not receipt["ok"]:
+                return reply(receipt["message"], receipt["message"], executed=False, source_label="VEGA", model="VEGA")
             if what == "shutdown":
-                subprocess.run(["shutdown", "/s", "/t", "60"], creationflags=NO_WINDOW)
                 return reply("Shutting down in 1 minute. Save your work.\nSay “cancel shutdown” to stop it.",
-                             "Shutting down in one minute. Say cancel shutdown to stop it.")
+                             "Shutting down in one minute. Say cancel shutdown to stop it.",
+                             executed=True, source_label="VEGA", model="VEGA")
             if what == "restart":
-                subprocess.run(["shutdown", "/r", "/t", "60"], creationflags=NO_WINDOW)
                 return reply("Restarting in 1 minute. Save your work.\nSay “cancel restart” to stop it.",
-                             "Restarting in one minute. Say cancel restart to stop it.")
-            subprocess.Popen(["powershell", "-NoProfile", "-Command",
-                              "Start-Sleep 3; Add-Type -AssemblyName System.Windows.Forms; "
-                              "[System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)"],
-                             creationflags=NO_WINDOW)
-            return reply("Going to sleep in a few seconds. Good night!" if datetime.now().hour >= 21 else "Going to sleep in a few seconds.")
+                             "Restarting in one minute. Say cancel restart to stop it.",
+                             executed=True, source_label="VEGA", model="VEGA")
+            msg = "Going to sleep in a few seconds. Good night!" if datetime.now().hour >= 21 else "Going to sleep in a few seconds."
+            return reply(msg, msg, executed=True, source_label="VEGA", model="VEGA")
 
         words = {"shutdown": "Shut down your laptop", "restart": "Restart your laptop", "sleep": "Put your laptop to sleep"}
         return self.ask_confirm(f"{words[what]}?" + ("" if what == "sleep" else " Unsaved work may be lost."), do,
@@ -983,102 +1546,174 @@ class ControlMixin:
             "vega": here(),
         }
 
-    def search_files(self, query, limit=8):
-        """Find files whose names contain the words he said (Desktop, Documents, Downloads, OneDrive, workspace)."""
-        words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if w not in ("my", "the", "a", "file", "files", "document")]
-        if not words:
-            return []
-        folders = self.known_folders()
-        roots = []
-        for k in ("desktop", "documents", "downloads", "pictures", "videos", "music", "workspace"):
-            p = folders[k]
-            if os.path.isdir(p) and p not in roots:
-                roots.append(p)
-        one = os.environ.get("OneDrive")
-        if one and os.path.isdir(one) and one not in roots:
-            roots.append(one)
-        skip = {"node_modules", "__pycache__", "appdata", "site-packages", "venv", ".venv", ".git", "voice_model", "$recycle.bin"}
-        hits, seen, scanned, start = [], set(), 0, time.time()
-        for root in roots:
-            base_depth = root.rstrip("\\/").count(os.sep)
-            for dirpath, dirs, files in os.walk(root):
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d.lower() not in skip]
-                if dirpath.count(os.sep) - base_depth >= 5:
-                    dirs[:] = []
-                for f in files:
-                    scanned += 1
-                    stem = os.path.splitext(f)[0].lower()
-                    parts = re.findall(r"[a-z0-9]+", stem)
-                    score = 0
-                    for w in words:
-                        if w in stem:
-                            score += 2
-                        elif any(difflib.SequenceMatcher(None, w, p).ratio() >= 0.8 for p in parts):
-                            score += 1
-                        else:
-                            score = -1
-                            break
-                    if score > 0:
-                        full = os.path.join(dirpath, f)
-                        if full.lower() not in seen:
-                            seen.add(full.lower())
-                            try:
-                                mtime = os.path.getmtime(full)
-                            except OSError:
-                                mtime = 0
-                            hits.append((score, mtime, full))
-                if scanned > 60000 or time.time() - start > 8:
-                    break
-        hits.sort(key=lambda h: (-h[0], -h[1]))
-        return [h[2] for h in hits[:limit]]
+    def search_files(self, query, limit=vega_system.FILE_SEARCH_LIMIT, roots=None, want="file"):
+        """Scoped local file/folder search with hard deny-list, max depth 4, top 5, and timeout guard."""
+        return vega_system.safe_search_files(query, roots=roots, limit=limit, want=want)
 
-    def open_path(self, path):
+    def open_path(self, path, confirmed=False):
         from vega_core import reply
-        if not IS_WINDOWS:
-            return reply(f"(Would open {path})")
-        os.startfile(path)
-        return reply(f"Opening {os.path.basename(path.rstrip(os.sep)) or path}.")
+        receipt = vega_system.open_path_safe(path, confirmed=confirmed)
+        status = receipt.get("status")
+        if status == "blocked":
+            return reply(receipt["message"], receipt["message"], executed=False, source_label="VEGA", model="VEGA")
+        if status == "needs_confirmation":
+            return self.ask_confirm(
+                f"{receipt['message']} Open and run it anyway?",
+                lambda: self.open_path(path, confirmed=True),
+            )
+        return reply(receipt["message"], receipt["message"], executed=bool(receipt.get("ok")),
+                     source_label="VEGA", model="VEGA")
 
     def _folders_and_files(self, t, raw):
         from vega_core import reply
         folders = self.known_folders()
-        m = re.match(r"^(?:open|show|go to)\s+(?:my\s+|the\s+)?(.+?)(?:\s+folder)$", t) or \
-            re.match(r"^(?:open|show|go to)\s+(?:my\s+|the\s+)?(downloads|documents|desktop|pictures|photos|videos|music|screenshots|vega screenshots)$", t)
-        if m and m.group(1) in folders:
-            p = folders[m.group(1)]
-            if not os.path.isdir(p):
-                return reply(f"I couldn't find your {m.group(1)} folder.")
-            return self.open_path(p)
-        # "open 2" / "open the second one" after a file search
+        # "open 2" / "open the second one" after a file/folder search
         last = getattr(self, "last_files", None)
         if last:
             order = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "last": len(last)}
-            m = re.match(r"^(?:open|show)\s+(?:number\s+|no\.?\s*|the\s+)?(\d+|first|second|third|fourth|fifth|sixth|last)(?:\s+one|\s+file)?$", t)
+            m = re.match(r"^(?:open|show)\s+(?:number\s+|no\.?\s*|the\s+)?(\d+|first|second|third|fourth|fifth|sixth|last)(?:\s+one|\s+file|\s+folder)?$", t)
             if m:
                 n = int(m.group(1)) if m.group(1).isdigit() else order[m.group(1)]
                 if 1 <= n <= len(last):
                     return self.open_path(last[n - 1])
-        m = re.match(r"^(?:find|search(?:\s+for)?|look for|where is|where's|locate)\s+(?:my\s+|the\s+)?(?:file|files|document|pdf)?\s*(?:called\s+|named\s+)?(.+?)(?:\s+(?:file|files|pdf|document))?$", t)
-        if m and (re.search(r"\b(file|files|pdf|document|folder)\b", t) or t.startswith(("where is my", "where's my", "find my", "locate"))):
-            return self.show_file_results(m.group(1), open_single=False)
-        m = re.match(r"^open\s+(?:the\s+)?(?:file|pdf|document)\s+(?:called\s+|named\s+)?(.+)$", t)
-        if m:
-            return self.show_file_results(m.group(1), open_single=True)
+        parsed = vega_system.parse_file_command(t)
+        if not parsed:
+            return None
+        kind, arg = parsed
+        if kind == "folder_known":
+            p = folders.get(arg)
+            if not p or not os.path.isdir(p):
+                return reply(f"I couldn't find your {arg} folder.", executed=False, source_label="VEGA", model="VEGA")
+            return self.open_path(p)
+        if kind in ("folder_named", "folder_suffix"):
+            if arg in folders:
+                p = folders[arg]
+                if not os.path.isdir(p):
+                    return reply(f"I couldn't find your {arg} folder.", executed=False, source_label="VEGA", model="VEGA")
+                return self.open_path(p)
+            if vega_system.is_blocked_path(arg):
+                return reply("I won't access protected or secret folders like .env or local_data.",
+                             executed=False, source_label="VEGA", model="VEGA")
+            return self.show_file_results(arg, open_single=True, want="dir")
+        if kind == "find":
+            return self.show_file_results(arg, open_single=False, want="file")
+        if kind == "open_file":
+            return self.show_file_results(arg, open_single=True, want="file")
         return None
 
-    def show_file_results(self, query, open_single=True):
+    def show_file_results(self, query, open_single=True, want="file"):
         from vega_core import reply
-        hits = self.search_files(query)
+        if vega_system.is_blocked_path(query):
+            msg = "I won't search or open .env, local_data, or secret/credential files."
+            return reply(msg, msg, executed=False, source_label="VEGA", model="VEGA")
+        hits = self.search_files(query, want=want)
+        noun = "folder" if want == "dir" else "file"
         if not hits:
-            return reply(f"I couldn't find a file called “{query}” in Desktop, Documents, Downloads, OneDrive or your project workspace.", unknown=True)
+            return reply(
+                f"I couldn't find a {noun} matching “{query}” in Desktop, Documents, Downloads, or your configured workspace folders.",
+                executed=False, source_label="VEGA", model="VEGA",
+            )
         self.last_files = hits
         if len(hits) == 1 and open_single:
             return self.open_path(hits[0])
         home = os.path.expanduser("~")
         lines = [f"{i}. {os.path.basename(p)}   ({os.path.dirname(p).replace(home, '~')})" for i, p in enumerate(hits, 1)]
-        return reply(f"I found {len(hits)} file{'s' if len(hits) > 1 else ''}:\n" + "\n".join(lines) +
-                     "\nSay “open 1” (or 2, 3...) to open one.",
-                     f"I found {len(hits)} files. Say open 1, or another number.")
+        return reply(
+            f"I found {len(hits)} {noun}{'s' if len(hits) > 1 else ''}:\n" + "\n".join(lines) +
+            "\nSay “open 1” (or 2, 3...) to open one.",
+            f"I found {len(hits)} {noun}{'s' if len(hits) > 1 else ''}. Say open 1, or another number.",
+            executed=True, source_label="VEGA", model="VEGA",
+        )
+
+    # ---------------- structured compound-action plans
+    def run_action_plan(self, plan, raw=None):
+        """Execute one structured compound-action plan (browser / app_or_site / sub_action).
+        Returns a reply dict, or None when the target can't be executed confidently — the caller
+        then routes the command through the normal skills instead of guessing."""
+        from vega_core import reply
+        if not isinstance(plan, dict):
+            return None
+        app = str(plan.get("app_or_site") or "").strip().lower()
+        if not app or not re.fullmatch(r"[a-z0-9 .+-]{1,40}", app):
+            return None
+        browser = plan.get("browser")
+        if browser not in PLANNER_BROWSERS:
+            browser = None
+        sub = plan.get("sub_action") if isinstance(plan.get("sub_action"), dict) else None
+        kind = str(sub.get("kind") or "").strip().lower() if sub else ""
+        query = re.sub(r"\s+", " ", str(sub.get("query") or "")).strip() if sub else ""
+        nice = PLANNER_APP_NAMES.get(app, app.title())
+
+        # YouTube keeps its deterministic play flow: clean query -> watch?v=<videoId> -> brave.exe
+        if app == "youtube" and kind == "play" and query:
+            return self._play_youtube(query, browser)
+        if app in PLANNER_APP_URLS:
+            url = PLANNER_FRESH_CHAT_URLS.get(app, PLANNER_APP_URLS[app]) if kind == "new_chat" else PLANNER_APP_URLS[app]
+            say = f"Opening {nice} with a fresh chat." if kind == "new_chat" else f"Opening {nice}."
+            if browser and self.open_in_browser(browser, url):
+                return reply(f"Opening {nice} in {browser.title()}.", say)
+            if webbrowser.open(url):
+                return reply(say, say)
+            return None
+        # user-configured sites / apps keep their stored target
+        sites = self.cfg.get("sites", {}) if isinstance(self.cfg, dict) else {}
+        apps_cfg = self.cfg.get("apps", {}) if isinstance(self.cfg, dict) else {}
+        if app in sites:
+            url = sites[app]
+            if browser and self.open_in_browser(browser, url):
+                return reply(f"Opening {nice} in {browser.title()}.", f"Opening {nice} in {browser.title()}.")
+            if webbrowser.open(url):
+                return reply(f"Opening {nice}.", f"Opening {nice}.")
+            return None
+        if app in apps_cfg:
+            if self.launch_app_target(app, apps_cfg[app]):
+                return reply(f"Opening {nice}.", f"Opening {nice}.")
+            return None
+        info = resolve_app_executable(app)
+        if info and launch_resolved_app(info):
+            if kind == "new_chat" and IS_WINDOWS and info.get("type") == "exe":
+                time.sleep(1.0)  # let the window come up before its shortcut lands
+                self._send_new_chat_shortcut()
+            return reply(f"Opening {nice}.", f"Opening {nice}.")
+        return None
+
+    def _send_new_chat_shortcut(self):
+        """Send the foreground app's safe new-document shortcut (Ctrl+N) via keybd_event."""
+        try:
+            import ctypes
+            ctrl, n = 0x11, 0x4E
+            ctypes.windll.user32.keybd_event(ctrl, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(n, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(n, 0, 2, 0)
+            ctypes.windll.user32.keybd_event(ctrl, 0, 2, 0)
+        except Exception:
+            pass
+
+    def plan_compound_action_llm(self, raw):
+        """Lightweight JSON tool-intent fallback for compound commands whose phrasing the
+        deterministic parser doesn't cover. The active LLM proposes a plan; validate_action_plan
+        then decides whether ANY of it may run. Returns a validated plan dict or None."""
+        prompt = (
+            'You convert one spoken command into a JSON action plan. The user says things like '
+            '"chat gpt open chesi andhulo new chat" (Tenglish: "open chatgpt and in it a new chat").\n'
+            'Reply with ONLY this JSON, no other words:\n'
+            '{"browser": "<brave|chrome|edge|firefox|opera|>", '
+            '"app_or_site": "<youtube|chatgpt|codex|gmail|gemini|claude|whatsapp|vscode|<app name>>", '
+            '"sub_action": {"kind": "<play|new_chat|>", "query": "<clean search words or empty>"}}\n'
+            'Rules: strip filler and Tenglish action words (lo, oka, open, chesi, andhulo, chey, cheyyi, '
+            'and play when it is the instruction) from query. Never invent apps. Unknown parts stay empty.'
+        )
+        try:
+            out = self.chat(str(raw or ""), getattr(self, "_source", "laptop"), None, save=False,
+                            instruction=prompt)
+            txt = out.get("text", "") if isinstance(out, dict) else str(out)
+            m = re.search(r"\{.*\}", txt or "", re.S)
+            if not m:
+                return None
+            data = json.loads(m.group(0))
+        except Exception:
+            return None
+        return validate_action_plan(data)
 
 
 # ---------------------------------------------------------------- is another app using the microphone? (calls)

@@ -13,48 +13,129 @@
   let activeResumeData = null;
   let cachedJobs = [];
   let cachedProfile = null;
-  let currentFilter = "promising";
-  let locationFilter = "all"; // "all" | "india" | "worldwide_remote"
+  let cachedWatchlist = [];
+  let currentFilter = "promising"; // "promising" (Tech Matches) | "internships" | "fresher" | "devops" | "swe" | "fake" | "all"
+  let locationFilter = "india_remote"; // "all" | "india_remote" | "india" | "worldwide_remote"
   let indiaRemoteOnly = false; // synced with (locationFilter === "india") for compatibility
+  let freshOnly = false; // <= 14d
+  let hideStale = true; // hide > 45d (Possible Ghost)
   let activeOutreachTab = "cover";
   let activeSkillDecisions = {};
   let activeSelectedProjects = [];
 
-  // Classification helpers for strict Internships, Fresher/Entry, India Only, and Worldwide Remote
+  // Classification helpers for strict Internships, Fresher/Entry, Non-Tech exclusion, India Only, and Worldwide Remote
   const INTERN_TITLE_REGEX = /\b(intern|internship|summer intern|winter intern|industrial trainee|co-op|coop|apprentice)\b/i;
   const SENIOR_EXCLUDE_REGEX = /\b(senior|sr\.?|staff|principal|lead|manager|director|architect|head of|vp)\b/i;
 
   const FRESHER_TITLE_REGEX = /\b(fresher|freshers|entry[\s-]?level|new grad|graduate|grad engineer|junior|jr\.?|associate|trainee|sde[\s-]?1|sde[\s-]?i|engineer[\s-]?i|l1|0[\s-]?1\s*y|0[\s-]?2\s*y)\b/i;
   const FRESHER_EXCLUDE_REGEX = /\b(senior|sr\.?|staff|principal|lead|manager|director|architect|distinguished|3\+|4\+|5\+|6\+|7\+|8\+|10\+)\b/i;
 
+  const NON_TECH_EXCLUDE_REGEX = /\b(talent\s+acquisition|recruiter|recruiting|recruitment|sourcer|hr|human\s+resources|people\s+operations|people\s+partner|internal\s+audit|audit\s+manager|auditor|account\s+executive|account\s+manager|sales|business\s+development|bdr|sdr|marketing|brand\s+manager|legal|counsel|attorney|finance|financial\s+analyst|accounting|accountant|payroll|customer\s+support|customer\s+experience|customer\s+success|program\s+manager|operations\s+manager|facility|facilities|workplace|executive\s+assistant|admin\s+assistant|procurement|supply\s+chain|logistics|copywriter|content\s+writer|graphic\s+designer|video\s+editor)\b/i;
+
+  const DEVOPS_TRACK_REGEX = /\b(devops|cloud|sre|site\s+reliability|infra|infrastructure|platform|kubernetes|k8s|docker|terraform|ansible|aws|azure|gcp|linux|sysadmin|ci\/cd|observability)\b/i;
+  const SWE_PYTHON_TRACK_REGEX = /\b(software\s+engineer|software\s+developer|sde|swe|backend|back-end|full[\s-]?stack|python|golang|java|c\+\+|typescript|javascript|api\s+engineer|demo\s+engineer|developer|automation)\b/i;
+
   const INDIA_ONLY_REGEX = /\b(india|bengaluru|bangalore|hyderabad|chennai|pune|mumbai|delhi|ncr|noida|gurugram|gurgaon|kolkata|ahmedabad|kochi|coimbatore|jaipur|indore|visakhapatnam|vizag|pan[- ]?india)\b/i;
-  const WORLDWIDE_REMOTE_INDICATOR_REGEX = /\b(worldwide|global remote|anywhere|remote\s*-\s*global)\b/i;
+  const WORLDWIDE_REMOTE_INDICATOR_REGEX = /\b(worldwide|global remote|anywhere|remote\s*-\s*global|apac|asia[\s-]?pacific)\b/i;
   const NON_INDIA_REGION_RESTRICTION_REGEX = /\b(us|u\.s\.|usa|united states|uk|u\.k\.|united kingdom|london|france|paris|germany|berlin|munich|bavaria|estonia|ireland|canada|emea|americas|europe|switzerland|zurich|zürich|singapore|japan|tokyo|china|beijing|taiwan|taipei|san francisco|new york|austin|seattle|boston|denver|palo alto|washington)\b/i;
+
+  function isNonTechJob(job) {
+    if (!job) return false;
+    if (job.track === "non_tech") return true;
+    const role = (job.role || "").trim();
+    if (NON_TECH_EXCLUDE_REGEX.test(role)) return true;
+    const dept = (job.department || "").trim();
+    if (dept && NON_TECH_EXCLUDE_REGEX.test(dept) && !DEVOPS_TRACK_REGEX.test(role) && !SWE_PYTHON_TRACK_REGEX.test(role)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isTechMatchJob(job) {
+    if (!job) return false;
+    if (job.scam_risk === "HIGH_RISK" || job.status === "Ignored_Scam") return false;
+    return !isNonTechJob(job);
+  }
+
+  function isDevOpsCloudJob(job) {
+    if (!isTechMatchJob(job)) return false;
+    if (job.track === "devops_cloud") return true;
+    return DEVOPS_TRACK_REGEX.test(job.role || "");
+  }
+
+  function isSwePythonJob(job) {
+    if (!isTechMatchJob(job)) return false;
+    if (job.track === "swe_backend" || job.track === "ai_automation") return true;
+    return SWE_PYTHON_TRACK_REGEX.test(job.role || "");
+  }
+
+  function isFreshJob(job, maxDays = 14) {
+    if (!job) return false;
+    if (typeof job.age_days === "number" && !Number.isNaN(job.age_days)) {
+      return job.age_days <= maxDays;
+    }
+    return job.freshness === "FRESH";
+  }
+
+  function isStaleJob(job) {
+    if (!job) return false;
+    if (job.freshness === "STALE" || job.is_stale === true) return true;
+    if (typeof job.age_days === "number" && job.age_days > 45) return true;
+    return false;
+  }
+
+  function getFreshnessRank(job) {
+    if (!job) return 0;
+    const f = job.freshness || "UNKNOWN_AGE";
+    if (f === "FRESH") return 4;
+    if (f === "ACTIVE") return 3;
+    if (f === "AGING") return 2;
+    if (f === "UNKNOWN_AGE") return 1;
+    return 0; // STALE
+  }
+
+  function formatTrackLabel(track) {
+    const map = {
+      devops_cloud: "DevOps/Cloud",
+      swe_backend: "SWE/Backend",
+      ai_automation: "AI/Automation",
+      qa_sdet: "QA/SDET",
+      other_tech: "Tech",
+      non_tech: "Non-Tech",
+    };
+    return map[track] || "Tech";
+  }
 
   function isInternshipJob(job) {
     if (!job) return false;
     if (job.scam_risk === "HIGH_RISK" || job.status === "Ignored_Scam") return false;
+    if (isNonTechJob(job)) return false;
     const role = (job.role || "").trim();
     if (SENIOR_EXCLUDE_REGEX.test(role)) return false;
-    const jobType = (job.job_type || "").trim();
-    return INTERN_TITLE_REGEX.test(role) || INTERN_TITLE_REGEX.test(jobType);
+    if (job.level === "senior_mgmt") return false;
+    const raw = (job.raw_text || "").trim();
+    if (raw && /\b([5-9]|1\d)\s*\+\s*(?:years?|yrs?)\b/i.test(raw)) return false;
+    const jobType = (job.job_type || job.employment_type || "").trim();
+    return job.level === "intern" || INTERN_TITLE_REGEX.test(role) || INTERN_TITLE_REGEX.test(jobType);
   }
 
   function isFresherEntryJob(job) {
     if (!job) return false;
     if (job.scam_risk === "HIGH_RISK" || job.status === "Ignored_Scam") return false;
+    if (isNonTechJob(job)) return false;
     const role = (job.role || "").trim();
     if (FRESHER_EXCLUDE_REGEX.test(role)) return false;
+    if (job.level === "senior_mgmt") return false;
 
     // Strict separation: keep Internships strictly for intern/co-op roles
-    if (INTERN_TITLE_REGEX.test(role) || INTERN_TITLE_REGEX.test(job.job_type || "")) return false;
+    if (INTERN_TITLE_REGEX.test(role) || INTERN_TITLE_REGEX.test(job.job_type || job.employment_type || "")) return false;
 
-    if (FRESHER_TITLE_REGEX.test(role)) return true;
+    if (job.level === "fresher_entry" || FRESHER_TITLE_REGEX.test(role)) return true;
 
     const raw = (job.raw_text || "").trim();
     if (raw) {
       const explicitEntry = /\b(0[\s-]?1\s*years?|0[\s-]?2\s*years?|entry[\s-]?level|fresher|new grad|batch of 202[4-7])\b/i.test(raw);
-      const highExp = /\b([3-9]\+|1\d\+)\s*years?\b/i.test(raw) || FRESHER_EXCLUDE_REGEX.test(raw);
+      const highExp = /\b([4-9]|1\d)\s*\+\s*years?\b/i.test(raw) || FRESHER_EXCLUDE_REGEX.test(raw);
       if (explicitEntry && !highExp) return true;
     }
     return false;
@@ -76,21 +157,15 @@
     const combined = (loc + " " + role).trim();
     if (!combined) return false;
 
-    // Must have unrestricted global remote indicator
     if (!WORLDWIDE_REMOTE_INDICATOR_REGEX.test(combined)) {
       return false;
     }
-
-    // If India is explicitly mentioned, it's allowed
     if (INDIA_ONLY_REGEX.test(combined)) {
       return true;
     }
-
-    // Strictly reject if location OR title restricts it to a non-India country/region
     if (NON_INDIA_REGION_RESTRICTION_REGEX.test(loc) || NON_INDIA_REGION_RESTRICTION_REGEX.test(role)) {
       return false;
     }
-
     return true;
   }
 
@@ -100,6 +175,9 @@
     }
     if (locationFilter === "worldwide_remote") {
       return isWorldwideRemoteJob(job);
+    }
+    if (locationFilter === "india_remote") {
+      return isIndiaOnlyJob(job) || isWorldwideRemoteJob(job);
     }
     return true;
   }
@@ -130,7 +208,10 @@
 
     // Feed actions & Filter Pills
     const scanBtn = document.getElementById("career-scan-btn");
-    if (scanBtn) scanBtn.addEventListener("click", () => handleScanFeeds(false));
+    if (scanBtn) scanBtn.addEventListener("click", () => handleScanFeeds(false, false));
+
+    const forceRefreshBtn = document.getElementById("career-force-refresh-btn");
+    if (forceRefreshBtn) forceRefreshBtn.addEventListener("click", () => handleScanFeeds(false, true));
 
     const analyzeBtn = document.getElementById("career-analyze-btn");
     if (analyzeBtn) analyzeBtn.addEventListener("click", handleAnalyzeInput);
@@ -148,8 +229,15 @@
       });
     });
 
+    const indiaRemoteToggle = document.getElementById("career-india-remote-toggle");
     const indiaToggle = document.getElementById("career-india-toggle");
     const worldwideToggle = document.getElementById("career-worldwide-remote-toggle");
+
+    function syncRegionButtons() {
+      if (indiaRemoteToggle) indiaRemoteToggle.classList.toggle("active", locationFilter === "india_remote");
+      if (indiaToggle) indiaToggle.classList.toggle("active", locationFilter === "india");
+      if (worldwideToggle) worldwideToggle.classList.toggle("active", locationFilter === "worldwide_remote");
+    }
 
     function setLocationFilter(mode) {
       if (locationFilter === mode) {
@@ -158,17 +246,46 @@
         locationFilter = mode;
       }
       indiaRemoteOnly = (locationFilter === "india");
-      if (indiaToggle) indiaToggle.classList.toggle("active", locationFilter === "india");
-      if (worldwideToggle) worldwideToggle.classList.toggle("active", locationFilter === "worldwide_remote");
+      syncRegionButtons();
       renderFeedCards(cachedJobs);
     }
 
-    if (indiaToggle) {
-      indiaToggle.addEventListener("click", () => setLocationFilter("india"));
+    if (indiaRemoteToggle) indiaRemoteToggle.addEventListener("click", () => setLocationFilter("india_remote"));
+    if (indiaToggle) indiaToggle.addEventListener("click", () => setLocationFilter("india"));
+    if (worldwideToggle) worldwideToggle.addEventListener("click", () => setLocationFilter("worldwide_remote"));
+
+    const freshToggle = document.getElementById("career-fresh-toggle");
+    const hideStaleToggle = document.getElementById("career-hide-stale-toggle");
+    if (freshToggle) {
+      freshToggle.addEventListener("click", () => {
+        freshOnly = !freshOnly;
+        freshToggle.classList.toggle("active", freshOnly);
+        renderFeedCards(cachedJobs);
+      });
     }
-    if (worldwideToggle) {
-      worldwideToggle.addEventListener("click", () => setLocationFilter("worldwide_remote"));
+    if (hideStaleToggle) {
+      hideStaleToggle.addEventListener("click", () => {
+        hideStale = !hideStale;
+        hideStaleToggle.classList.toggle("active", hideStale);
+        renderFeedCards(cachedJobs);
+      });
     }
+
+    // Watchlist Drawer wiring
+    const wlToggleBtn = document.getElementById("career-watchlist-toggle-btn");
+    const wlDrawer = document.getElementById("career-watchlist-drawer");
+    if (wlToggleBtn && wlDrawer) {
+      wlToggleBtn.addEventListener("click", () => {
+        const isHidden = wlDrawer.classList.contains("hidden");
+        wlDrawer.classList.toggle("hidden", !isHidden);
+        wlToggleBtn.textContent = isHidden ? "Manage ATS Watchlist ▴" : "Manage ATS Watchlist ▾";
+        if (isHidden) loadWatchlist();
+      });
+    }
+    const wlValidateBtn = document.getElementById("wl-validate-btn");
+    if (wlValidateBtn) wlValidateBtn.addEventListener("click", handleValidateWatchlistSlug);
+    const wlAddBtn = document.getElementById("wl-add-btn");
+    if (wlAddBtn) wlAddBtn.addEventListener("click", handleAddWatchlistBoard);
 
     // Inspector actions
     const genResumeBtn = document.getElementById("career-gen-resume-btn");
@@ -182,15 +299,6 @@
 
     const openApplyBtn = document.getElementById("career-open-apply-btn");
     if (openApplyBtn) openApplyBtn.addEventListener("click", handleOpenApplyLink);
-
-    const startMockBtn = document.getElementById("career-start-mock-btn");
-    if (startMockBtn) {
-      startMockBtn.addEventListener("click", () => {
-        if (activeJobId) {
-          startMockInterview(activeJobId);
-        }
-      });
-    }
 
     // Outreach subtabs
     const outreachTabs = document.querySelectorAll("[data-outreach-tab]");
@@ -316,7 +424,7 @@
     }
   }
 
-  async function handleScanFeeds(isBackground = false) {
+  async function handleScanFeeds(isBackground = false, forceRefresh = false) {
     if (window.isUnlocked && !window.isUnlocked()) {
       if (!isBackground) {
         const scanStatus = document.getElementById("career-scan-status");
@@ -327,25 +435,32 @@
       return;
     }
     const scanBtn = document.getElementById("career-scan-btn");
+    const scanWave = document.getElementById("career-scan-wave");
     const scanStatus = document.getElementById("career-scan-status");
+    const telemetryEl = document.getElementById("career-telemetry-summary");
     const adzunaCheckbox = document.getElementById("career-include-adzuna");
     const includeAdzuna = isBackground ? false : Boolean(adzunaCheckbox && adzunaCheckbox.checked);
 
     if (scanBtn && !isBackground) {
       scanBtn.disabled = true;
-      scanBtn.innerHTML = `<span>Scanning...</span>`;
+      scanBtn.classList.add("is-scanning");
+      scanBtn.innerHTML = `
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/></svg>
+        <span>Scanning...</span>
+      `;
     }
-    if (scanStatus) {
-      scanStatus.textContent = includeAdzuna
-        ? "Querying Greenhouse, Lever, Ashby, Remotive, RemoteOK, and Adzuna India..."
-        : "Querying public ATS feeds (Greenhouse, Lever, Ashby, Remotive, RemoteOK)...";
-    }
+    const liveMsg = includeAdzuna
+      ? "Scanning Greenhouse, Lever, Ashby, SmartRecruiters, Workable & Adzuna India..."
+      : "Scanning public ATS boards concurrently (Greenhouse · Lever · Ashby · SmartRecruiters · Workable)...";
+    if (scanStatus) scanStatus.textContent = liveMsg;
+    if (telemetryEl) telemetryEl.textContent = liveMsg;
+    if (scanWave) scanWave.classList.add("is-active");
 
     try {
       const res = await fetch("/api/career/scan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ include_adzuna: includeAdzuna })
+        body: JSON.stringify({ include_adzuna: includeAdzuna, force_refresh: Boolean(forceRefresh) })
       });
       const data = await res.json();
       if (data.status === "ok") {
@@ -354,9 +469,10 @@
         renderTrackerTable(cachedJobs);
         renderMetrics(data.metrics || {});
         localStorage.setItem("vega_last_feed_scan_ts", Date.now().toString());
-        if (scanStatus) {
-          scanStatus.textContent = `Discovered ${data.total_discovered || 0} roles. ${data.notice || ""}`;
-        }
+        const t = data.telemetry || {};
+        const summary = data.notice || `Scanned ${t.boards_scanned || 0} boards · ${t.india_roles || 0} India/Remote roles · ${t.tech_intern_fresher || 0} Tech Intern/Fresher · ${t.stale_filtered || 0} Stale flagged`;
+        if (telemetryEl) telemetryEl.textContent = summary;
+        if (scanStatus) scanStatus.textContent = summary;
       } else if (data.status === "already_running") {
         if (scanStatus) scanStatus.textContent = `Notice: ${data.notice || "Feed scan already running in background."}`;
       } else {
@@ -371,14 +487,161 @@
       }
     } catch (err) {
       if (scanStatus) scanStatus.textContent = `Scan failed: ${err.message}`;
+      if (telemetryEl) telemetryEl.textContent = `Scan failed: ${err.message}`;
     } finally {
+      if (scanWave) scanWave.classList.remove("is-active");
       if (scanBtn && !isBackground) {
         scanBtn.disabled = false;
+        scanBtn.classList.remove("is-scanning");
         scanBtn.innerHTML = `
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/></svg>
           <span>Scan Feeds</span>
         `;
       }
+    }
+  }
+
+  async function loadWatchlist() {
+    try {
+      const res = await fetch("/api/career/watchlist");
+      const data = await res.json();
+      if (data.status === "ok" && Array.isArray(data.watchlist)) {
+        cachedWatchlist = data.watchlist;
+        renderWatchlistChips(cachedWatchlist);
+      }
+    } catch (err) {
+      console.warn("Failed to load watchlist:", err);
+    }
+  }
+
+  function renderWatchlistChips(list) {
+    const chipsEl = document.getElementById("career-watchlist-chips");
+    const countEl = document.getElementById("career-watchlist-count");
+    if (countEl) countEl.textContent = `(${(list || []).length})`;
+    if (!chipsEl) return;
+    if (!list || !list.length) {
+      chipsEl.innerHTML = `<span class="dimmed-text">No boards tracked yet.</span>`;
+      return;
+    }
+    chipsEl.innerHTML = list
+      .map((item) => `
+        <span class="watchlist-chip" data-wl-id="${item.id}">
+          <strong>${escapeHtml(item.company_name)}</strong>
+          <span class="wl-ats">${escapeHtml(item.ats_type)}</span>
+          <button type="button" class="wl-remove-btn" title="Remove ${escapeHtml(item.company_name)}" onclick="window.VegaCareer.removeWatchlistBoard(${item.id}, '${escapeHtml(item.company_name).replace(/'/g, "\\'")}')">×</button>
+        </span>
+      `)
+      .join("");
+  }
+
+  async function handleValidateWatchlistSlug() {
+    const atsEl = document.getElementById("wl-ats-select");
+    const slugEl = document.getElementById("wl-slug-input");
+    const statusEl = document.getElementById("career-watchlist-status");
+    const ats = atsEl ? atsEl.value : "greenhouse";
+    const slug = slugEl ? slugEl.value.trim() : "";
+    if (!slug) {
+      if (statusEl) statusEl.textContent = "Enter a board slug first.";
+      return;
+    }
+    if (statusEl) statusEl.textContent = `Checking ${ats}/${slug}...`;
+    try {
+      const res = await fetch("/api/career/watchlist/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ats_type: ats, board_slug: slug })
+      });
+      const data = await res.json();
+      if (data.ok) {
+        if (statusEl) statusEl.textContent = `✓ Live: ${data.open_jobs} open jobs (${data.india_jobs || 0} India/Remote).`;
+      } else {
+        if (statusEl) statusEl.textContent = `✕ ${data.error || "Invalid or empty board."}`;
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Validation error: ${err.message}`;
+    }
+  }
+
+  async function handleAddWatchlistBoard() {
+    const compEl = document.getElementById("wl-company-input");
+    const atsEl = document.getElementById("wl-ats-select");
+    const slugEl = document.getElementById("wl-slug-input");
+    const statusEl = document.getElementById("career-watchlist-status");
+    const company_name = compEl ? compEl.value.trim() : "";
+    const ats_type = atsEl ? atsEl.value : "greenhouse";
+    const board_slug = slugEl ? slugEl.value.trim() : "";
+    if (!company_name || !board_slug) {
+      if (statusEl) statusEl.textContent = "Company name and board slug are required.";
+      return;
+    }
+    try {
+      const res = await fetch("/api/career/watchlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ company_name, ats_type, board_slug })
+      });
+      const data = await res.json();
+      if (data.status === "ok") {
+        cachedWatchlist = data.watchlist || [];
+        renderWatchlistChips(cachedWatchlist);
+        if (compEl) compEl.value = "";
+        if (slugEl) slugEl.value = "";
+        if (statusEl) statusEl.textContent = `✓ Added ${company_name} (${ats_type}).`;
+      } else {
+        if (statusEl) statusEl.textContent = `Error: ${data.error}`;
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Error: ${err.message}`;
+    }
+  }
+
+  async function removeWatchlistBoard(id, companyName) {
+    const statusEl = document.getElementById("career-watchlist-status");
+    try {
+      const res = await fetch("/api/career/watchlist/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, company_name: companyName })
+      });
+      const data = await res.json();
+      if (data.status === "ok") {
+        cachedWatchlist = data.watchlist || [];
+        renderWatchlistChips(cachedWatchlist);
+        if (statusEl) statusEl.textContent = `Removed ${companyName}.`;
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Remove failed: ${err.message}`;
+    }
+  }
+
+  async function dismissJobCard(jobId) {
+    try {
+      await fetch("/api/career/dismiss", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ job_id: jobId, dismissed: true })
+      });
+      cachedJobs = cachedJobs.filter((j) => j.id !== jobId);
+      renderFeedCards(cachedJobs);
+      renderTrackerTable(cachedJobs);
+    } catch (err) {
+      console.warn("Failed to dismiss job:", err);
+    }
+  }
+
+  async function saveJobToTracker(jobId) {
+    try {
+      await fetch("/api/career/update_status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ job_id: jobId, status: "Saved" })
+      });
+      const target = cachedJobs.find((j) => j.id === jobId);
+      if (target) target.status = "Saved";
+      renderFeedCards(cachedJobs);
+      renderTrackerTable(cachedJobs);
+    } catch (err) {
+      console.warn("Failed to save job:", err);
     }
   }
 
@@ -450,15 +713,40 @@
     }
   }
 
+  function matchesActiveCategory(job, filterName) {
+    if (filterName === "promising") return isTechMatchJob(job);
+    if (filterName === "internships") return isInternshipJob(job);
+    if (filterName === "fresher") return isFresherEntryJob(job);
+    if (filterName === "devops") return isDevOpsCloudJob(job);
+    if (filterName === "swe") return isSwePythonJob(job);
+    if (filterName === "fake") return job.scam_risk === "HIGH_RISK" || job.status === "Ignored_Scam";
+    return true;
+  }
+
   function updateFilterPillCounts(allJobs) {
     const base = allJobs || [];
-    const candidateList = (locationFilter !== "all") ? base.filter(matchesLocationFilter) : base;
+    const locPool = (locationFilter !== "all") ? base.filter(matchesLocationFilter) : base;
+    const pool = locPool.filter((j) => {
+      if (currentFilter === "fake") return true;
+      if (freshOnly && !isFreshJob(j, 14)) return false;
+      if (hideStale && isStaleJob(j)) return false;
+      return true;
+    });
 
-    const promisingCount = candidateList.filter((j) => j.scam_risk === "LOW_RISK" && j.status !== "Ignored_Scam").length;
-    const internCount = candidateList.filter(isInternshipJob).length;
-    const fresherCount = candidateList.filter(isFresherEntryJob).length;
-    const fakeCount = candidateList.filter((j) => j.scam_risk === "HIGH_RISK" || j.status === "Ignored_Scam").length;
-    const allCount = candidateList.length;
+    const promisingCount = pool.filter(isTechMatchJob).length;
+    const internCount = pool.filter(isInternshipJob).length;
+    const fresherCount = pool.filter(isFresherEntryJob).length;
+    const devopsCount = pool.filter(isDevOpsCloudJob).length;
+    const sweCount = pool.filter(isSwePythonJob).length;
+    const fakeCount = locPool.filter((j) => j.scam_risk === "HIGH_RISK" || j.status === "Ignored_Scam").length;
+    const allCount = locPool.length;
+
+    const categoryBase = base.filter((job) => matchesActiveCategory(job, currentFilter));
+    const indiaRemoteCount = categoryBase.filter(isIndiaOrRemoteJob).length;
+    const indiaCount = categoryBase.filter(isIndiaOnlyJob).length;
+    const worldwideCount = categoryBase.filter(isWorldwideRemoteJob).length;
+    const freshCount = locPool.filter((j) => isFreshJob(j, 14)).length;
+    const staleCount = locPool.filter(isStaleJob).length;
 
     const setBadge = (filterName, count) => {
       const el = document.getElementById(`count-${filterName}`);
@@ -468,8 +756,21 @@
     setBadge("promising", promisingCount);
     setBadge("internships", internCount);
     setBadge("fresher", fresherCount);
+    setBadge("devops", devopsCount);
+    setBadge("swe", sweCount);
     setBadge("fake", fakeCount);
     setBadge("all", allCount);
+    setBadge("india-remote", indiaRemoteCount);
+    setBadge("india", indiaCount);
+    setBadge("worldwide-remote", worldwideCount);
+    setBadge("fresh", freshCount);
+    setBadge("stale", staleCount);
+
+    // Update live telemetry summary when idle
+    const telemetryEl = document.getElementById("career-telemetry-summary");
+    if (telemetryEl && telemetryEl.textContent.startsWith("Ready")) {
+      telemetryEl.textContent = `${base.length} tracked · ${indiaRemoteCount} India/Remote · ${internCount + fresherCount} Tech Intern/Fresher · ${staleCount} Stale flagged`;
+    }
   }
 
   function renderFeedCards(jobs) {
@@ -489,14 +790,11 @@
     }
 
     let filtered = jobs.filter((job) => {
-      if (currentFilter === "promising") {
-        if (job.scam_risk !== "LOW_RISK" || job.status !== "Ignored_Scam") return false;
-      } else if (currentFilter === "internships") {
-        if (!isInternshipJob(job)) return false;
-      } else if (currentFilter === "fresher") {
-        if (!isFresherEntryJob(job)) return false;
-      } else if (currentFilter === "fake") {
-        if (job.scam_risk !== "HIGH_RISK" && job.status !== "Ignored_Scam") return false;
+      if (!matchesActiveCategory(job, currentFilter)) return false;
+
+      if (currentFilter !== "fake" && currentFilter !== "all") {
+        if (freshOnly && !isFreshJob(job, 14)) return false;
+        if (hideStale && isStaleJob(job)) return false;
       }
 
       if (locationFilter !== "all" && !matchesLocationFilter(job)) {
@@ -506,48 +804,41 @@
       return true;
     });
 
-    if (currentFilter === "internships" || currentFilter === "fresher") {
-      filtered.sort((a, b) => {
-        const aIndia = isIndiaOnlyJob(a) ? 1 : 0;
-        const bIndia = isIndiaOnlyJob(b) ? 1 : 0;
-        if (aIndia !== bIndia) {
-          return bIndia - aIndia; // India-eligible roles first
-        }
-        const aTime = a.updated_at || a.created_at || a.id || 0;
-        const bTime = b.updated_at || b.created_at || b.id || 0;
-        if (bTime !== aTime) return bTime > aTime ? 1 : -1;
-        return (b.match_score || 0) - (a.match_score || 0);
-      });
-    }
+    // Always sort by (match_score DESC, freshness DESC) so highest-signal fresh roles stay on top
+    filtered.sort((a, b) => {
+      const scoreDiff = (b.match_score || 0) - (a.match_score || 0);
+      if (scoreDiff !== 0) return scoreDiff;
+      const freshDiff = getFreshnessRank(b) - getFreshnessRank(a);
+      if (freshDiff !== 0) return freshDiff;
+      const aIndia = isIndiaOnlyJob(a) ? 1 : 0;
+      const bIndia = isIndiaOnlyJob(b) ? 1 : 0;
+      return bIndia - aIndia;
+    });
 
     if (filtered.length === 0) {
       let filterDisplayName = currentFilter;
-      if (currentFilter === "promising") filterDisplayName = "Promising & Safe";
+      if (currentFilter === "promising") filterDisplayName = "Tech Matches";
       else if (currentFilter === "internships") filterDisplayName = "Internships";
       else if (currentFilter === "fresher") filterDisplayName = "Fresher / Entry";
+      else if (currentFilter === "devops") filterDisplayName = "DevOps & Cloud";
+      else if (currentFilter === "swe") filterDisplayName = "SWE & Python";
       else if (currentFilter === "fake") filterDisplayName = "Fake / Quarantined";
       else if (currentFilter === "all") filterDisplayName = "All";
 
       let locNotice = "";
-      if (locationFilter === "india") locNotice = " (India Only)";
+      if (locationFilter === "india_remote") locNotice = " (India + Remote)";
+      else if (locationFilter === "india") locNotice = " (India Only)";
       else if (locationFilter === "worldwide_remote") locNotice = " (Worldwide Remote)";
 
-      let actionButtons = "";
-      if (locationFilter !== "all") {
-        actionButtons = `
-          <button type="button" class="mini-btn primary-btn" id="career-clear-location-filter-btn">Clear Location Filter</button>
-          <button type="button" class="mini-btn" id="career-show-all-jobs-btn" style="margin-left:8px;">Show All Jobs</button>
-        `;
-      } else {
-        actionButtons = `
-          <button type="button" class="mini-btn primary-btn" id="career-show-all-jobs-btn">Show All Jobs</button>
-        `;
-      }
+      const actionButtons = `
+        ${locationFilter !== "all" ? `<button type="button" class="mini-btn primary-btn" id="career-clear-location-filter-btn">Clear Region Filter</button>` : ""}
+        <button type="button" class="mini-btn" id="career-show-all-jobs-btn" style="margin-left:8px;">Show All Jobs</button>
+      `;
 
       container.innerHTML = `
         <div class="career-empty-state">
           <h4>No jobs match the '${filterDisplayName}' filter${locNotice}</h4>
-          <p>${locationFilter !== "all" ? "Try clearing the location filter to view all openings, or switch filter categories." : "Switch filter pills or click 'Scan Feeds' to discover more postings."}</p>
+          <p>${hideStale || freshOnly ? "Try toggling Fresh / Hide Stale, clearing the region filter, or clicking 'Scan Feeds'." : "Switch filter pills or click 'Scan Feeds' to discover more postings."}</p>
           <div style="margin-top:12px;">${actionButtons}</div>
         </div>
       `;
@@ -557,10 +848,10 @@
         clearLocBtn.addEventListener("click", () => {
           locationFilter = "all";
           indiaRemoteOnly = false;
-          const iToggle = document.getElementById("career-india-toggle");
-          const wToggle = document.getElementById("career-worldwide-remote-toggle");
-          if (iToggle) iToggle.classList.remove("active");
-          if (wToggle) wToggle.classList.remove("active");
+          ["career-india-remote-toggle", "career-india-toggle", "career-worldwide-remote-toggle"].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) el.classList.remove("active");
+          });
           renderFeedCards(cachedJobs);
         });
       }
@@ -570,11 +861,13 @@
         showAllBtn.addEventListener("click", () => {
           locationFilter = "all";
           indiaRemoteOnly = false;
+          freshOnly = false;
+          hideStale = false;
           currentFilter = "all";
-          const iToggle = document.getElementById("career-india-toggle");
-          const wToggle = document.getElementById("career-worldwide-remote-toggle");
-          if (iToggle) iToggle.classList.remove("active");
-          if (wToggle) wToggle.classList.remove("active");
+          ["career-india-remote-toggle", "career-india-toggle", "career-worldwide-remote-toggle", "career-fresh-toggle", "career-hide-stale-toggle"].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) el.classList.remove("active");
+          });
           const pills = document.querySelectorAll(".career-filter-pill:not(.toggle-pill)");
           pills.forEach((p) => p.classList.toggle("active", p.dataset.filter === "all"));
           renderFeedCards(cachedJobs);
@@ -586,12 +879,33 @@
     container.innerHTML = filtered
       .map((job) => {
         const isScam = job.scam_risk === "HIGH_RISK";
-        const riskClass = isScam ? "risk-blocked" : job.scam_risk === "VERIFY_MANUALLY" ? "risk-verify" : "risk-safe";
-        const riskLabel = isScam ? "SCAM BLOCKED" : job.scam_risk === "VERIFY_MANUALLY" ? "VERIFY" : "SAFE";
+        const isAts = Boolean(job.ats_verified || job.trust_label === "ATS_VERIFIED");
+        const isStale = isStaleJob(job);
+        const riskClass = isScam ? "risk-blocked" : job.scam_risk === "VERIFY_MANUALLY" ? "risk-verify" : isAts ? "badge-ats-verified" : "risk-safe";
+        const riskLabel = isScam ? "QUARANTINED" : job.scam_risk === "VERIFY_MANUALLY" ? "VERIFY" : isAts ? "ATS VERIFIED" : "SAFE";
         const fitScore = isScam ? "0" : (job.match_score || 0);
 
+        const ageText = typeof job.age_days === "number" ? `${job.age_days}d ago` : "";
+        let freshnessBadge = "";
+        if (job.freshness === "FRESH") {
+          freshnessBadge = `<span class="meta-badge badge-fresh">FRESH${ageText ? ` (${ageText})` : ""}</span>`;
+        } else if (job.freshness === "ACTIVE") {
+          freshnessBadge = `<span class="meta-badge badge-active">ACTIVE${ageText ? ` (${ageText})` : ""}</span>`;
+        } else if (isStale) {
+          freshnessBadge = `<span class="meta-badge badge-stale">POSSIBLE GHOST${typeof job.age_days === "number" ? ` (${job.age_days}d)` : ""}</span>`;
+        }
+
+        let levelBadge = "";
+        if (job.level === "intern") levelBadge = `<span class="meta-badge badge-level-intern">INTERN</span>`;
+        else if (job.level === "fresher_entry") levelBadge = `<span class="meta-badge badge-level-fresher">FRESHER</span>`;
+        else if (job.level === "senior_mgmt") levelBadge = `<span class="meta-badge badge-level-senior">SENIOR/MGMT</span>`;
+
+        const trackLabel = formatTrackLabel(job.track);
+        const trackBadge = `<span class="meta-badge ${job.track === "non_tech" ? "badge-track-non-tech" : "badge-track"}">${escapeHtml(trackLabel)}</span>`;
+        const isSaved = job.status === "Saved";
+
         return `
-          <div class="career-job-card ${isScam ? 'card-scam' : ''}" data-job-id="${job.id}">
+          <div class="career-job-card ${isScam ? 'card-scam' : ''} ${isStale ? 'card-stale' : ''}" data-job-id="${job.id}">
             <div class="job-card-header">
               <div class="job-company-wrap">
                 <span class="job-company">${escapeHtml(job.company || "Company")}</span>
@@ -603,23 +917,26 @@
               </div>
             </div>
             <h4 class="job-role-title">${escapeHtml(job.role || "Opportunity")}</h4>
+            <div class="job-meta-tags">
+              ${freshnessBadge}
+              ${levelBadge}
+              ${trackBadge}
+            </div>
             <div class="job-location">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
               <span>${escapeHtml(job.location || "India / Remote")}</span>
             </div>
             <div class="job-card-actions">
               <button class="primary-btn mini-btn inspect-btn" onclick="window.VegaCareer.inspectJob(${job.id})">
-                Inspect & Tailor
+                Inspect &amp; Tailor
               </button>
-              ${!isScam ? `
-              <button class="mini-btn interview-btn" onclick="window.VegaCareer.startMockInterview(${job.id})" title="Start 10-Minute Voice/HUD Mock Interview">
-                Mock Interview
-              </button>` : ""}
               ${
                 job.url && job.url.startsWith("http")
                   ? `<a href="${job.url}" target="_blank" rel="noopener noreferrer" class="link-btn mini-btn">Apply Official</a>`
                   : ""
               }
+              <button type="button" class="mini-btn secondary-action-btn" onclick="window.VegaCareer.saveJobToTracker(${job.id})">${isSaved ? "Saved ✓" : "Save"}</button>
+              <button type="button" class="mini-btn dismiss-btn" title="Hide this posting so it won't reappear" onclick="window.VegaCareer.dismissJobCard(${job.id})">Hide</button>
             </div>
           </div>
         `;
@@ -1434,6 +1751,21 @@
     const calToggle = document.getElementById("gmail-calendar-toggle");
     const guideToggleBtn = document.getElementById("gmail-setup-toggle-btn");
     const guideCard = document.getElementById("gmail-setup-guide");
+    const gmailBar = document.getElementById("career-gmail-bar");
+    const gmailExpandBtn = document.getElementById("gmail-bar-expand-btn");
+
+    if (gmailExpandBtn && gmailBar) {
+      gmailExpandBtn.addEventListener("click", () => {
+        const isCompact = gmailBar.classList.toggle("is-compact");
+        gmailBar.dataset.userToggled = "1";
+        gmailExpandBtn.setAttribute("aria-expanded", String(!isCompact));
+        gmailExpandBtn.textContent = isCompact ? "Configure ▾" : "Hide ▴";
+        if (isCompact && guideCard) {
+          guideCard.classList.add("hidden");
+          if (guideToggleBtn) guideToggleBtn.textContent = "Setup Guide ▾";
+        }
+      });
+    }
 
     if (syncBtn) syncBtn.addEventListener("click", handleSyncGmail);
 
@@ -1493,6 +1825,16 @@
             pill.textContent = "Unconfigured";
           }
         }
+        const gmailBar = document.getElementById("career-gmail-bar");
+        const gmailExpandBtn = document.getElementById("gmail-bar-expand-btn");
+        if (gmailBar && !gmailBar.dataset.userToggled) {
+          const shouldBeCompact = !g.connected;
+          gmailBar.classList.toggle("is-compact", shouldBeCompact);
+          if (gmailExpandBtn) {
+            gmailExpandBtn.setAttribute("aria-expanded", String(!shouldBeCompact));
+            gmailExpandBtn.textContent = shouldBeCompact ? "Configure ▾" : "Hide ▴";
+          }
+        }
       }
     } catch (err) {
       console.warn("Failed to fetch Gmail status:", err);
@@ -1545,29 +1887,6 @@
           <span>Sync Label Now</span>
         `;
       }
-    }
-  }
-
-  async function startMockInterview(jobId) {
-    try {
-      const res = await fetch("/api/interview/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ job_id: jobId })
-      });
-      const data = await res.json();
-      if (data.status === "ok") {
-        if (window.setAppMode) {
-          window.setAppMode("hud");
-        }
-        if (window.arcReactorHUD && typeof window.arcReactorHUD.loadInterview === "function") {
-          window.arcReactorHUD.loadInterview(data);
-        }
-      } else {
-        alert("Could not start mock interview: " + (data.error || "Unknown error"));
-      }
-    } catch (err) {
-      alert("Error starting mock interview: " + err.message);
     }
   }
 
@@ -1669,9 +1988,14 @@
     switchSubtab: switchCareerSubtab,
     inspectJob: inspectJob,
     changeJobStatus: changeJobStatus,
+    saveJobToTracker: saveJobToTracker,
+    dismissJobCard: dismissJobCard,
+    removeWatchlistBoard: removeWatchlistBoard,
+    loadWatchlist: loadWatchlist,
     loadJobs: loadJobs,
     syncGmail: handleSyncGmail,
-    startMockInterview: startMockInterview,
+    isNonTechJob: isNonTechJob,
+    isTechMatchJob: isTechMatchJob,
     isInternshipJob: isInternshipJob,
     isFresherEntryJob: isFresherEntryJob,
     isIndiaOrRemoteJob: isIndiaOrRemoteJob,

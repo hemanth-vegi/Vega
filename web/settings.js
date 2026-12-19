@@ -27,8 +27,9 @@
     const pageVersion = window.VegaFrontendVersion;
     if (!pageVersion || st.version === pageVersion) return;
     const bar = document.createElement("div");
-    bar.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:100000;background:#7c2d12;color:#fff;" +
-                        "padding:10px 16px;font:14px Segoe UI,sans-serif;text-align:center";
+    bar.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:100000;background:#18181d;color:#f2f2f6;" +
+                        "border-bottom:1px solid rgba(244,63,94,0.4);padding:10px 16px;" +
+                        "font:500 13px 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;text-align:center";
       bar.textContent = OLD_COPY;
     document.body.appendChild(bar);
   }).catch(() => {});
@@ -84,7 +85,7 @@
       try {
         const res = await post("/api/settings/persona", { tts_voice: vegaVoiceSelect.value });
         if (!res || !res.ok) throw new Error((res && res.error) || "Couldn't save the voice.");
-        if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Saved. Chat and Focus Orb now use this voice.";
+        if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Saved. Chat and the floating pill now use this voice.";
       } catch (error) {
         if (vegaVoiceStatus) vegaVoiceStatus.textContent = error.message;
       }
@@ -93,15 +94,48 @@
 
   if (vegaVoiceTest && vegaVoiceSelect) {
     vegaVoiceTest.addEventListener("click", async () => {
-      if (!window.arcReactorHUD || typeof window.arcReactorHUD.synthesizeSpeech !== "function") {
-        if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Voice playback is still loading. Try again in a moment.";
+      if (!window.VegaAudioManager) {
+        if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Voice playback is unavailable.";
         return;
       }
       vegaVoiceTest.disabled = true;
       if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Playing voice sample…";
+      let sampleAudio = null;
       try {
-        await window.arcReactorHUD.synthesizeSpeech("Hello. This is Vega. Can you hear me?", null, vegaVoiceSelect.value);
-        if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Voice sample sent to the shared player.";
+        await window.VegaAudioManager.stopAllSpeech(false);
+        const response = await fetch("/api/voice/speak", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: "Hello. This is Vega. Can you hear me?", voice: vegaVoiceSelect.value })
+        });
+        const result = await response.json();
+        if (result.ok && result.audio_base64) {
+          const audio = new Audio(`data:${result.format || "audio/mpeg"};base64,${result.audio_base64}`);
+          sampleAudio = audio;
+          const clearAudio = () => {
+            if (window.__vegaAudioPlayer === audio) window.__vegaAudioPlayer = null;
+            if (window.VegaAudioManager.currentAudio === audio) window.VegaAudioManager.currentAudio = null;
+          };
+          window.__vegaAudioPlayer = audio;
+          window.VegaAudioManager.currentAudio = audio;
+          audio.addEventListener("ended", clearAudio, { once: true });
+          audio.addEventListener("error", clearAudio, { once: true });
+          await audio.play();
+          if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Voice sample played.";
+        } else if (result.browser_fallback_allowed && window.speechSynthesis) {
+          const utterance = new SpeechSynthesisUtterance("Hello. This is Vega. Can you hear me?");
+          utterance.lang = vegaVoiceSelect.value.startsWith("te-") ? "te-IN" : "en-IN";
+          window.speechSynthesis.speak(utterance);
+          if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Using offline browser voice.";
+        } else {
+          throw new Error(result.error || "Voice sample could not be generated.");
+        }
+      } catch (error) {
+        if (sampleAudio && window.__vegaAudioPlayer === sampleAudio) window.__vegaAudioPlayer = null;
+        if (sampleAudio && window.VegaAudioManager.currentAudio === sampleAudio) {
+          window.VegaAudioManager.currentAudio = null;
+        }
+        if (vegaVoiceStatus) vegaVoiceStatus.textContent = error.message || "Voice sample could not be played.";
       } finally {
         vegaVoiceTest.disabled = false;
       }

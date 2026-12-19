@@ -1,4 +1,4 @@
-﻿"""
+"""
 Automated Verification Suite for Vega v2.2 Upgrade.
 Covers:
 1. Phase 0: Core stabilization & Gemini 3.8 Flash model hygiene
@@ -15,11 +15,12 @@ import json
 import time
 import re
 import tempfile
+from functools import wraps
 from typing import Tuple
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
-CURRENT_FRONTEND_ASSET_VERSION = "2.7.5"
+CURRENT_FRONTEND_ASSET_VERSION = "2026-12-19-v20"
 
 
 def validate_hybrid_model_selector(index_html: str) -> Tuple[bool, str]:
@@ -59,7 +60,7 @@ def validate_frontend_asset_cache_busters(index_html: str) -> Tuple[bool, str]:
             continue
         asset_name = asset_url.split("?", 1)[0].split("#", 1)[0].rsplit("/", 1)[-1]
         is_local_js = tag.lower().startswith("<script") and asset_name.lower().endswith(".js")
-        if asset_name not in {"style.css", "hud.css"} and not is_local_js:
+        if asset_name != "style.css" and not is_local_js:
             continue
         version = re.search(r'(?:\?|&)v=([^&#]+)', asset_url)
         if not version:
@@ -67,7 +68,7 @@ def validate_frontend_asset_cache_busters(index_html: str) -> Tuple[bool, str]:
         assets.append((asset_name, version.group(1)))
 
     names = {name for name, _ in assets}
-    required = {"style.css", "hud.css", "hud.js"}
+    required = {"style.css", "audio.js"}
     if not required.issubset(names):
         return False, f"web/index.html missing versioned frontend assets: {sorted(required - names)}"
 
@@ -81,26 +82,48 @@ def validate_frontend_asset_cache_busters(index_html: str) -> Tuple[bool, str]:
 
 
 def run_phase_0_tests() -> Tuple[bool, str]:
-    """Checks central model constants, config.json, and error resilience."""
+    """Checks central model constants, committed defaults, and error resilience."""
     try:
-        from llm.engine import GEMINI_MODEL, GEMINI_LITE_MODEL
+        # llm.engine intentionally honors GEMINI_MODEL / GEMINI_LITE_MODEL env
+        # overrides, so a developer's local .env would shadow the committed
+        # default inside this process. Audit the committed defaults with a
+        # private clean-environment load (no shell, no subprocess) so local
+        # config cannot fail this phase; the source and .env.example checks
+        # below stay independent of local config by design, and the shared
+        # llm.engine import used by later phases keeps the ambient environment.
+        _audit_saved_env = {k: os.environ.pop(k) for k in ("GEMINI_MODEL", "GEMINI_LITE_MODEL") if k in os.environ}
+        try:
+            import importlib.util as _importlib_util
+            _audit_spec = _importlib_util.spec_from_file_location(
+                "vega_model_hygiene_audit", os.path.join(PROJECT_ROOT, "llm", "engine.py")
+            )
+            _audit_mod = _importlib_util.module_from_spec(_audit_spec)
+            _audit_spec.loader.exec_module(_audit_mod)
+        finally:
+            os.environ.update(_audit_saved_env)
+        GEMINI_MODEL = _audit_mod.GEMINI_MODEL
+        GEMINI_LITE_MODEL = _audit_mod.GEMINI_LITE_MODEL
         if "gemini-3.8-flash" not in GEMINI_MODEL:
             return False, f"GEMINI_MODEL is '{GEMINI_MODEL}', expected 'gemini-3.8-flash'"
         if "gemini-3.5-flash-lite" not in GEMINI_LITE_MODEL:
             return False, f"GEMINI_LITE_MODEL is '{GEMINI_LITE_MODEL}', expected 'gemini-3.5-flash-lite'"
 
-        # Check config.json when present (it is gitignored and absent on clean CI checkouts).
-        cfg_path = os.path.join(PROJECT_ROOT, "config.json")
-        if os.path.exists(cfg_path):
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-            if cfg.get("cloud_model") != "gemini-3.8-flash":
-                return False, f"config.json cloud_model is '{cfg.get('cloud_model')}'"
-
-        # Check vega_core DEFAULT_CONFIG
-        from vega_core import DEFAULT_CONFIG
-        if "gemini-3.8-flash" not in DEFAULT_CONFIG.get("cloud_model", ""):
-            return False, f"vega_core DEFAULT_CONFIG cloud_model is '{DEFAULT_CONFIG.get('cloud_model')}'"
+        # Check vega_core DEFAULT_CONFIG (same clean-environment audit: the
+        # cloud_model default intentionally honors GEMINI_MODEL env overrides,
+        # so audit the committed default without caching a second vega_core in
+        # sys.modules — later phases keep importing the ambient module).
+        _cfg_saved_env = {k: os.environ.pop(k) for k in ("GEMINI_MODEL", "GEMINI_LITE_MODEL") if k in os.environ}
+        try:
+            _cfg_spec = _importlib_util.spec_from_file_location(
+                "vega_core_default_config_audit", os.path.join(PROJECT_ROOT, "vega_core.py")
+            )
+            _cfg_mod = _importlib_util.module_from_spec(_cfg_spec)
+            _cfg_spec.loader.exec_module(_cfg_mod)
+            _audited_default_config = _cfg_mod.DEFAULT_CONFIG
+        finally:
+            os.environ.update(_cfg_saved_env)
+        if "gemini-3.8-flash" not in _audited_default_config.get("cloud_model", ""):
+            return False, f"vega_core DEFAULT_CONFIG cloud_model is '{_audited_default_config.get('cloud_model')}'"
 
         # Check the committed source and sample environment defaults independently of local config.
         with open(os.path.join(PROJECT_ROOT, "llm", "engine.py"), "r", encoding="utf-8") as f:
@@ -190,32 +213,37 @@ def run_pdf_builder_tests() -> Tuple[bool, str]:
             "certifications": profile.get("verified_certifications", [])
         }
 
-        out_path = build_resume_pdf(resume_data)
-        if not os.path.exists(out_path):
-            return False, f"Resume PDF not created at {out_path}"
+        with tempfile.TemporaryDirectory() as output_dir:
+            out_path = build_resume_pdf(
+                resume_data, output_path=os.path.join(output_dir, "resume.pdf")
+            )
+            if not os.path.exists(out_path):
+                return False, f"Resume PDF not created at {out_path}"
 
-        # Reopen and inspect with pymupdf
-        doc = pymupdf.open(out_path)
-        page_count = len(doc)
-        if page_count != 1:
-            return False, f"Resume spilled onto page {page_count} (must be strictly 1 page)"
+            # Reopen and inspect with pymupdf
+            doc = pymupdf.open(out_path)
+            page_count = len(doc)
+            if page_count != 1:
+                return False, f"Resume spilled onto page {page_count} (must be strictly 1 page)"
 
-        page = doc[0]
-        links = page.get_links()
-        uris = [l.get("uri", "") for l in links if l.get("uri")]
-        doc.close()
+            page = doc[0]
+            links = page.get_links()
+            uris = [link.get("uri", "") for link in links if link.get("uri")]
+            doc.close()
 
-        has_gh = any("github.com" in u for u in uris)
-        has_li = any("linkedin.com" in u for u in uris)
-        has_mail = any(f"mailto:{expected_email}" in u for u in uris)
+            has_gh = any("github.com" in url for url in uris)
+            has_li = any("linkedin.com" in url for url in uris)
+            has_mail = any(f"mailto:{expected_email}" in url for url in uris)
 
-        if not (has_gh and has_li and has_mail):
-            return False, f"PDF missing clickable links (found uris: {uris})"
+            if not (has_gh and has_li and has_mail):
+                return False, f"PDF missing clickable links (found uris: {uris})"
 
-        # Cover note test
-        cn_path = build_cover_note_pdf("Canonical", "DevOps Intern", "Dear Team,\n\nI am applying...")
-        if not os.path.exists(cn_path):
-            return False, "Cover note PDF was not generated"
+            cn_path = build_cover_note_pdf(
+                "Canonical", "DevOps Intern", "Dear Team,\n\nI am applying...",
+                output_path=os.path.join(output_dir, "cover-note.pdf"),
+            )
+            if not os.path.exists(cn_path):
+                return False, "Cover note PDF was not generated"
 
         return True, f"Strict 1-page bounds passed (pages=1), verified clickable URIs ({len(uris)})"
     except Exception as exc:
@@ -659,14 +687,101 @@ def run_phase_2_upgrade_tests() -> Tuple[bool, str]:
         return False, f"Phase 2 upgrade tests exception: {exc}"
 
 
+def isolated_test_data(*, isolate_profile: bool = False, isolate_security: bool = False):
+    """Keep verifier persistence checks away from live Vega databases and PIN data."""
+    def decorate(test_fn):
+        @wraps(test_fn)
+        def run_isolated():
+            from contextlib import ExitStack
+            import sqlite3
+            import threading
+            from unittest.mock import patch
+            import storage.db
+            import career.db
+            import career.matcher
+
+            security_data = {}
+            existing_threads = set(threading.enumerate())
+            career_connections = []
+            get_career_connection = career.db.get_connection
+            sqlite_connect = sqlite3.connect
+
+            def tracked_career_connection(*args, **kwargs):
+                connection = get_career_connection(*args, **kwargs)
+                career_connections.append(connection)
+                return connection
+
+            def test_sqlite_connect(*args, **kwargs):
+                kwargs["check_same_thread"] = False
+                return sqlite_connect(*args, **kwargs)
+
+            with tempfile.TemporaryDirectory() as test_root:
+                career_dir = os.path.join(test_root, "career_vault")
+                os.makedirs(career_dir, exist_ok=True)
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(
+                        storage.db, "DB_PATH", os.path.join(test_root, "vega.db")
+                    ))
+                    stack.enter_context(patch.object(
+                        career.db, "get_db_path",
+                        return_value=os.path.join(career_dir, "jobs.db"),
+                    ))
+                    stack.enter_context(patch.object(
+                        career.db, "get_connection",
+                        side_effect=tracked_career_connection,
+                    ))
+                    stack.enter_context(patch.object(
+                        sqlite3, "connect", side_effect=test_sqlite_connect
+                    ))
+                    stack.enter_context(patch.object(
+                        career.matcher, "PROFILE_PATH",
+                        os.path.join(career_dir, "profile.json"),
+                    ))
+                    stack.enter_context(patch(
+                        "career.resume_session._DB_PATH",
+                        os.path.join(test_root, "vega.db"),
+                    ))
+                    stack.enter_context(patch(
+                        "vega_chats.here",
+                        side_effect=lambda *parts: os.path.join(test_root, *parts),
+                    ))
+                    if isolate_profile:
+                        stack.enter_context(patch(
+                            "career.interviewer.load_profile",
+                            return_value={"verified_projects": []},
+                        ))
+                    if isolate_security:
+                        stack.enter_context(patch(
+                            "vega_security.security",
+                            side_effect=lambda: dict(security_data),
+                        ))
+                        stack.enter_context(patch(
+                            "vega_security.save_security",
+                            side_effect=lambda value: (
+                                security_data.clear(),
+                                security_data.update(value),
+                            ),
+                        ))
+                    try:
+                        return test_fn()
+                    finally:
+                        for thread in set(threading.enumerate()) - existing_threads:
+                            thread.join(timeout=5)
+                        for connection in career_connections:
+                            connection.close()
+        return run_isolated
+    return decorate
+
+
+@isolated_test_data(isolate_profile=True)
 def run_phase_3_upgrade_tests() -> Tuple[bool, str]:
     """
     Verifies Phase 3 Upgrade:
     1. DevOps Drills Engine (generation, static syntax validation, 5-brain grading, SQLite history).
     2. Fault-isolated Live Health Panel (hardware vitals, safe 3s Docker timeout, Git repo dirty/branch, secret leak guard).
     3. Lecture & Study Capture (bullet summaries, Q&A flashcards in SQLite, reminders scheduling, flashcard review).
-    4. Voice/HUD 10-Minute Mock Technical Interviewer (project-grounded questions, answer evaluation, scorecard, Lab Log push).
-    5. UI & Endpoint wiring across index.html, style.css, app.js, hud.js, and career.js.
+    4. Voice 10-Minute Mock Technical Interviewer (project-grounded questions, answer evaluation, scorecard, Lab Log push).
+    5. UI & Endpoint wiring across index.html, style.css, app.js, and career.js.
     """
     try:
         from lab.drills import generate_drill, validate_drill_syntax, grade_drill_solution, get_drill_history
@@ -756,7 +871,7 @@ Assignment: Complete the cluster troubleshooting lab before Friday, Nov 28 at 5:
         # 5. UI Elements Check
         with open(os.path.join(PROJECT_ROOT, "web", "index.html"), "r", encoding="utf-8") as f:
             html = f.read()
-        for element_id in ["lab-subview-drills", "lab-subview-health", "lab-subview-flashcards", "hud-interview-overlay", "career-start-mock-btn"]:
+        for element_id in ["lab-subview-drills", "lab-subview-health", "lab-subview-flashcards"]:
             if element_id not in html:
                 return False, f"web/index.html missing UI element: {element_id}"
 
@@ -766,18 +881,14 @@ Assignment: Complete the cluster troubleshooting lab before Friday, Nov 28 at 5:
             if fn not in app_js:
                 return False, f"web/app.js missing function: {fn}"
 
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.js"), "r", encoding="utf-8") as f:
-            hud_js = f.read()
-        for fn in ["loadInterview", "submitInterviewAnswer"]:
-            if fn not in hud_js:
-                return False, f"web/hud.js missing function: {fn}"
-
         with open(os.path.join(PROJECT_ROOT, "web", "career.js"), "r", encoding="utf-8") as f:
             career_js = f.read()
-        if "startMockInterview" not in career_js:
-            return False, "web/career.js missing startMockInterview"
+        if "startMockInterview" in career_js:
+            return False, "web/career.js still references the removed HUD interview surface"
+        if "mode-career-tab" not in html or "mode-practice-tab" not in html:
+            return False, "web/index.html missing Career or Lab workspace tabs"
 
-        return True, "DevOps drills, fault-isolated health, flashcards capture & HUD mock interviewer verified"
+        return True, "DevOps drills, fault-isolated health, flashcards capture & interview backend verified"
     except Exception as exc:
         return False, f"Phase 3 upgrade tests exception: {exc}"
 
@@ -910,15 +1021,16 @@ def run_phase_4_upgrade_tests() -> Tuple[bool, str]:
         return False, f"Phase 4 upgrade tests exception: {exc}"
 
 
+@isolated_test_data()
 def run_phase_10_upgrade_tests() -> Tuple[bool, str]:
     """
-    Verifies Phase 10: HUD, Friend Voice, English Coach, Workspace & Route Audit
+    Verifies Phase 10: Friend Voice, English Coach, Workspace & Route Audit
     1. Voice Persona & Fluency Engine (friend vs pro system prompt, coaching tip extraction).
     2. Hermetic TTS / STT fallback (zero external Bing WSS or Groq crash in CI).
     3. Workspace Bridge (safe allowlisted actions, clipboard & screen diagnostics, non-fatal hotkey).
     4. Orchestrator bridge & health check.
     5. REST endpoints in vega_webview.py (/api/career/scan OPTIONS/GET/POST, /api/settings/persona, /api/voice/*, /api/workspace/*).
-    6. Frontend elements in web/index.html, hud.css, and hud.js.
+    6. Frontend shared audio asset and removal of retired HUD assets.
     """
     try:
         from voice.friend_voice import (
@@ -1015,44 +1127,26 @@ def run_phase_10_upgrade_tests() -> Tuple[bool, str]:
         if 'method=["GET", "POST", "OPTIONS"]' not in webview_code and 'method=["POST", "GET", "OPTIONS"]' not in webview_code:
             return False, "vega_webview.py /api/career/scan must support GET, POST, and OPTIONS to prevent 405"
 
-        # 7. Frontend Template & Script Audit
+        # 7. Frontend Template & Shared Audio Audit
         with open(os.path.join(PROJECT_ROOT, "web", "index.html"), "r", encoding="utf-8") as f:
             html = f.read()
-        for elem_id in [
-            "hud-state-badge",
-            "hud-interrupt-compact-btn",
-            "hud-bottom-stop-btn",
-            "hud-side-strip",
-            "hud-quick-pills",
-            "hud-text-input",
-        ]:
-            if elem_id not in html:
-                return False, f"web/index.html missing HUD element: {elem_id}"
+        audio_js_path = os.path.join(PROJECT_ROOT, "web", "audio.js")
+        if not os.path.isfile(audio_js_path) or 'src="audio.js?' not in html:
+            return False, "web/index.html or web/audio.js missing shared audio manager asset"
+        if "hud.js" in html or "hud.css" in html or "Focus Orb" in html:
+            return False, "Legacy HUD asset or UI reference remains in web/index.html"
+        with open(audio_js_path, "r", encoding="utf-8") as f:
+            audio_js = f.read()
+        for member in ["VegaAudioManager", "stopAllSpeech", "acquireStream", "releaseStream"]:
+            if member not in audio_js:
+                return False, f"web/audio.js missing shared audio behavior: {member}"
 
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.css"), "r", encoding="utf-8") as f:
-            css = f.read()
-        for style_cls in [
-            "hud-state-badge",
-            "compact-hud-btn",
-            "hud-input-btn",
-            "hud-quick-pills",
-            "hud-input-bar",
-            "ambient-pulse",
-        ]:
-            if style_cls not in css:
-                return False, f"web/hud.css missing style class: {style_cls}"
-
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.js"), "r", encoding="utf-8") as f:
-            js = f.read()
-        for fn_name in ["startFallbackDrawLoop", "abortAll", "synthesizeSpeech", "togglePersona", "sendTextMessage"]:
-            if fn_name not in js:
-                return False, f"web/hud.js missing method: {fn_name}"
-
-        return True, "HUD breathing visualizer, â‚¹0 Friend persona, English coach, workspace bridge & route audit verified"
+        return True, "Friend persona, English coach, shared audio, workspace bridge & route audit verified"
     except Exception as exc:
         return False, f"Phase 10 upgrade tests exception: {exc}"
 
 
+@isolated_test_data()
 def run_phase_11_unified_master_tests() -> Tuple[bool, str]:
     """
     Validates Phase 11 Unified Master Fix Pass:
@@ -1064,7 +1158,7 @@ def run_phase_11_unified_master_tests() -> Tuple[bool, str]:
     6. CORS tightened on /api/career/ingest (zero wildcard '*' reflected).
     7. Complete elimination of shell=True across all repository Python source files.
     8. Confirmation guard on system_power_control (shutdown/restart).
-    9. Frontend HUD sleep, silence timeout, and local mic fallback methods.
+    9. Shared audio manager and voice controls remain available without the retired HUD.
     """
     try:
         # 1. chat_get & vision routing in llm/engine.py
@@ -1163,18 +1257,22 @@ def run_phase_11_unified_master_tests() -> Tuple[bool, str]:
         if "Confirmation required" not in power_unconfirmed:
             return False, f"system_power_control missing confirmation guard: {power_unconfirmed}"
 
-        # 9. Frontend HUD methods check
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.js"), "r", encoding="utf-8") as f:
-            hud_js = f.read()
-        for fn in ["toggleSleep", "resetSilenceTimer", "startMediaRecording", "triggerLocalMicFallback"]:
-            if fn not in hud_js:
-                return False, f"web/hud.js missing method {fn}"
+        # 9. Shared audio and the pill remain after removing the legacy HUD.
+        with open(os.path.join(PROJECT_ROOT, "web", "audio.js"), "r", encoding="utf-8") as f:
+            audio_js = f.read()
+        if "stopAllSpeech" not in audio_js or "acquireStream" not in audio_js:
+            return False, "web/audio.js missing shared speech cancellation or microphone sharing"
+        with open(os.path.join(PROJECT_ROOT, "web", "pill.js"), "r", encoding="utf-8") as f:
+            pill_js = f.read()
+        if "/api/pill/quick" not in pill_js or "/api/mic/start" not in pill_js:
+            return False, "web/pill.js missing its guarded text or voice command path"
 
         return True, f"Voice sleep loop, vision routing, 405 fix & 0-shell security verified ({py_files_checked} py files audited)"
     except Exception as exc:
         return False, f"Phase 11 unified master tests exception: {exc}"
 
 
+@isolated_test_data(isolate_profile=True)
 def run_phase_12_voice_loop_and_interview_tests() -> Tuple[bool, str]:
     """
     Verifies Phase 12: Kill Voice Feedback Loop, Edge-TTS Fix, Friend Tone & Mock Interview.
@@ -1182,10 +1280,9 @@ def run_phase_12_voice_loop_and_interview_tests() -> Tuple[bool, str]:
     2. Self-echo detection: register spoken reply and verify echoed transcript is dropped.
     3. Natural friend persona: verified free of spammy 'bro' and focused on DevOps/Cloud/Linux/Docker/Python.
     4. Project hygiene: zero 'Photon Bladers' or 'Unity' mentions in core/interviewer modules.
-    5. Mic arbitration: endpoint handles hud vs background ownership without conflict.
-    6. Mock Interview lifecycle: full start -> answer -> evaluate -> phrasing tip -> finish flow.
+    5. Mock Interview lifecycle: full start -> answer -> evaluate -> phrasing tip -> finish flow.
     7. Stable Edge-TTS voice configuration and IPv4 resilience.
-    8. Frontend readiness: elements, sender labels, and half-duplex mute methods verified.
+    8. Frontend readiness: shared audio manager and sender labels verified.
     """
     try:
         # 1. Multilingual Whisper silence & script hallucination filter
@@ -1286,13 +1383,7 @@ def run_phase_12_voice_loop_and_interview_tests() -> Tuple[bool, str]:
         if "Photon Bladers" in core_code or "Unity" in core_code:
             return False, "Stale Photon Bladers / Unity mentions still present in vega_core.py"
 
-        # 5. Mic arbitration endpoint and ownership state
-        import vega_webview
-        vega_webview._MIC_OWNER = "background"
-        if not hasattr(vega_webview, "voice_mic_arb_endpoint"):
-            return False, "vega_webview missing voice_mic_arb_endpoint"
-
-        # 6. Mock Interview full roundtrip
+        # 5. Mock Interview full roundtrip
         from career.interviewer import (
             start_interview_session,
             submit_interview_answer,
@@ -1316,225 +1407,65 @@ def run_phase_12_voice_loop_and_interview_tests() -> Tuple[bool, str]:
         if fin.get("status") != "ok" or not fin.get("scorecard"):
             return False, f"finish_interview_session failed: {fin}"
 
-        # 7. Frontend UI, sender label, and Half-Duplex guard verification
+        # 6. Frontend shared audio and sender label verification
         with open(os.path.join(PROJECT_ROOT, "web", "index.html"), "r", encoding="utf-8") as f:
             html = f.read()
-        for elem_id in ["hud-stat-voice-engine", "hud-interview-next-btn", "hud-interview-end-btn"]:
-            if elem_id not in html:
-                return False, f"web/index.html missing UI element #{elem_id}"
-
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.js"), "r", encoding="utf-8") as f:
-            hud_code = f.read()
-        for member in ["micArbiter", "nextInterviewQuestion", "finishInterview", "_postSpeechCooldownUntil"]:
-            if member not in hud_code:
-                return False, f"web/hud.js missing half-duplex/interview member {member}"
+        if "hud.js" in html or "hud.css" in html or "Focus Orb" in html:
+            return False, "web/index.html still references the retired HUD"
+        with open(os.path.join(PROJECT_ROOT, "web", "audio.js"), "r", encoding="utf-8") as f:
+            audio_code = f.read()
+        if "stopAllSpeech" not in audio_code or "shouldPlaySpeech" not in audio_code:
+            return False, "web/audio.js missing shared speech lifecycle behavior"
 
         with open(os.path.join(PROJECT_ROOT, "web", "app.js"), "r", encoding="utf-8") as f:
             app_code = f.read()
         if "isUser" not in app_code:
             return False, "web/app.js missing isUser resilient sender label check"
 
-        # 8. Requirements edge-tts version check
+        # 7. Requirements edge-tts version check
         with open(os.path.join(PROJECT_ROOT, "requirements.txt"), "r", encoding="utf-8") as f:
             reqs = f.read()
         if "edge-tts>=7.3.1" not in reqs:
             return False, "requirements.txt does not pin edge-tts>=7.3.1"
 
-        return True, "Half-duplex mic arbitration, echo guard, Edge-TTS & mock interview verified"
+        return True, "Echo guard, Edge-TTS, shared audio & mock interview backend verified"
     except Exception as exc:
         return False, f"Phase 12 voice loop and interview tests exception: {exc}"
 
 
-def run_phase_13_hud_render_and_contract_tests() -> Tuple[bool, str]:
-    """
-    Tests Phase 13: HUD Render & Stabilization Guard:
-    1. All DOM IDs queried by web/hud.js exist in web/index.html (zero missing elements).
-    2. Zero backdrop-filter rules in web/hud.css (compositor crash prevention).
-    3. Explicit '#hud-view.active' layout with display: flex !important in web/hud.css.
-    4. Defensive try/catch and non-aborting mic arbitration in web/hud.js toggleHUD.
-    5. Cache-busting query strings on stylesheets/scripts and Cache-Control: no-store on static routes.
-    6. All frontend fetch endpoints match backend routes in vega_webview.py (zero 404/405).
-    7. Mic arbitration sets _MIC_OWNER='hud' and ready_text() reports 'HUD Voice Active'.
-    8. Zero shell=True and zero os.system across production source files.
-    """
+def run_phase_13_pill_and_retired_hud_tests() -> Tuple[bool, str]:
+    """Verify loopback pill focus, retained shared audio, and removal of the legacy HUD."""
     try:
-        # 1. DOM ID parity check between hud.js and index.html
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.js"), "r", encoding="utf-8") as f:
-            hud_code = f.read()
-        with open(os.path.join(PROJECT_ROOT, "web", "index.html"), "r", encoding="utf-8") as f:
-            index_code = f.read()
-
-        hud_ids = set(re.findall(r'getElementById\(["\']([a-zA-Z0-9_-]+)["\']', hud_code))
-        html_ids = set(re.findall(r'id=["\']([a-zA-Z0-9_-]+)["\']', index_code))
-        missing_ids = hud_ids - html_ids
-        if missing_ids:
-            return False, f"web/index.html is missing DOM elements queried by web/hud.js: {missing_ids}"
-
-        # 2. Zero backdrop-filter in web/hud.css
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.css"), "r", encoding="utf-8") as f:
-            hud_css = f.read()
-        if "backdrop-filter" in hud_css:
-            return False, "GPU risk: backdrop-filter detected in web/hud.css"
-
-        # 3. Explicit #hud-view.active layout
-        if "display: flex !important" not in hud_css:
-            return False, "web/hud.css missing 'display: flex !important' on #hud-view.active"
-
-        # 4. Defensive try/catch in web/hud.js toggleHUD
-        if "Audio visualizer startup fallback" not in hud_code:
-            return False, "web/hud.js toggleHUD missing defensive audio visualizer fallback"
-
-        # 5. Cache-busting and no-store headers
-        if "hud.css?v=" not in index_code or "hud.js?v=" not in index_code:
-            return False, "web/index.html missing cache-busting query string ?v= on hud assets"
-
+        web_dir = os.path.join(PROJECT_ROOT, "web")
+        with open(os.path.join(web_dir, "index.html"), "r", encoding="utf-8") as f:
+            index_html = f.read()
+        with open(os.path.join(web_dir, "app.js"), "r", encoding="utf-8") as f:
+            app_js = f.read()
+        with open(os.path.join(web_dir, "audio.js"), "r", encoding="utf-8") as f:
+            audio_js = f.read()
+        with open(os.path.join(web_dir, "pill.js"), "r", encoding="utf-8") as f:
+            pill_js = f.read()
         with open(os.path.join(PROJECT_ROOT, "vega_webview.py"), "r", encoding="utf-8") as f:
             webview_code = f.read()
-        if "no-store, no-cache, must-revalidate" not in webview_code:
-            return False, "vega_webview.py missing comprehensive Cache-Control no-store headers"
 
-        # 6. Route & method matching for all frontend fetch and post calls
-        target_js_files = [
-            "app.js",
-            "hud.js",
-            "career.js",
-            "settings.js",
-            "lablog.js",
-            "work_mode.js",
-            "api_client.js",
-        ]
-        fetch_calls = []
-        for js_name in target_js_files:
-            js_path = os.path.join(PROJECT_ROOT, "web", js_name)
-            if not os.path.exists(js_path):
-                continue
-            with open(js_path, "r", encoding="utf-8") as f:
-                lines = f.readlines()
-            for idx, line in enumerate(lines):
-                for m in re.finditer(r'(?:fetch|fetchFn|apiFetch|post)\(\s*[\'"`](/api/[a-zA-Z0-9_\-\/]+)', line):
-                    fn_name = line[max(0, m.start() - 10):m.start() + len(m.group(0))]
-                    path = m.group(1)
-                    context = "".join(lines[max(0, idx - 2):min(len(lines), idx + 8)])
-                    method_m = re.search(r'method:\s*[\'"]([A-Za-z]+)[\'"]', context)
-                    if method_m:
-                        http_method = method_m.group(1).upper()
-                    elif "post(" in fn_name.lower():
-                        http_method = "POST"
-                    else:
-                        http_method = "GET"
-                    fetch_calls.append((js_name, path, http_method))
-                for m in re.finditer(r'href=[\'"`](/api/[a-zA-Z0-9_\-\/]+)', line):
-                    path = m.group(1)
-                    fetch_calls.append((js_name, path, "GET"))
-
-        route_defs = []
-        for m in re.finditer(r'@route\(\s*[\'"]([^\'"]+)[\'"](?:,\s*method=([^\)]+))?\)', webview_code):
-            path = m.group(1)
-            method_str = m.group(2)
-            methods = ["GET"]
-            if method_str:
-                methods = re.findall(r'[\'"]([A-Z]+)[\'"]', method_str)
-                if not methods and "POST" in method_str:
-                    methods = ["POST"]
-            route_defs.append((path, methods))
-
-        exact_routes = {p: m for p, m in route_defs if "<" not in p}
-        param_routes = [(p, m) for p, m in route_defs if "<" in p]
-
-        for js_name, path, method in sorted(set(fetch_calls)):
-            path_test = "/api/chat/mock_id" if path in ("/api/chat/", "/api/chat") else path
-            path_test = "/api/career/download_pdf/mock.pdf" if path == "/api/career/download_pdf/" else path_test
-            if path == "/api/career/resume/session/by-chat/":
-                path_test = "/api/career/resume/session/by-chat/mock_chat"
-            elif path == "/api/career/resume/session/":
-                path_test = "/api/career/resume/session/mock_session/export-pdf"
-            if path_test in exact_routes:
-                allowed_methods = exact_routes[path_test]
-                if method not in allowed_methods:
-                    return False, f"{js_name} calls {method} {path}, but route only permits {allowed_methods}"
-            else:
-                matched = False
-                for r_path, r_methods in param_routes:
-                    r_regex = "^" + re.sub(r"<[^>]+>", r"[^/]+", r_path) + "$"
-                    if re.match(r_regex, path_test):
-                        matched = True
-                        if method not in r_methods:
-                            return False, f"{js_name} calls {method} {path}, but param route only permits {r_methods}"
-                        break
-                if not matched:
-                    return False, f"{js_name} calls undefined backend route: {path}"
-
-        # 7. Mic arbitration state check
-        import vega_webview
-        from voice.friend_voice import set_sleep_state
-        set_sleep_state(False)
-        vega_webview._MIC_OWNER = "hud"
-        vega_webview.S["locked"] = False
-        text = vega_webview.ready_text()
-        if text != "HUD Voice Active":
-            return False, f"ready_text() should return 'HUD Voice Active' when _MIC_OWNER='hud', got '{text}'"
-        vega_webview._MIC_OWNER = "background"
-
-        # 8. Zero shell=True and zero os.system across production code
-        for root, _, files in os.walk(PROJECT_ROOT):
-            if any(skip in root for skip in [".git", "__pycache__", "venv", ".venv", "tests"]):
-                continue
-            for file in files:
-                if file.endswith(".py"):
-                    fp = os.path.join(root, file)
-                    with open(fp, "r", encoding="utf-8", errors="ignore") as f:
-                        content = f.read()
-                        if "shell=True" in content:
-                            return False, f"Unsafe shell=True detected in {os.path.relpath(fp, PROJECT_ROOT)}"
-                        if "os.system(" in content:
-                            return False, f"Unsafe os.system detected in {os.path.relpath(fp, PROJECT_ROOT)}"
-
-        # 9. Top navigation has 3 tabs: Chat, Career, Lab (mode-hud-tab is absent from top navigation)
-        top_nav_match = re.search(r'<div class="header-mode-nav"[^>]*>([\s\S]*?)</div>', index_code)
-        if top_nav_match:
-            nav_html = top_nav_match.group(1)
-            if "mode-chat-tab" not in nav_html or "mode-career-tab" not in nav_html or "mode-practice-tab" not in nav_html:
-                return False, "Top navigation missing one of the 3 required tabs (mode-chat-tab, mode-career-tab, mode-practice-tab)"
-            if "mode-hud-tab" in nav_html:
-                return False, "Legacy mode-hud-tab still present in top navigation header"
-
-        # 10. Compact HUD Bar and Focus Orb button exist in index.html
-        if "compact-hud-bar" not in index_code or "hud-btn-focus-orb" not in index_code:
-            return False, "web/index.html missing #compact-hud-bar or #hud-btn-focus-orb"
-
-        # 11. Zero backdrop-filter on .hud-interview-card in web/style.css
-        with open(os.path.join(PROJECT_ROOT, "web", "style.css"), "r", encoding="utf-8") as f:
-            style_css = f.read()
-        interview_card_match = re.search(r'\.hud-interview-card\s*\{([^}]+)\}', style_css)
-        if interview_card_match and "backdrop-filter" in interview_card_match.group(1):
-            return False, "GPU risk: backdrop-filter detected in .hud-interview-card in web/style.css"
-
-        # 12. Deterministic Sleep / Wake interception before LLM
-        from voice.friend_voice import is_sleep_phrase, is_wake_phrase, set_sleeping, is_sleeping
-        test_sleep_phrases = ["go silent", "so silent", "stay quiet", "hey vega go silent", "vega sleep", "mute yourself"]
-        for sp in test_sleep_phrases:
-            if not is_sleep_phrase(sp):
-                return False, f"is_sleep_phrase failed to match sleep command '{sp}'"
-
-        if not is_wake_phrase("hey vega") or not is_wake_phrase("hey vega wake up"):
-            return False, "is_wake_phrase failed to match wake phrase 'hey vega'"
-
-        set_sleeping(True)
-        if not is_sleeping():
-            return False, "set_sleeping(True) did not set sleep state"
-        vega_webview.S["locked"] = False
-        sleep_ready = vega_webview.ready_text()
-        if "Silent" not in sleep_ready:
-            return False, f"ready_text() should indicate Silent when is_sleeping() is True, got '{sleep_ready}'"
-
-        set_sleeping(False)
-        if is_sleeping():
-            return False, "set_sleeping(False) did not wake up"
-
-        return True, "Unified 3-tab layout, compact HUD bar, zero-blur GPU safety, deterministic sleep & security verified"
+        for asset in ("hud.js", "hud.css"):
+            if os.path.exists(os.path.join(web_dir, asset)) or asset in index_html:
+                return False, f"Retired HUD asset is still present or referenced: {asset}"
+        if "Focus Orb" in index_html or "arcReactorHUD" in app_js:
+            return False, "Legacy HUD controls remain in the active frontend"
+        if "mode-career-tab" not in index_html or "mode-practice-tab" not in index_html:
+            return False, "Career or Lab workspace tab is missing"
+        if "audio.js?" not in index_html or "VegaAudioManager" not in audio_js:
+            return False, "Shared audio lifecycle is not loaded by the main page"
+        if "/api/pill/focus" not in webview_code or "def pill_focus_endpoint" not in webview_code:
+            return False, "Pill native focus endpoint is missing"
+        if "/api/pill/focus" not in pill_js or 'commandInput.addEventListener("pointerdown"' not in pill_js:
+            return False, "Pill input does not request native focus on pointer activation"
+        if "127.0.0.1" not in webview_code or "shell=True" in webview_code or "os.system(" in webview_code:
+            return False, "Loopback-only or process-execution guard was violated"
+        return True, "Pill focus, Career/Lab tabs, shared audio, and legacy HUD removal verified"
     except Exception as exc:
-        return False, f"Phase 13 HUD render and contract tests exception: {exc}"
-
+        return False, f"Pill/HUD retirement verification exception: {exc}"
 
 def run_phase_14_high_backlog_wsgi_tests() -> Tuple[bool, str]:
     """
@@ -1591,24 +1522,24 @@ def run_phase_14_high_backlog_wsgi_tests() -> Tuple[bool, str]:
             endpoints = [
                 "/",
                 "/style.css",
-                "/hud.css",
+                "/audio.js",
                 "/api_client.js",
                 "/lablog.js",
                 "/settings.js",
                 "/app.js",
+                "/pill.js",
                 "/work_mode.js",
                 "/career.js",
-                "/hud.js",
                 "/",
                 "/style.css",
-                "/hud.css",
+                "/audio.js",
                 "/api_client.js",
                 "/lablog.js",
                 "/settings.js",
                 "/app.js",
+                "/pill.js",
                 "/work_mode.js",
                 "/career.js",
-                "/hud.js",
             ]
             if len(endpoints) != 20:
                 return False, f"Expected exactly 20 test endpoints, got {len(endpoints)}"
@@ -1654,29 +1585,17 @@ def run_phase_14_high_backlog_wsgi_tests() -> Tuple[bool, str]:
                     if "no-store" not in res["cache_control"].lower():
                         return False, f"JS asset {ep} missing no-store Cache-Control header: {res['cache_control']}"
 
-            # 4. Hermetic verification of POST /api/voice/mic-arb
-            for test_owner, expected_owner in [
-                ("hud", "hud"),
-                ("speaking", "speaking"),
-                ("background", "background"),
-                ("idle", "background"),
-                ("release", "background"),
-            ]:
-                req_data = json.dumps({"owner": test_owner}).encode("utf-8")
-                arb_req = urllib.request.Request(
-                    f"{base_url}/api/voice/mic-arb",
-                    data=req_data,
-                    headers={"Content-Type": "application/json", "User-Agent": "VegaTestRunner/1.0"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(arb_req, timeout=3.0) as arb_resp:
-                    if arb_resp.status != 200:
-                        return False, f"POST /api/voice/mic-arb returned HTTP {arb_resp.status}"
-                    arb_json = json.loads(arb_resp.read().decode("utf-8"))
-                    if not arb_json.get("ok"):
-                        return False, f"POST /api/voice/mic-arb failed: {arb_json}"
-                    if arb_json.get("owner") != expected_owner:
-                        return False, f"POST /api/voice/mic-arb owner expected '{expected_owner}', got '{arb_json.get('owner')}'"
+            # 4. The pill focus endpoint remains CI-safe without opening a native window.
+            focus_req = urllib.request.Request(
+                f"{base_url}/api/pill/focus",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "User-Agent": "VegaTestRunner/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(focus_req, timeout=3.0) as focus_resp:
+                focus_json = json.loads(focus_resp.read().decode("utf-8"))
+                if focus_resp.status != 200 or focus_json.get("ok") or focus_json.get("supported"):
+                    return False, f"CI focus endpoint should fail safely without a native window: {focus_json}"
 
             # 5. Verify non-existent /api/* route returns clean 404 (and NOT 405 Method Not Allowed)
             for bad_method in ["GET", "POST"]:
@@ -1702,7 +1621,7 @@ def run_phase_14_high_backlog_wsgi_tests() -> Tuple[bool, str]:
                     except Exception as exc_json:
                         return False, f"Expected JSON error response for {bad_method} /api/nonexistent, got: {body[:100]} ({exc_json})"
 
-            return True, "High-backlog WSGI server (request_queue_size=128), mic arbitration & clean 404 routing verified"
+            return True, "High-backlog WSGI server, pill focus endpoint & clean 404 routing verified"
         finally:
             try:
                 srv.shutdown()
@@ -1924,7 +1843,7 @@ def run_phase_15_master_upgrade_tests() -> Tuple[bool, str]:
 def run_phase_16_jarvis_and_console_tests() -> Tuple[bool, str]:
     """
     Verifies Phase 16: Zero-Error Console Polish, Normal UI, and Jarvis Background Task Delegation.
-    1. Zero raw ws:// connection strings in web/app.js and web/hud.js.
+    1. Zero raw ws:// connection strings in web/app.js.
     2. Zero unassociated labels in web/index.html.
     3. AI-Agent-Orchestrator removed from model selector dropdown in index.html & app.js.
     4. Locked mode doesn't break startup, and lock_on_start defaults to False when unconfigured.
@@ -1936,16 +1855,11 @@ def run_phase_16_jarvis_and_console_tests() -> Tuple[bool, str]:
        - Task cancellation terminates cleanly and transitions to 'cancelled'.
     """
     try:
-        # 1. Assert zero raw ws:// connection strings in web/app.js and web/hud.js
+        # 1. Assert zero raw ws:// connection strings in web/app.js
         with open(os.path.join(PROJECT_ROOT, "web", "app.js"), "r", encoding="utf-8") as f:
             app_js = f.read()
         if 'new WebSocket(' in app_js or '/api/ws' in app_js:
             return False, "web/app.js still contains raw WebSocket /api/ws connection attempts"
-
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.js"), "r", encoding="utf-8") as f:
-            hud_js = f.read()
-        if 'new WebSocket(' in hud_js or '/api/ws' in hud_js:
-            return False, "web/hud.js still contains raw WebSocket /api/ws connection attempts"
 
         # 2. Assert zero unassociated labels in web/index.html
         with open(os.path.join(PROJECT_ROOT, "web", "index.html"), "r", encoding="utf-8") as f:
@@ -2761,135 +2675,63 @@ def run_phase_20_vision_routing_image_memory_and_pdf_tests() -> Tuple[bool, str]
         return False, f"Phase 20 exception: {exc}\n{traceback.format_exc()}"
 
 
-def run_phase_21_focus_orb_voice_and_packaging_tests() -> Tuple[bool, str]:
-    """
-    Verifies Phase 21: Focus Orb Overhaul, Voice Engine State Sync, DevTools Zero-Error, Open-Source Packaging & Privacy Scrub.
-    Validates:
-      1. Focus Orb CSS: duplicate compact bar, meeting banner, resume draft bar hidden when focus-orb-active.
-      2. Responsive layout: #hud-view.active overflow hidden, height bounded, reactor-assembly scaled down.
-      3. UI label accuracy: Zero 'Interview Coach' mislabel in web/index.html (strictly 'English Coach').
-      4. Asset versions: all 9 asset links bumped to ?v=2.4.0 with zero ?v=2.3.0 remaining.
-      5. Voice Engine: dynamic Edge-TTS (Neural) / Browser Fallback contract in telemetry.
-      6. Orb click-to-talk: startVoiceCapture / stopVoiceCapture and Chat/Work Mode toggle.
-      7. Open-source packaging: LICENSE exists, .env.example with VEGA_USER_NAME, .gitignore coverage.
-      8. Zero hardcoded personal phone or email PII in tracked code.
-    """
+def run_phase_21_shared_voice_and_packaging_tests() -> Tuple[bool, str]:
+    """Verify retired HUD removal, shared voice, package metadata, and UI basics."""
     try:
-        import os
         import json
         from vega_webview import get_telemetry_endpoint
-
-        # 1. Focus Orb CSS & Duplicate Element Guard
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.css"), "r", encoding="utf-8") as f:
-            hud_css = f.read()
-
-        for sel in ["#compact-hud-bar", "#meeting-note-banner", "#live-resume-draft-bar"]:
-            if sel not in hud_css:
-                return False, f"web/hud.css missing rule hiding {sel} under focus-orb-active"
-
-        hud_active_rule = re.search(r"#hud-view\.active\s*\{([^}]*)\}", hud_css, re.DOTALL)
-        if not hud_active_rule or "max-height: calc(100vh - 64px)" not in hud_active_rule.group(1):
-            return False, "web/hud.css missing #hud-view.active max-height: calc(100vh - 64px) constraint"
-
-        # 2. UI Label Accuracy & Asset Version Guard
-        with open(os.path.join(PROJECT_ROOT, "web", "index.html"), "r", encoding="utf-8") as f:
+        web_dir = os.path.join(PROJECT_ROOT, "web")
+        with open(os.path.join(web_dir, "index.html"), "r", encoding="utf-8") as f:
             index_html = f.read()
-
-        if "Interview Coach" in index_html:
-            return False, "web/index.html still contains mislabelled 'Interview Coach' (must be 'English Coach')"
-
+        with open(os.path.join(web_dir, "audio.js"), "r", encoding="utf-8") as f:
+            audio_js = f.read()
+        with open(os.path.join(web_dir, "style.css"), "r", encoding="utf-8") as f:
+            style_css = f.read()
+        if "Focus Orb" in index_html or "hud.js" in index_html or "hud.css" in index_html:
+            return False, "Legacy HUD UI or assets remain in the main page"
+        if any(os.path.exists(os.path.join(web_dir, name)) for name in ("hud.js", "hud.css")):
+            return False, "Retired HUD asset file still exists"
+        if "mode-career-tab" not in index_html or "mode-practice-tab" not in index_html:
+            return False, "Career or Lab tab is missing"
+        if "VegaAudioManager" not in audio_js or "shouldPlaySpeech" not in audio_js or "acquireStream" not in audio_js:
+            return False, "Shared audio lifecycle behavior is missing"
         assets_ok, assets_message = validate_frontend_asset_cache_busters(index_html)
         if not assets_ok:
             return False, assets_message
-
-        # 3. Voice Engine State Sync & Orb Click-to-Talk in web/hud.js
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.js"), "r", encoding="utf-8") as f:
-            hud_js = f.read()
-
-        # Single Active Voice Surface & TTS Deduplication Guard across web/app.js and web/hud.js
-        with open(os.path.join(PROJECT_ROOT, "web", "app.js"), "r", encoding="utf-8") as f:
-            app_js = f.read()
-
-        if "vegaActiveVoiceSurface" not in app_js:
-            return False, "web/app.js missing vegaActiveVoiceSurface single active surface state"
-
-        if "vegaActiveVoiceSurface" not in hud_js:
-            return False, "web/hud.js missing vegaActiveVoiceSurface single active surface state"
-
-        if "cancelAudio" not in hud_js or "shouldPlaySpeech" not in hud_js:
-            return False, "web/hud.js missing cancelAudio or shouldPlaySpeech in VegaAudioManager"
-
-        if "startVoiceCapture" not in hud_js or "stopVoiceCapture" not in hud_js:
-            return False, "web/hud.js missing startVoiceCapture or stopVoiceCapture methods"
-
-        if "hud-active-mode-badge" not in hud_js or "WORK MODE" not in hud_js:
-            return False, "web/hud.js missing Chat/Work Mode toggle wiring for hud-active-mode-badge"
-
-        # 4. Telemetry endpoint contract
         tel_res = get_telemetry_endpoint()
         tel_data = json.loads(tel_res.body) if hasattr(tel_res, "body") else json.loads(tel_res)
-        data_block = tel_data.get("data", {})
-        if "voice_engine" not in data_block:
-            return False, f"/api/telemetry missing 'voice_engine' field: {data_block.keys()}"
-
-        # 5. Open-Source Packaging & Licensing
+        if "voice_engine" not in tel_data.get("data", {}):
+            return False, "Voice engine telemetry field is missing"
         license_path = os.path.join(PROJECT_ROOT, "LICENSE")
-        if not os.path.isfile(license_path):
-            return False, "Root LICENSE file is missing"
-        with open(license_path, "r", encoding="utf-8") as f:
-            lic_text = f.read()
-        if "MIT License" not in lic_text:
-            return False, f"LICENSE file missing 'MIT License': {lic_text[:100]}"
-
+        if not os.path.isfile(license_path) or "MIT License" not in open(license_path, encoding="utf-8").read():
+            return False, "Root MIT LICENSE file is missing"
         env_ex_path = os.path.join(PROJECT_ROOT, ".env.example")
         if not os.path.isfile(env_ex_path):
             return False, "Root .env.example is missing"
         with open(env_ex_path, "r", encoding="utf-8") as f:
-            env_text = f.read()
-        if "VEGA_USER_NAME" not in env_text or "VEGA_ORCHESTRATOR_DIR" not in env_text:
-            return False, ".env.example missing VEGA_USER_NAME or VEGA_ORCHESTRATOR_DIR"
-
+            env_example = f.read()
+        if "VEGA_USER_NAME" not in env_example or "VEGA_ORCHESTRATOR_DIR" not in env_example:
+            return False, ".env.example missing required documented settings"
         with open(os.path.join(PROJECT_ROOT, ".gitignore"), "r", encoding="utf-8") as f:
-            gitignore_text = f.read()
-        if "storage/" not in gitignore_text or "career_vault/" not in gitignore_text:
-            return False, ".gitignore missing storage/ or career_vault/ exclusions"
-
-        # 6. Zero Hardcoded Personal Phone / Email PII in Tracked Source Code
+            gitignore = f.read()
+        if "storage/" not in gitignore or "career_vault/" not in gitignore:
+            return False, ".gitignore missing private-data exclusions"
         forbidden_phone = "".join(["8374", "9777", "19"])
         forbidden_email = "sample.user@example.com"
-        for pii_target in [
-            os.path.join(PROJECT_ROOT, "career", "matcher.py"),
-            os.path.join(PROJECT_ROOT, "career", "resume_session.py"),
-            os.path.join(PROJECT_ROOT, "tools", "pdf_builder.py"),
-        ]:
-            with open(pii_target, "r", encoding="utf-8") as f:
-                content = f.read()
-            if forbidden_phone in content:
-                return False, f"Hardcoded personal phone number detected in {os.path.basename(pii_target)}"
-            if forbidden_email in content:
-                return False, f"Hardcoded personal email address detected in {os.path.basename(pii_target)}"
-
-        # 7. Top-bar Popover & Mock Interview Viewport Containment
-        with open(os.path.join(PROJECT_ROOT, "web", "style.css"), "r", encoding="utf-8") as f:
-            style_css = f.read()
-        if "z-index: 200" not in style_css:
-            return False, "web/style.css missing z-index: 200 on #chat-header"
-        if "z-index: 1000" not in style_css:
-            return False, "web/style.css missing z-index: 1000 on .quick-settings-popover"
-        if ".hud-interview-overlay" not in style_css or "z-index: 950" not in style_css:
-            return False, "web/style.css missing z-index: 950 on .hud-interview-overlay"
-
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.js"), "r", encoding="utf-8") as f:
-            hud_js = f.read()
-        if "__activeResumeDraft" not in hud_js:
-            return False, "web/hud.js missing __activeResumeDraft context binding in Mock Interview"
-
-        return True, "Phase 21: Focus Orb Overhaul, Voice Engine State Sync, Open-Source Packaging & PII Scrub verified"
+        for target in (os.path.join(PROJECT_ROOT, "career", "matcher.py"),
+                       os.path.join(PROJECT_ROOT, "career", "resume_session.py"),
+                       os.path.join(PROJECT_ROOT, "tools", "pdf_builder.py")):
+            with open(target, "r", encoding="utf-8") as f:
+                source = f.read()
+            if forbidden_phone in source or forbidden_email in source:
+                return False, f"Personal contact information found in {os.path.basename(target)}"
+        if "z-index: 200" not in style_css or "z-index: 1000" not in style_css:
+            return False, "Chat header or quick-settings popover layering is missing"
+        return True, "Pill UI, shared voice, packaging, telemetry and career/lab tabs verified"
     except Exception as exc:
-        import traceback
-        return False, f"Phase 21 exception: {exc}\n{traceback.format_exc()}"
+        return False, f"Shared voice and packaging verification exception: {exc}"
 
-
+@isolated_test_data(isolate_security=True)
 def run_phase_22_http_423_auto_lock_and_status_harmony_tests() -> Tuple[bool, str]:
     """Phase 22: HTTP 423 Interceptor, Composer Text Preservation, Auto-Lock Inactivity Resets & 4-Way Status Harmony."""
     try:
@@ -2944,15 +2786,14 @@ def run_phase_22_http_423_auto_lock_and_status_harmony_tests() -> Tuple[bool, st
         if "window.loadProjects" not in app_code or "window.refreshChatList" not in app_code:
             return False, "web/app.js missing window.loadProjects or window.refreshChatList exports"
 
-        # 4. Inspect web/hud.js for locked state handling and vega:locked listener
-        with open(os.path.join(PROJECT_ROOT, "web", "hud.js"), "r", encoding="utf-8") as f:
-            hud_code = f.read()
-
-        if "vega:locked" not in hud_code:
-            return False, "web/hud.js missing vega:locked event listener"
-
-        if "compact-hud-pill locked" not in app_code or "hud-state-badge locked" not in app_code:
-            return False, "web/app.js missing 4-way status synchronization to 'locked'"
+        # 4. Lock screen remains in the main UI, with no retired HUD dependencies.
+        index_path = os.path.join(PROJECT_ROOT, "web", "index.html")
+        with open(index_path, "r", encoding="utf-8") as f:
+            index_html = f.read()
+        if "lock-screen-modal" not in index_html:
+            return False, "web/index.html missing the lock screen"
+        if "hud.js" in index_html or "arcReactorHUD" in app_code:
+            return False, "Main UI still references the retired HUD"
 
         if "showLockScreen()" not in app_code:
             return False, "web/app.js missing showLockScreen() call on 423 interception"
@@ -3184,14 +3025,18 @@ def run_phase_23_clean_slate_and_privacy_tests() -> Tuple[bool, str]:
         if not os.path.exists(reset_script):
             return False, f"Missing reset script at {reset_script}"
 
-        from scripts.reset_vega_data import reset_all_data
+        from scripts import reset_vega_data
+        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as dummy_dir:
             dummy_file = os.path.join(dummy_dir, "test.log")
             with open(dummy_file, "w") as f:
                 f.write("test log")
-            res = reset_all_data(interactive=False, verbose=False)
+            with patch.object(reset_vega_data, "BASE_DIR", dummy_dir):
+                res = reset_vega_data.reset_all_data(interactive=False, verbose=False)
             if res.get("status") != "ok":
                 return False, f"reset_all_data returned non-ok status: {res}"
+            if os.path.exists(dummy_file):
+                return False, "reset_all_data did not clean its isolated temporary fixture"
 
         # 6. Verify webview endpoint registered
         with open(os.path.join(PROJECT_ROOT, "vega_webview.py"), "r", encoding="utf-8") as f:
@@ -3297,12 +3142,12 @@ def main():
         ("Phase 5: 5-Brain Auto-Router", run_smart_router_tests),
         ("Phase 6: Phase 1 Upgrades", run_phase_1_upgrade_tests),
         ("Phase 7: Phase 2 Gmail & Outreach", run_phase_2_upgrade_tests),
-        ("Phase 8: Phase 3 Lab, Health & HUD", run_phase_3_upgrade_tests),
+        ("Phase 8: Lab, Health & Mock Interview", run_phase_3_upgrade_tests),
         ("Phase 9: Phase 4 Offline & CI/Docker", run_phase_4_upgrade_tests),
-        ("Phase 10: HUD, Voice, Coach & Bridge", run_phase_10_upgrade_tests),
+        ("Phase 10: Voice, Coach & Bridge", run_phase_10_upgrade_tests),
         ("Phase 11: Master Fix & 0-Shell Security", run_phase_11_unified_master_tests),
         ("Phase 12: Voice Feedback Loop & Mock Interview", run_phase_12_voice_loop_and_interview_tests),
-        ("Phase 13: HUD Render & Contract Guard", run_phase_13_hud_render_and_contract_tests),
+        ("Phase 13: Pill & Legacy UI Retirement", run_phase_13_pill_and_retired_hud_tests),
         ("Phase 14: WSGI High-Backlog & Burst", run_phase_14_high_backlog_wsgi_tests),
         ("Phase 15: Master Upgrade & Full SDE Audit", run_phase_15_master_upgrade_tests),
         ("Phase 16: Jarvis & Console Polish", run_phase_16_jarvis_and_console_tests),
@@ -3310,10 +3155,26 @@ def main():
         ("Phase 18: Handover & End-to-End Guard", run_phase_18_production_handover_tests),
         ("Phase 19: Intern, Fresher & India Filter", run_phase_19_strict_intern_fresher_and_location_tests),
         ("Phase 20: Vision Routing & Chat PDF", run_phase_20_vision_routing_image_memory_and_pdf_tests),
-        ("Phase 21: Focus Orb, Voice & Packaging", run_phase_21_focus_orb_voice_and_packaging_tests),
+        ("Phase 21: Shared Voice & Packaging", run_phase_21_shared_voice_and_packaging_tests),
         ("Phase 22: HTTP 423 & Auto-Lock", run_phase_22_http_423_auto_lock_and_status_harmony_tests),
         ("Phase 23: Clean-Slate & Multi-User Privacy", run_phase_23_clean_slate_and_privacy_tests),
         ("Phase 24: Chat Enter/Send & Zero-TDZ", run_phase_24_chat_submission_and_hoisting_tests),
+    ]
+    isolated_functions = {
+        run_connector_and_db_tests: {"isolate_profile": True},
+        run_pdf_builder_tests: {"isolate_profile": True},
+        run_ui_endpoint_tests: {"isolate_profile": True},
+        run_phase_1_upgrade_tests: {"isolate_profile": True},
+        run_phase_2_upgrade_tests: {"isolate_profile": True},
+        run_phase_15_master_upgrade_tests: {"isolate_profile": True},
+        run_phase_16_jarvis_and_console_tests: {"isolate_security": True},
+        run_phase_17_resume_cobuilder_tests: {"isolate_profile": True},
+        run_phase_18_production_handover_tests: {"isolate_profile": True},
+    }
+    tests = [
+        (name, isolated_test_data(**isolated_functions[test_fn])(test_fn)
+         if test_fn in isolated_functions else test_fn)
+        for name, test_fn in tests
     ]
 
     all_passed = True

@@ -23,6 +23,15 @@ ALLOWED_WORKSPACES = {
     os.path.dirname(os.path.abspath(".")).lower(),
     os.environ.get("VEGA_WORKSPACE_ROOT", os.path.dirname(os.path.abspath("."))).lower(),
 }
+_vega_ide_dir = os.environ.get("VEGA_IDE_DIR", "").strip()
+if _vega_ide_dir and os.path.isdir(_vega_ide_dir):
+    ALLOWED_WORKSPACES.add(os.path.abspath(_vega_ide_dir).lower())
+else:
+    _sibling_ide = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "Vega-IDE-Build")
+    )
+    if os.path.isdir(_sibling_ide):
+        ALLOWED_WORKSPACES.add(_sibling_ide.lower())
 if os.environ.get("VEGA_ORCHESTRATOR_DIR"):
     ALLOWED_WORKSPACES.add(os.environ["VEGA_ORCHESTRATOR_DIR"].lower())
 
@@ -199,11 +208,30 @@ def execute_workspace_action(action: str, params: Optional[Dict[str, Any]] = Non
             return {"ok": False, "error": f"Security restriction: Path '{abs_target}' is outside authorized workspaces."}
 
         try:
-            cmd = ["code", abs_target]
+            import vega_ide
+            exe = vega_ide.discover_ide("vscode") or "code"
+            line = p.get("line")
+            cmd = [exe, "--goto", f"{abs_target}:{int(line)}"] if line else [exe, abs_target]
             subprocess.Popen(cmd, shell=False)
             return {"ok": True, "message": f"Opened VS Code at '{abs_target}'"}
         except Exception as exc:
             return {"ok": False, "error": f"Failed to launch VS Code: {exc}"}
+
+    elif act in ("open_vega_ide", "open_antigravity", "open_ide_file"):
+        import vega_ide
+        ide_key = "vega-ide" if act == "open_vega_ide" else ("antigravity" if act == "open_antigravity" else p.get("ide", "vscode"))
+        target = str(p.get("path") or "").strip() or None
+        if target:
+            abs_target = os.path.abspath(target)
+            if not _is_path_allowed(abs_target):
+                return {"ok": False, "error": f"Security restriction: Path '{abs_target}' is outside authorized workspaces."}
+            target = abs_target
+        return vega_ide.open_in_ide(ide_key, target=target, line=p.get("line"))
+
+    elif act in ("git_diff", "run_tests"):
+        import vega_ide
+        project = str(p.get("path") or "mybot").strip()
+        return vega_ide.run_workspace_dev_command(act, project=project)
 
     elif act == "git_summary":
         target = p.get("path", ".").strip()
@@ -256,7 +284,11 @@ def execute_workspace_action(action: str, params: Optional[Dict[str, Any]] = Non
 
     return {
         "ok": False,
-        "error": f"Action '{action}' is not in the security allowlist. Only open_vscode, git_summary, and docker_summary are permitted.",
+        "error": (
+            f"Action '{action}' is not in the security allowlist. "
+            "Permitted: open_vscode, open_vega_ide, open_antigravity, open_ide_file, "
+            "git_summary, git_diff, run_tests, docker_summary."
+        ),
     }
 
 

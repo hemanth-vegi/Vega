@@ -19,11 +19,22 @@ class TestLLMRouterCascade(unittest.TestCase):
 
     def setUp(self):
         engine.clear_invalid_provider_key()
+        self._orig_ci_mode = os.environ.pop("VEGA_CI_MODE", None)
         self._disable_litellm = patch("llm.engine._call_via_litellm", return_value=None)
+        self._mock_offline = patch("llm.engine.is_offline_or_low_data", return_value=(False, "auto_online"))
+        self._mock_orch = patch("llm.engine.get_orchestrator_config", return_value=(False, "http://127.0.0.1:8765"))
         self._disable_litellm.start()
+        self._mock_offline.start()
+        self._mock_orch.start()
 
     def tearDown(self):
+        self._mock_orch.stop()
+        self._mock_offline.stop()
         self._disable_litellm.stop()
+        if self._orig_ci_mode is None:
+            os.environ.pop("VEGA_CI_MODE", None)
+        else:
+            os.environ["VEGA_CI_MODE"] = self._orig_ci_mode
         engine.clear_invalid_provider_key()
 
     def test_unconfigured_keys_skipped_with_zero_http_calls(self):

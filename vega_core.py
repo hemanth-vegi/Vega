@@ -126,6 +126,7 @@ DEFAULT_CONFIG = {
         "youtube": "https://www.youtube.com",
         "google": "https://www.google.com",
         "gmail": "https://mail.google.com",
+        "gemini": "https://gemini.google.com/app",
         "github": "https://github.com",
         "linkedin": "https://www.linkedin.com",
         "coursera": "https://www.coursera.org",
@@ -246,6 +247,28 @@ def write_personal_json(name, data):
     if name not in ("personal.json", "contacts.json"):
         raise ValueError("Unsupported personal JSON file")
     write_json_file(personal_data_path(name, for_write=True), data)
+
+
+def ensure_local_data_initialized(base_dir=None):
+    """Ensure local_data/ exists with clean empty defaults for profile and contacts without touching .env or voiceprints."""
+    root = os.path.abspath(base_dir) if base_dir else BASE
+    local_dir = os.path.join(root, "local_data")
+    os.makedirs(local_dir, exist_ok=True)
+    defaults = (
+        ("personal.json", {"name": "", "about": "", "style": ""}),
+        ("contacts.json", {}),
+    )
+    for filename, default_obj in defaults:
+        local_path = os.path.join(local_dir, filename)
+        legacy_path = os.path.join(root, filename)
+        if not os.path.exists(local_path) and os.path.isfile(legacy_path):
+            try:
+                os.replace(legacy_path, local_path)
+            except OSError:
+                pass
+        if not os.path.exists(local_path):
+            write_json_file(local_path, default_obj)
+    return local_dir
 
 
 def get_user_name(default=""):
@@ -666,7 +689,9 @@ def clean_command(text):
     t = re.sub(r"^(please)\s+", "", t)
     t = re.sub(r"[\s,]*please$", "", t)
     t = re.sub(r"[?.!]+$", "", t).strip()
-    return t
+    t = re.sub(r"[\s,.!:]*(?:(?:hey|hi|ok|okay|hello)[\s,.!]+)?(?:" + WAKE_NAMES + r")\b[\s,.!:]*$", "", t)  # trailing wake phrase
+    t = re.sub(r"(?<=\w)[,;:](?=\s*\w)", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 # ---------------------------------------------------------------- speech autocorrect
@@ -678,6 +703,7 @@ ACCENT_FIXES = {
     "rekha": "vega", "reka": "vega", "rayka": "vega", "raika": "vega", "reikha": "vega", "sega": "vega",
     "smart rekha": "hey vega", "smart tracker": "hey vega",
     # App names that STT commonly mangles with Indian accents
+    "vega idea": "vega ide", "vega id": "vega ide", "vaga ide": "vega ide", "wega ide": "vega ide",
     "brev": "brave", "breve": "brave", "prior": "brave", "imperial": "brave",
     "braid": "brave", "bravo": "brave", "bravo browser": "brave browser",
     "crome": "chrome", "krome": "chrome", "grome": "chrome",
@@ -689,6 +715,7 @@ ACCENT_FIXES = {
     "power shell": "powershell", "power cell": "powershell",
     "virtual box": "virtualbox", "virtual boss": "virtualbox",
     "vs court": "vs code", "we is code": "vs code", "v s code": "vs code",
+    "vega i d e": "vega ide", "vs cody": "vs code",
     "file explore": "file explorer", "files explore": "file explorer",
     "task manage": "task manager", "taskmanager": "task manager",
     "snipping tools": "snipping tool", "sniping tool": "snipping tool",
@@ -842,7 +869,8 @@ def autocorrect_speech(text, known_vocab=None):
             "second", "seconds", "sec", "secs", "day", "days", "task", "tasks",
             "today", "tomorrow", "tonight", "morning", "afternoon", "evening", "night",
             "clock", "time", "date", "weather", "news", "music", "song", "video",
-            "check", "run", "do", "done", "see", "show", "read", "write", "send"
+            "check", "run", "do", "done", "see", "show", "read", "write", "send",
+            "vega", "ide", "brave", "whatsapp", "chrome", "edge", "browser", "terminal", "code", "rider"
         }
         words = corrected.split()
         vocab_set = {v.lower() for v in known_vocab if len(v) >= 3}
@@ -933,24 +961,52 @@ def reply(text, say=None, **extra):
 
 # ---------------------------------------------------------------- the brain
 
-from vega_control import ControlMixin, tenglish_to_command  # noqa: E402
+from vega_control import (ControlMixin, tenglish_to_command, plan_compound_action,  # noqa: E402
+                          compound_action_shape)  # noqa: E402
+from vega_system import SystemControlMixin  # noqa: E402
 from vega_lablog import LabLogMixin  # noqa: E402
 from vega_tracks import TracksMixin  # noqa: E402
 from vega_summaries import SummaryMixin  # noqa: E402
 
+CAREER_STUDY_INTENT_RE = re.compile(
+    r"\b(?:rhcsa|red\s*hat|linux|cert(?:ification|ified|s)?|study(?:ing)?|exam(?:s)?|"
+    r"resume|cv|job(?:s)?|internship(?:s)?|career|interview(?:s)?|routine(?:s)?|"
+    r"flashcard(?:s)?|roadmap|lab\s*log)\b",
+    re.I,
+)
+CAREER_STUDY_CONTENT_RE = re.compile(
+    r"\b(?:rhcsa|red\s*hat|rhel|linux|cert(?:ification|ified|s)?|study(?:\s+(?:plan|schedule|task|goal|routine|hours|day|week))?|"
+    r"exam(?:\s+prep)?|resume|cv|job(?:\s+(?:prep|search|hunt|application))?|internship(?:s)?|career|interview(?:s)?|"
+    r"routine(?:s)?|flashcard(?:s)?|roadmap|coursera|lab\s*log|24[- ]week)\b",
+    re.I,
+)
 
-class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
+
+def _strip_career_study_text(text):
+    """Remove lines or sentences referencing RHCSA, Red Hat, study plans, routines, or resumes."""
+    lines = []
+    for line in str(text or "").splitlines():
+        if not CAREER_STUDY_CONTENT_RE.search(line):
+            lines.append(line)
+            continue
+        parts = [s for s in re.split(r"(?<=[.!?])\s+", line) if s and not CAREER_STUDY_CONTENT_RE.search(s)]
+        if parts:
+            lines.append(" ".join(parts))
+    return "\n".join(lines).strip()
+
+
+class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
     SKILL_NAMES = (
         "help", "remember_it", "listening_command", "speak_answers_command", "voice_language",
         "words_command", "lablog_command", "projects_command", "summarize", "briefing",
         "internships", "time_and_date", "notebook", "diary_command", "todo", "tracking",
         "reminders", "contacts", "vm", "devops_command", "lock_screen", "laptop_status",
-        "documents", "laptop_control", "weather", "news", "search_and_play",
+        "pc_agent_skill", "documents", "system_control", "laptop_control", "weather", "news", "search_and_play",
         "sites_command", "open_thing", "plan", "wikipedia"
     )
     ACTION_SKILL_NAMES = {
         "contacts", "vm", "devops_command", "lock_screen",
-        "laptop_control", "search_and_play", "open_thing"
+        "pc_agent_skill", "system_control", "laptop_control", "search_and_play", "open_thing"
     }
     KEYWORD_SKILL_NAMES = {
         "weather", "news", "internships", "laptop_status", "documents", "plan",
@@ -971,6 +1027,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             if callable(getattr(self, name, None))
         }
         self.tools_schema = []
+        ensure_local_data_initialized()
         os.makedirs(here(self.cfg["documents_folder"]), exist_ok=True)
         os.makedirs(here("diary"), exist_ok=True)
 
@@ -1074,9 +1131,15 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                   f"Vega should behave. 1 to 6 short lines, each starting with '- ', written like '{user_name} ...'. Skip small talk, "
                   "never include passwords, phone numbers, OTPs or bank details. If nothing is worth keeping, write only NONE.\n\n" + convo)
         try:
-            r = ollama.chat(model=self.smart_model(), keep_alive="2m", options={"temperature": 0.2},
-                            messages=[{"role": "user", "content": prompt}])
-            text = strip_thinking((r["message"]["content"] if isinstance(r, dict) else r.message.content) or "")
+            text = ""
+            if not self.cfg.get("private_mode", False):
+                res = self.cloud_chat(prompt, [], is_hard_or_code=False)
+                if res and res[0]:
+                    text = strip_thinking(_coerce_text(res[0]))
+            if not text:
+                r = ollama.chat(model=self.smart_model(), keep_alive="2m", options={"temperature": 0.2},
+                                messages=[{"role": "user", "content": prompt}])
+                text = strip_thinking((r["message"]["content"] if isinstance(r, dict) else r.message.content) or "")
         except Exception as e:
             if quiet:
                 return []
@@ -1125,7 +1188,128 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                      "like", "i", "you", "we", "he", "she", "they", "said", "say", "mean", "meant", "not", "no", "yes", "what",
                      "why", "how", "this", "that", "was", "are", "be", "do", "did", "have", "has", "can", "will", "so", "but", "or"}
 
-    def handle(self, text, source="laptop", on_token=None, spoken=False, images=None, preferred_provider=None, preferred_model=None, mode="chat"):
+    def _awareness_command(self, text, source):
+        if source != "laptop":
+            return None
+        import vega_context
+
+        intent = vega_context.classify_awareness_intent(text)
+        if intent == "active_window":
+            return reply(vega_context.describe_active_window())
+        if intent == "now_playing":
+            media = vega_context.get_now_playing()
+            if not media:
+                return reply("I don't see a song or video playing right now.")
+            title = media.get("title") or "an unknown title"
+            artist = media.get("artist")
+            app = media.get("app")
+            details = f" — {artist}" if artist else ""
+            location = f" ({app})" if app else ""
+            return reply(f"Now playing: {title}{details}{location}.")
+        if intent in ("media_play_pause", "media_next", "media_previous"):
+            from vega_control import send_media_key, pop_media_receipt
+            if not send_media_key(intent):
+                receipt = pop_media_receipt(intent)
+                msg = (receipt or {}).get("message") or "I couldn't change media playback: Windows did not confirm the transport command."
+                return reply(msg, msg, executed=False, source_label="VEGA", model="VEGA")
+            response_text = {
+                "media_play_pause": "Toggled play or pause.",
+                "media_next": "Skipped to the next track.",
+                "media_previous": "Went to the previous track.",
+            }[intent]
+            return reply(response_text, response_text, executed=True, source_label="VEGA", model="VEGA")
+        return None
+
+    def _screen_analysis_response(self, text, preferred_provider=None, request_surface=None, preferred_model=None):
+        import vega_context
+
+        context = vega_context.get_fresh_active_window()
+        app = vega_context.clean_app_name(context.get("process_name"))
+        title = vega_context.clean_window_title(context.get("title"), context.get("process_name"))
+        active_label = f"{app}: {title}" if title else app
+        if self.cfg.get("private_mode", False):
+            label = active_label or "no active window title is available"
+            return reply(
+                f"I couldn't inspect your screen visually (using window title only) because Private Mode is on. "
+                f"The active window is {label}.",
+                vision_used=False,
+            )
+        provider = str(preferred_provider or "").lower()
+        if provider and provider not in ("auto", "gemini"):
+            label = active_label or "no active window title is available"
+            return reply(
+                f"I couldn't inspect your screen visually (using window title only); the selected {provider} "
+                f"provider can't analyze screen images. The active window is {label}; no screenshot was captured.",
+                vision_used=False,
+            )
+        image = vega_context.capture_screen_jpeg_bytes()
+        if not image:
+            if not active_label or active_label == "an app":
+                active_label = "no active window title is available"
+            return reply(
+                f"I couldn't inspect your screen visually (using window title only); screen capture returned no image. "
+                f"The active window is {active_label}. No screenshot was saved.",
+                vision_used=False,
+            )
+
+        try:
+            from llm.engine import generate_vision_answer
+            api_key = self._provider_key("gemini")
+            model = str(preferred_model or "").strip()
+            if model.lower() == "auto":
+                model = ""
+            fallback_models = [
+                os.environ.get("GEMINI_MODEL") or "gemini-3.8-flash",
+                os.environ.get("GEMINI_LITE_MODEL") or "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+                str(self.cfg.get("cloud_model") or ""),
+                "gemini-flash-latest",
+            ]
+            result = generate_vision_answer(
+                question=text,
+                image_jpeg=image,
+                active_window_title=active_label,
+                force_provider=provider or None,
+                api_key=api_key,
+                model=model or None,
+                fallback_models=fallback_models,
+            )
+        except (ImportError, OSError, RuntimeError) as exc:
+            log_debug_brain(f"Screen vision request unavailable ({type(exc).__name__}).")
+            result = None
+        finally:
+            image = None
+
+        result_data = result if isinstance(result, dict) else {}
+        answer = _coerce_text(result_data.get("content") or result_data.get("text"))
+        if not result_data.get("ok") or not answer or not result_data.get("vision_used"):
+            label = active_label or "no active window title is available"
+            reason = _coerce_text(result_data.get("error"))
+            reason_suffix = f" ({reason})" if reason else ""
+            return reply(
+                f"I couldn't inspect your screen visually (using window title only){reason_suffix}; no vision-capable provider "
+                f"ran successfully. The active window is {label}. No screenshot was saved.",
+                vision_used=False,
+            )
+
+        if request_surface == "chat" and context.get("vega_focused"):
+            answer += (
+                f"\n\nNote: Vega's main window may be visible; the top non-Vega window is {active_label}."
+            )
+        model = str(result_data.get("model") or "")
+        source_label = str(result_data.get("badge") or result_data.get("provider") or "Vision")
+        with self.lock:
+            stamp = datetime.now().strftime("%d %b %Y, %I:%M %p")
+            self.history.append({"role": "user", "content": f"[{stamp}] {text}"})
+            self.history.append({"role": "assistant", "content": answer})
+            self._save_history()
+        out = reply(
+            answer, answer, kind="chat", model=model, source_label=source_label,
+            vision_used=True,
+        )
+        return out
+
+    def handle(self, text, source="laptop", on_token=None, spoken=False, images=None, preferred_provider=None, preferred_model=None, mode="chat", request_surface=None):
         raw = _coerce_text(text).strip()
         self._last_raw = raw.lower()
         self._last_user_prompt = raw
@@ -1133,23 +1317,12 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         self._preferred_model = preferred_model
         try:
             if raw and source == "laptop" and not images and self.screen_analysis_requested(raw):
-                try:
-                    from vega_control import take_screenshot
-                    screenshot = take_screenshot()
-                except Exception as e:
-                    log_debug_brain(f"screen analysis capture failed: {e}")
-                    return reply("I couldn't capture the screen. Please try again, or attach a screenshot.")
                 self.prev_user_raw = raw
-                user_name = get_user_name("")
-                user_label = f"{user_name}'s" if user_name else "the user's"
-                return self.chat(
-                    raw, source, on_token,
-                    instruction=(f"Analyze the attached screenshot of {user_label} active desktop. Describe only what is visible. "
-                                 "For errors or code, identify the visible message and give a concrete next step. "
-                                 "If the text is too small or obscured, say what you can read and ask for a closer screenshot."),
-                    images=[screenshot],
-                    preferred_provider=preferred_provider,
-                    preferred_model=preferred_model)
+                if preferred_model:
+                    return self._screen_analysis_response(
+                        raw, preferred_provider, request_surface, preferred_model,
+                    )
+                return self._screen_analysis_response(raw, preferred_provider, request_surface)
             prev = getattr(self, "prev_user_raw", None)
             if raw and not self.diary_mode and prev and not images:
                 fixed = self.correction(clean_command(raw), prev, source, on_token, spoken)
@@ -1167,10 +1340,19 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
     def screen_analysis_requested(text):
         """Capture the screen only when the laptop user clearly asks Vega to inspect it."""
         text = (text or "").strip().lower()
+        import vega_context
+
+        if vega_context.classify_awareness_intent(text) == "screen_ask":
+            return True
         patterns = (
             r"\blook\s+at\s+(?:(?:my|the)\s+)?screen\b",
             r"\bwhat(?:'s|\s+is)\s+(?:on|in)\s+(?:(?:my|the)\s+)?screen\b",
             r"\bcheck\b.{0,80}\bon\s+(?:(?:my|the)\s+)?screen\b",
+            r"\bread\s+(?:(?:my|the)\s+)?screen\b",
+            r"\bexplain\s+(?:this|the)\s+error\b",
+            r"\bscreen\s+lo\s+em\s+undi\b",
+            r"\bidi\s+explain\s+chey\b",
+            r"\bee\s+error\s+enti\b",
             r"\bread\s+what(?:'s|\s+is)\s+open\b",
             r"\bwhy\s+is\s+my\s+unity\s+script\s+(?:failing|broken|erroring|not\s+working)\b",
         )
@@ -1248,6 +1430,9 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         raw = _coerce_text(text).strip()
         if not raw and not images:
             return reply("I didn't catch that.")
+        awareness = self._awareness_command(raw, source)
+        if awareness is not None:
+            return awareness
         if images:
             return self.chat(raw, source, on_token, images=images, preferred_provider=preferred_provider, preferred_model=preferred_model)
         t = clean_command(raw)
@@ -1255,7 +1440,11 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         # Fast-path direct Ollama routing in Chat Mode: bypass legacy agent/ReAct/smart_commands hooks
         if mode == "chat" and preferred_provider in ("ollama", "local") and not self.diary_mode:
             from vega_control import is_system_command
-            if not is_system_command(t) and not self.check_confirm(t):
+            from vega_agent_planner import DesktopAgentPlanner
+            if not is_system_command(t) and not self.check_confirm(t) \
+                    and self._youtube_play_steps(t) is None \
+                    and plan_compound_action(t) is None \
+                    and not DesktopAgentPlanner.needs_planner(t, raw):  # compound Tenglish & Phase 8 stay deterministic
                 return self.chat(raw, source, on_token, images=images,
                                  preferred_provider=preferred_provider, preferred_model=preferred_model)
 
@@ -1285,8 +1474,8 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                           "unmute", "pause", "battery", "lock", "shut", "restart", "sleep",
                           "whatsapp", "youtube", "instagram", "spotify", "netflix", "brave",
                           "chrome", "edge", "notepad", "terminal", "powershell", "virtualbox",
-                          "google", "gmail", "github", "linkedin", "coursera", "chatgpt",
-                          "claude", "reddit", "wikipedia", "amazon", "flipkart", "leetcode",
+                          "google", "gmail", "gemini", "github", "linkedin", "coursera", "chatgpt",
+                          "claude", "antigravity", "reddit", "wikipedia", "amazon", "flipkart", "leetcode",
                           "hackerrank", "telegram", "facebook", "twitter", "steam", "excel",
                           "word", "powerpoint", "camera", "calendar", "classroom", "drive"})
             corrected, fixes = autocorrect_speech(t, vocab)
@@ -1326,7 +1515,18 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                 and not re.search(r"\b(?:close|how|what|why|explain|delete|remove)\b", t):
             return reply("Opening your Lab Log.", "Opening your Lab Log.", open_lablog=True)
         # his own words and Telugu / Tenglish phrases -> Vega's English commands
-        t2 = tenglish_to_command(self.apply_my_words(t))
+        t1 = self.apply_my_words(t)
+        # Compound Tenglish/English actions ("chat gpt open chesi andhulo new chat") become a
+        # structured plan before any single-app matcher can swallow the sentence as a literal name.
+        plan = plan_compound_action(t1)
+        if plan:
+            out = self.run_action_plan(plan, raw)
+            if out is not None:
+                return out
+        chain = self.run_command_chain(t1, raw, source, on_token)
+        if chain is not None:
+            return chain
+        t2 = tenglish_to_command(t1)
         if t2 != t:
             out = self.run_skills(t2, raw, source, on_token, allow_unknown=False)
             if out is not None and not out.get("unknown"):
@@ -1342,6 +1542,21 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                 return out
             return reply("I couldn't perform that system action on this laptop.", unknown=False)
         unknown = out
+        # Phase 8 friendly multi-step desktop agent planner (Gmail/Gemini/files/IDEs)
+        from vega_agent_planner import DesktopAgentPlanner
+        if not self._talking_not_command(t) and DesktopAgentPlanner.needs_planner(t, raw):
+            planned_agent = self.pc_agent_skill(t, raw)
+            if planned_agent is not None:
+                return planned_agent
+        # A compound command the deterministic planner couldn't parse gets one structured JSON
+        # intent from the active LLM, validated against the planner schema before anything runs.
+        if self.cfg.get("smart_commands", True) and compound_action_shape(t) \
+                and not self._talking_not_command(t):
+            plan = self.plan_compound_action_llm(raw)
+            if plan:
+                planned = self.run_action_plan(plan, raw)
+                if planned is not None:
+                    return planned
         # Not a clear command. If it sounds like one (or speech may have misheard), ask the AI what was meant.
         if self.cfg.get("smart_commands", True) and self.sounds_like_command(t, spoken):
             fixed = self.understand(raw)
@@ -1363,7 +1578,8 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
 
     def speech_hotwords(self):
         user_name = get_user_name("")
-        words = ["Vega", "Brave", "WhatsApp", "YouTube", "Instagram", "Coursera", "Linux", "OpenShift", "Lab Log", "lablog", "tabs", "all apps"]
+        words = ["Vega", "Vega IDE", "Antigravity", "Brave", "WhatsApp", "YouTube", "Instagram", "Coursera", "Linux", "OpenShift", "Lab Log", "lablog", "tabs", "all apps",
+                 "Gmail", "Gemini", "VS Code", "open chey", "open chesi", "play chey", "oka Telugu song", "em song idhi", "pampandi"]
         if user_name:
             words.append(user_name)
         words += [c["name"] for c in self.load_contacts().values()][:20]
@@ -1371,13 +1587,15 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         return " ".join(dict.fromkeys(words))
 
     def speech_hint(self):
-        """Words Whisper should expect: helps it hear names and app names in an Indian accent."""
+        """Words Whisper should expect: helps it hear names and app names in an Indian accent, and
+        keeps Tenglish verbs ('open chey', 'play chey') from being misheard as 'openshift' etc."""
         user_name = get_user_name("")
-        words = ["Hey Vega", "open Brave", "Google Chrome", "WhatsApp", "Instagram", "YouTube", "Spotify",
-                 "Coursera", "PowerShell", "Terminal", "VS Code", "VirtualBox", "Rocky Linux", "OpenShift", "Kubernetes",
-                 "Docker", "AWS", "Python", "Linux", "Lab Log", "open Lab Log", "today's Lab Log", "close all tabs",
+        words = ["Hey Vega", "open Vega IDE", "open Antigravity", "open Brave", "Google Chrome", "WhatsApp", "Instagram", "YouTube", "Spotify",
+                 "Coursera", "PowerShell", "Terminal", "VS Code", "Gmail", "Gemini", "VirtualBox", "Rocky Linux", "OpenShift", "Kubernetes",
+                 "Docker", "AWS", "Python", "Groq", "OpenRouter", "Linux", "Lab Log", "open Lab Log", "today's Lab Log", "close all tabs",
                  "close them all", "remind me", "close", "restart", "shutdown", "mute", "unmute",
-                 "volume", "brightness", "screenshot", "weather", "notes", "study plan", "interview", "explain", "code", "to-do list"]
+                 "volume", "brightness", "screenshot", "weather", "notes", "study plan", "interview", "explain", "code", "to-do list",
+                 "open chey", "open chesi", "play chey", "oka Telugu song", "em song idhi", "pampandi"]
         if user_name:
             words.insert(1, user_name)
         words += [c["name"] for c in self.load_contacts().values()][:30]
@@ -1584,15 +1802,19 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             return out
         return tool_func(*args, **kwargs)
 
+    def _talking_not_command(self, t):
+        """Complaints, questions and conditions are not orders: "why did you take a screenshot",
+        "don't lock my laptop", "take a screenshot only if I say", "I'll share you a screenshot"."""
+        return bool(re.search(r"\b(?:why|didn'?t|did not|don'?t|do not|never|only if|if i|if you|i will|i'll|i said|you did|you took|"
+                              r"you opened|you called|you are|you were|should i|shall i)\b", t or "")) and \
+            not re.match(r"^(?:cancel|abort|stop|don'?t|do not)\s+(?:the\s+)?(?:shut ?down|shutdown|restart|reboot)$", t or "")
+
     def run_skills(self, t, raw, source, on_token, allow_unknown=True):
         """Try every active skill safely. Returns an answer, or None if nothing matched."""
         skill_names = list(self.SKILL_NAMES)
         self._allow_unknown = allow_unknown
-        # Complaints, questions and conditions are not orders: "why did you take a screenshot", "don't lock my laptop",
-        # "take a screenshot only if I say", "I'll share you a screenshot". Those go to normal chat, never to an action.
-        talking = re.search(r"\b(?:why|didn'?t|did not|don'?t|do not|never|only if|if i|if you|i will|i'll|i said|you did|you took|"
-                            r"you opened|you called|you are|you were|should i|shall i)\b", t) and \
-            not re.match(r"^(?:cancel|abort|stop|don'?t|do not)\s+(?:the\s+)?(?:shut ?down|shutdown|restart|reboot)$", t)
+        # Complaints, questions and conditions are not orders (see _talking_not_command).
+        talking = self._talking_not_command(t)
         if talking:
             skill_names = [name for name in skill_names if name not in self.ACTION_SKILL_NAMES]
         # A long normal sentence ("I wanted to go out but the weather ruined my plan and I missed my study task")
@@ -1638,19 +1860,29 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
     def context_notes(self, source, instruction=None):
         now = datetime.now()
         notes = [f"Right now it is {now.strftime('%A %d %B %Y, %I:%M %p')}."]
+        career_intent = bool(CAREER_STUDY_INTENT_RE.search(
+            (instruction or "") + " " + str(getattr(self, "_last_raw", ""))
+        ))
         facts = self.facts()
+        if not career_intent:
+            facts = [fact for fact in facts if not CAREER_STUDY_CONTENT_RE.search(fact)]
         if facts:
             notes.append("Things I asked you to remember about me:\n- " + "\n- ".join(facts))
         pers = read_personal_json("personal.json", {}) or {}
-        if str(pers.get("about", "")).strip():
-            notes.append("About me (from my personal settings): " + str(pers["about"]).strip()[:1500])
-        if str(pers.get("style", "")).strip():
-            notes.append("How I want you to answer (always follow this): " + str(pers["style"]).strip()[:800])
-        if self.cfg.get("study_plan_reminders") or re.search(r"\b(study|plan|roadmap|task|lab|week|rhcsa|coursera|linux)\b",
-                                                               (instruction or "") + " " + str(getattr(self, "_last_raw", ""))):
+        about_text = str(pers.get("about", "")).strip()[:1500]
+        if about_text and not career_intent:
+            about_text = _strip_career_study_text(about_text)
+        if about_text:
+            notes.append("About me (from my personal settings): " + about_text)
+        style_text = str(pers.get("style", "")).strip()[:800]
+        if style_text and not career_intent:
+            style_text = _strip_career_study_text(style_text)
+        if style_text:
+            notes.append("How I want you to answer (always follow this): " + style_text)
+        if career_intent:
             today = self.plan_context()
             if today:
-                notes.append(today + " (Only bring this up if I ask about my studies.)")
+                notes.append(today)
         if self.active_doc:
             name, text = self.active_doc
             notes.append(f"I opened the document '{name}'. Its text (maybe cut short):\n\"\"\"\n{text}\n\"\"\"")
@@ -1661,15 +1893,19 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             "If they say 'are you listening' or greet you, simply confirm warmly that you are listening and ask what they need.")
         notes.append(
             "How to answer me: like a smart, kind friend who knows a lot. Be correct and direct. Keep it short (2 to 5 sentences) "
-            "unless I ask for detail, steps, notes or code. Use simple English. For study or Linux questions, explain step by step "
+            "unless I ask for detail, steps, notes or code. Use simple English. For technical questions, explain step by step "
             "with a small example. My messages usually come from speech-to-text, so a word can be wrong: guess what I most likely "
             "meant; if you really can't tell, ask me one short question. Never comment on being tested, never make up facts, "
+            "and do not bring up unrelated background goals, schedules, or unsolicited advice unless I explicitly "
+            "ask about them. Answer the actual question directly and concisely, "
             "and if you don't know something, say so. Be honest about yourself: you can't retrain or improve yourself from chats. "
             "You only remember what is saved in your memory (when I say 'remember that …' or 'remember this conversation'), "
             "my word fixes, and the recent messages of this chat. If I ask you to learn from our chats, tell me to say "
             "'remember this conversation'. Speech-to-text often writes 'Claude' (the AI assistant) as 'cloud' or 'clod': "
             "if I say 'a prompt for cloud' or 'ask cloud', I mean Claude. 'Vega' can come out as 'Vivek' or 'we go'.")
         recall = self.recall_old_chats(str(getattr(self, "_last_raw", "")))
+        if recall and not career_intent:
+            recall = _strip_career_study_text(recall)
         if recall:
             notes.append("From our earlier chats (use only if it helps answer me):\n" + recall)
         if source == "phone":
@@ -1847,14 +2083,20 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         partner_desc = f"{user_name}'s personal AI partner" if user_name else "a personal AI partner"
         user_label = user_name if user_name else "the user"
         facts_list = self.facts()
+        career_intent = bool(CAREER_STUDY_INTENT_RE.search(str(getattr(self, "_last_raw", ""))))
+        if not career_intent:
+            facts_list = [fact for fact in facts_list if not CAREER_STUDY_CONTENT_RE.search(fact)]
         facts_text = ("- " + "\n- ".join(facts_list)) if facts_list else "None recorded yet."
         my_prompt = str((read_personal_json("personal.json", {}) or {}).get("prompt", "")).strip()[:4000]
         user_bio = os.environ.get("VEGA_USER_BIO", "").strip()
+        if not career_intent:
+            my_prompt = _strip_career_study_text(my_prompt)
+            user_bio = _strip_career_study_text(user_bio)
         bio_section = f"\n\nUser Bio:\n{user_bio}" if user_bio else ""
         extra = f"\n\n{user_name}\'s custom instructions:\n{my_prompt}" if my_prompt and user_name else (f"\n\nCustom instructions:\n{my_prompt}" if my_prompt else "")
         return (
             f"You are Vega, {partner_desc} on Windows: quick, dependable, warm, and technically sharp.\n"
-            "Help with everyday desktop tasks and act as an excellent computer science, Linux, Docker, Python, Cloud, and DevOps tutor.\n\n"
+            "Help with everyday desktop tasks and act as an excellent software engineering, Docker, Python, Cloud, and DevOps tutor.\n\n"
             "CORE RULES:\n"
             "1. Tone & Style: Be warm, adaptive, and concise for simple requests. For lessons, explain the idea first, use a familiar analogy, "
             "then build the steps from cause to effect. For engineering questions, include a small working example and explain how to verify it.\n"
@@ -1866,11 +2108,12 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             "in the same register, keeping common technical terms in English. Prefer Latin letters for Tenglish unless written in Telugu script or requested.\n"
             "5. Honesty: Be clear about uncertainty and never invent facts.\n"
             f"6. Emojis: Do NOT use emojis unless {user_label} uses them first in the message.\n"
-            f"7. Windows Environment: You run on {user_label}'s Windows laptop. NEVER give Linux or terminal commands for running on the Windows host. "
+            f"7. Windows Environment: You run on {user_label}'s Windows laptop. NEVER give Unix/POSIX shell commands for running on the Windows host. "
             "Never tell them to run `kill -9`, `rm -rf`, `sudo`, `cat`, or `grep` for Windows tasks. Use PowerShell commands when needed.\n"
-            f"8. Unsupported Actions: If {user_label} asks you for an action or automation that you cannot do, reply in exactly one line:\n"
+            "8. Stay On Topic: Answer the current request directly and concisely. Never append unrelated background goals, schedules, or unsolicited pitches unless explicitly asked.\n"
+            f"9. Unsupported Actions: If {user_label} asks you for an action or automation that you cannot do, reply in exactly one line:\n"
             f"\'I can\'t do that yet{user_clause}. Want me to learn it?\'\n"
-            f"9. Personal Facts: Use these facts about {user_label} naturally when relevant, without awkwardly reciting them:\n"
+            f"10. Personal Facts: Use these facts about {user_label} naturally when relevant, without awkwardly reciting them:\n"
             f"{facts_text}{bio_section}{extra}"
         )
 
@@ -1913,7 +2156,8 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
 
     def _provider_key(self, name):
         if name == "gemini":
-            return (self.cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")).strip()
+            from llm.engine import resolve_gemini_api_key
+            return resolve_gemini_api_key(self.cfg)
         provider = EXTRA_PROVIDERS[name]
         return (self.cfg.get(name + "_api_key") or os.environ.get(provider["env"], "")).strip()
 
@@ -2617,6 +2861,11 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             return ("I didn't do that. Only my commands can control the laptop, and I didn't catch one.\n"
                     "Say or type exactly:  shut down my laptop   (or: restart my laptop, sleep)\n"
                     "I'll ask “are you sure?”, then say “yes”.")
+        if re.search(r"\b(?:i have|i've|i just|done|set|changed)\b[^.\n]{0,50}\bsystem (?:volume|sound)\b"
+                     r"|\bsystem (?:volume|sound)\b[^.\n]{0,50}\b(?:set|changed|updated)\b",
+                     answer, re.I):
+            return ("I didn't change the system volume because only a verified Vega system command can do that. "
+                    "Say: set volume to 70.")
         return answer
 
     def stop(self):
@@ -3424,10 +3673,19 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             return reply("Locking Vega.", "Locking Vega.", lock_app=True)
         if not re.match(r"^(?:please\s+)?lock\s+(?:my\s+|the\s+)?(?:laptop|computer|pc|screen|system)(?:\s+now)?$", t):
             return None
+        locked = self._locked_gate(t)
+        if locked is not None:
+            return locked
         if not IS_WINDOWS:
             return reply("Locking only works on Windows.")
-        subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"], creationflags=NO_WINDOW)
-        return reply("Locking your laptop.")
+
+        def do():
+            import vega_system
+            receipt = vega_system.lock_workstation()
+            return reply(receipt["message"], receipt["message"], executed=receipt["ok"],
+                         source_label="VEGA", model="VEGA")
+
+        return self.ask_confirm("Lock your PC?", do, again=re.compile(r"\block\b"))
 
     def laptop_status(self, t, raw):
         want_batt = re.search(r"\bbattery\b|\bcharging\b|\bcharge\b", t)
@@ -3762,11 +4020,79 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         return reply(f"{title}: {short}\n(From Wikipedia: {link})", short)
 
     # ---------------- open apps / sites, search, play
+    _YT_BROWSER = r"(?:brave|chrome|edge|firefox|opera|google chrome|microsoft edge|prior|brev|breve|bray|bravo|imperial)"
+
+    def _youtube_play_steps(self, t):
+        """Deterministic multi-step YouTube play commands:
+        "Vega, Brave, open YouTube, play a Telugu song", "open YouTube and play <query>",
+        "open YouTube in Brave and play <query>". Returns (query, browser_key) or None."""
+        step = re.sub(r"\s*,\s*", " ", (t or "").strip()).strip()  # "Brave, open YouTube, play X" = one order
+        step = re.sub(r"^(?:please\s+|ok\s+|okay\s+|and\s+|then\s+)+", "", step)
+        m = re.match(
+            r"^(?:(?P<lead>" + self._YT_BROWSER + r")\s+)?"   # optional leading browser: "Brave, open YouTube…"
+            r"(?:open|launch|start)\s+(?:up\s+)?(?:the\s+)?youtube\b"
+            r"(?:\s+(?:in|on|with|using)\s+(?P<in>" + self._YT_BROWSER + r"))?"   # …or "open YouTube in Brave"
+            r"(?:\s+|\s*,\s*|\s+and\s+|\s+then\s+|\s+to\s+)+"
+            r"(?:please\s+)?"
+            r"(?:play\s+|search(?:\s+youtube)?\s+(?:for\s+)?"
+            r"|look\s+up(?:\s+youtube)?\s+(?:on\s+youtube\s+)?(?:for\s+)?)"
+            r"(?P<query>.+)$", step)
+        if not m or not (m.group("query") or "").strip():
+            return None
+        browser = (m.group("lead") or m.group("in") or "").strip()
+        key = self.browser_key(browser) if browser else None
+        return m.group("query").strip(), key
+
+    def _play_youtube(self, query, browser_key=None):
+        """Open a real playable YouTube URL — the top watch?v=<videoId> for the clean query when
+        YouTube answers within 3 s (results?search_query= fallback) — directly in the requested
+        browser via its explicit executable path when installed (never a shell), else the default."""
+        watch = None
+        try:
+            from vega_control import resolve_youtube_watch_url
+            watch = resolve_youtube_watch_url(query)
+        except Exception:
+            watch = None
+        url = watch or ("https://www.youtube.com/results?search_query=" + urllib.parse.quote(query))
+        names = {"brave": "Brave", "chrome": "Chrome", "edge": "Edge", "firefox": "Firefox", "opera": "Opera"}
+        spoken = f"Opening YouTube to play {query}."
+        if browser_key:
+            name = names.get(browser_key, browser_key.title())
+            exe = self.browser_exe(browser_key) if IS_WINDOWS else None
+            if exe:
+                try:
+                    from vega_control import launch_url_in_browser
+                    if launch_url_in_browser(url, exe):
+                        return reply(f"Opening YouTube in {name} to play {query}.",
+                                     f"Opening YouTube in {name} to play {query}.")
+                except Exception:
+                    pass  # fall back to the default browser below
+            if webbrowser.open(url):
+                return reply(f"Opening YouTube to play {query}.", f"Opening YouTube to play {query}.")
+            return reply(f"I couldn't open YouTube to play {query}.", spoken)
+        if webbrowser.open(url):
+            return reply(f"Opening YouTube to play {query}.", f"Opening YouTube to play {query}.")
+        return reply(f"I couldn't open YouTube to play {query}.", spoken)
+
     def search_and_play(self, t, raw):
+        steps = self._youtube_play_steps(t)
+        if steps:
+            query, key = steps
+            return self._play_youtube(query, key)
         m = re.match(r"^(?:search|look up|google)\s+(?:on\s+)?youtube\s+(?:for\s+)?(.+)$", t) or \
             re.match(r"^play\s+(.+?)(?:\s+on\s+youtube)?$", t)
         if m and not re.search(r"^play\s+(?:a\s+)?game", t):
             q = m.group(1).strip()
+            import vega_context
+            if vega_context.is_bare_media_referent(q):
+                from vega_control import send_media_key
+                if not send_media_key("media_play_pause"):
+                    return reply(
+                        "I couldn't resume playback: Windows did not confirm the transport command.",
+                        executed=False, source_label="VEGA", model="VEGA",
+                    )
+                return reply("Toggled play or pause.", "Toggled play or pause.",
+                             executed=True, source_label="VEGA", model="VEGA")
             webbrowser.open("https://www.youtube.com/results?search_query=" + urllib.parse.quote(q))
             return reply(f"Opening YouTube for: {q}. Click the first video to play.", f"Opening YouTube for {q}.")
         m = re.match(r"^(?:search|google|look up)(?:\s+google)?(?:\s+for)?\s+(.+)$", t)
@@ -3901,9 +4227,10 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
                 return reply("You have no contacts saved. Add one with: add contact Amma 98765 43210")
             return reply("Your contacts:\n" + "\n".join(f"{v['name']}" for v in sorted(c.values(), key=lambda v: v["name"].lower())),
                          f"You have {len(c)} contacts. They're on screen.")
-        # "open WhatsApp and call Akka", "go to whatsapp then message Ravi", "on whatsapp call Amma"
-        t = re.sub(r"^(?:(?:open|launch|start|go to)\s+whatsapp|on\s+whatsapp|in\s+whatsapp)\s*(?:and|then|to|,)?\s+(?=(?:video\s+|voice\s+)?call|message|text|chat)", "", t)
-        m = re.match(r"^(?:(whatsapp|video|voice)\s+)?call\s+(.+?)(?:\s+(?:on|in|through|using)\s+whatsapp)?$", t) or \
+        # "open WhatsApp and call Akka", "go to whatsapp then message Ravi", "on whatsapp call Amma", "make a call to Amma"
+        t = re.sub(r"^(?:(?:open|launch|start|go to)\s+whatsapp|on\s+whatsapp|in\s+whatsapp)\s*(?:and|then|to|,)?\s+(?=(?:video\s+|voice\s+|phone\s+)?call|message|text|chat)", "", t)
+        t = re.sub(r"^(?:make\s+(?:a\s+)?(?:whatsapp\s+|video\s+|voice\s+|phone\s+)?call\s+to)\s+", "call ", t)
+        m = re.match(r"^(?:(whatsapp|video|voice|phone)\s+)?call\s+(.+?)(?:\s+(?:on|in|through|using)\s+whatsapp)?$", t) or \
             re.match(r"^(?:open\s+)?(?:my\s+)?(?:whatsapp\s+)?chat\s+with\s+(.+)()$", t) or \
             re.match(r"^(?:message|whatsapp|text)\s+(.+)()$", t)
         if not m:
@@ -3991,7 +4318,9 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             pass
 
     def find_installed_app(self, name):
-        name = name.replace(" plus plus", "++").replace(" sharp", "#")
+        name = (name or "").strip().lower().replace(" plus plus", "++").replace(" sharp", "#")
+        if not name:
+            return None
         apps = self.app_index()
         if not apps:
             return None
@@ -4001,9 +4330,10 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         starts = [a for n, a in low.items() if n.startswith(name + " ") or n.replace(" ", "") == name.replace(" ", "")]
         if starts:
             return starts[0]
-        close = difflib.get_close_matches(name, list(low), n=1, cutoff=0.75)
-        if close:
-            return low[close[0]]
+        if len(name) >= 4:
+            close = difflib.get_close_matches(name, list(low), n=1, cutoff=0.82)
+            if close:
+                return low[close[0]]
         contains = [a for n, a in low.items() if len(name) >= 4 and name in n]
         return contains[0] if len(contains) == 1 else None
 
@@ -4033,6 +4363,13 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         return close[0] if close else None
 
     def browser_exe(self, key):
+        try:  # full Windows lookup: install roots, Registry App Paths, shutil.which
+            from vega_control import find_browser_executable
+            found = find_browser_executable(key)
+            if found:
+                return found
+        except Exception:
+            pass
         roots = [os.environ.get(v) for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
         for rel in self.BROWSERS.get(key, []):
             for root in roots:
@@ -4109,6 +4446,15 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
         if not m:
             return None
         raw_name = m.group(1).strip()
+        if compound_action_shape(raw_name):
+            # A multi-step Tenglish/English sentence is never one literal app name: plan its steps
+            # instead of replying "I couldn't find an app, website or file called '...'".
+            plan = plan_compound_action(raw_name) or plan_compound_action(t)
+            if plan:
+                out = self.run_action_plan(plan, raw)
+                if out is not None:
+                    return out
+            return None  # the structured LLM fallback in _handle decides what was meant
         from vega_control import normalize_app_name, resolve_app_executable, launch_resolved_app
         clean_name = normalize_app_name(raw_name)
 
@@ -4124,8 +4470,13 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
 
         # 1. Deterministic executable / protocol resolution
         resolved = resolve_app_executable(clean_name) or resolve_app_executable(raw_name)
-        if resolved and launch_resolved_app(resolved):
-            return reply(f"Opening {resolved['name']}.")
+        if resolved:
+            if not IS_WINDOWS:
+                return reply("Opening apps only works on Windows.")
+            if launch_resolved_app(resolved):
+                return reply(f"Opening {resolved['name']}.")
+        if clean_name in ("vega ide", "vegaide"):
+            return reply("I couldn't find Vega IDE on this laptop.", unknown=False)
 
         # 2. Browser key / browser executable
         b_key = self.browser_key(clean_name) or self.browser_key(raw_name)
@@ -4243,6 +4594,20 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             return reply(f"Your diary for {day.strftime('%A %d %B')}:\n{content}", f"Here's your diary for {fmt_day(day)}. It's on screen.")
         return None
 
+    def pc_agent_skill(self, t, raw):
+        """Phase 8 skill: browser CDP (Gmail/Gemini), full safe file ops, IDE control & friendly planner."""
+        from vega_agent_planner import DesktopAgentPlanner
+        planner = DesktopAgentPlanner()
+        if not DesktopAgentPlanner.needs_planner(t, raw):
+            import vega_files
+            if vega_files.parse_extended_file_command(t, raw) is None:
+                return None
+        if getattr(self, "is_locked", False):
+            if hasattr(self, "mouth") and self.mouth:
+                self.mouth.say("I need your PIN to unlock the system first.")
+            return reply("I need your PIN to unlock the system first.", "I need your PIN to unlock the system first.")
+        return planner.handle_request(self, t, raw)
+
     # ---------------- documents
     def doc_folder(self):
         return here(self.cfg["documents_folder"])
@@ -4317,10 +4682,15 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             name = self.active_doc[0]
             self.active_doc = None
             return reply(f"Closed {name}.")
+        if re.match(r"^open\s+(?:the\s+)?file\b", t):
+            return None
         m = re.match(r"^(?:summari[sz]e|read|open|load|study)\s+(?:my\s+|the\s+)?(?:document|doc|file|pdf)?\s*(?:called\s+|named\s+)?(.+)$", t)
         if not m:
             return None
         want = m.group(1).strip()
+        import vega_system
+        if vega_system.is_blocked_path(want):
+            return None
         docs = self.list_docs()
         if not docs:
             return None
@@ -4334,7 +4704,7 @@ class Vega(ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
             close = difflib.get_close_matches(want, list(stems), n=1, cutoff=0.6)
             pick = stems[close[0]] if close else None
         if not pick:
-            if re.search(r"\b(document|doc|file|pdf)\b", t):
+            if re.search(r"\b(document|doc|file|pdf)\b", t) and not t.startswith("open "):
                 return reply(f"I couldn't find '{want}' in your documents. Say 'list my documents' to see them.")
             return None
         return self.load_document(os.path.join(self.doc_folder(), pick))

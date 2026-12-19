@@ -26,6 +26,7 @@ import numpy as np
 
 IS_WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
+SPEECH_ECHO_COOLDOWN_SECONDS = 0.4 if IS_WINDOWS else 0
 SAMPLE_RATE = 16000
 BLOCK = 1600  # 0.1 second of audio
 
@@ -87,15 +88,22 @@ def log_voice_debug(message):
 
 
 def clean_for_speech(text):
-    text = re.sub(r"```.*?```", " (the code is on screen) ", text, flags=re.S)
-    text = re.sub(r"https?://\S+", "", text)
-    text = re.sub(r"`([^`]*)`", r"\1", text)
-    text = re.sub(r"[*_#>|•]", " ", text)
-    text = re.sub(r"^\s*\d+\.\s+", "", text, flags=re.M)
-    text = text.replace("°C", " degrees").replace("%", " percent").replace("→", " ")
-    # emojis and symbols: don't read them out (and they can break the Windows voice)
-    text = re.sub("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\u2B50\u2B55\u2705\u274C]", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    try:
+        from voice.friend_voice import sanitize_for_speech
+        return sanitize_for_speech(text or "")
+    except Exception:
+        t = re.sub(r"```[\s\S]*?```", " ", str(text or ""))
+        t = re.sub(r"https?://\S+", " ", t)
+        t = re.sub(r"`([^`]*)`", r"\1", t)
+        t = re.sub(r"[*_#>|•]", " ", t)
+        t = re.sub(r"(?:-{2,}|={2,})", " ", t)
+        t = re.sub(r"^\s*\d+\.\s+", "", t, flags=re.M)
+        t = t.replace("°C", " degrees").replace("%", " percent").replace("→", " ")
+        t = re.sub("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\u2B50\u2B55\u2705\u274C]", " ", t)
+        return re.sub(r"\s+", " ", t).strip()
+
+
+sanitize_for_speech = clean_for_speech
 
 
 def shorten_for_speech(text, max_sentences=4, max_chars=450, full_speech=False):
@@ -110,6 +118,16 @@ def shorten_for_speech(text, max_sentences=4, max_chars=450, full_speech=False):
     if len(parts) > max_sentences or len(cleaned) > len(out) + 5:
         out += " The rest is on screen."
     return out
+
+
+def voice_for_script(voice, text, english_voice=""):
+    """A Telugu (te-IN) neural voice synthesizes nothing for pure Latin text (Edge-TTS answers
+    "No audio was received"), so Latin text always keeps a valid Indian English voice."""
+    voice = str(voice or "")
+    if voice.startswith("te-") and not re.search(r"[\u0C00-\u0C7F]", text or ""):
+        fallback = str(english_voice or "")
+        return fallback if fallback and not fallback.startswith("te-") else "en-IN-NeerjaNeural"
+    return voice
 
 
 class Mouth:
@@ -167,8 +185,17 @@ class Mouth:
                 winsound.PlaySound(None, winsound.SND_PURGE)
             except Exception:
                 pass
-        if notify and had_speech and self.on_speech_stop:
-            self.on_speech_stop()
+        if notify and had_speech:
+            self._finish_speech()
+
+    def _finish_speech(self):
+        self.speaking.clear()
+        self.last_spoke = time.time()
+        if self.on_speech_stop:
+            try:
+                self.on_speech_stop()
+            except Exception as e:
+                log_problem(f"speech stop callback failed: {e!r}")
 
     # ---- Telugu translation: several free services, tried one after another
     _te_cache = {}
@@ -337,17 +364,29 @@ class Mouth:
                 pass
 
     def _speak_telugu(self, text):
-        """Speak in Telugu. If translation fails, read the English with the Indian English neural voice."""
-        try:
-            te = self.to_telugu(text)
-        except Exception as e:
-            self._warn_once("translate", f"Telugu translation isn't working right now ({e}). "
-                                         "I'll speak English with an Indian voice until it works again.")
-            wav, secs = self._edge_to_wav(text, self.english_voice)
-            self._play(wav, secs)
-            return
-        wav, secs = self._edge_to_wav(te, self.telugu_voice)
+        """Speak in Telugu. A pure Latin/English reply never reaches the Telugu neural voice (a te-IN
+        voice synthesizes no audio for Latin text): it is read with the Indian English voice instead.
+        Translation is used only when Telugu output is explicitly switched on, and if the Telugu voice
+        still fails, the English voice reads the reply without yellow-warning spam.
+        Returns the Edge-TTS voice that actually spoke (None on the offline Windows fallback)."""
+        original = text
+        if not re.search(r"[\u0C00-\u0C7F]", text):
+            if not self.telugu:  # Telugu output is not explicitly on: quietly use the English voice
+                return self._speak_english(text)
+            try:  # explicit Telugu output: translate the reply to Telugu first
+                text = self.to_telugu(text)
+            except Exception as e:
+                self._warn_once("translate", f"Telugu translation isn't working right now ({e}). "
+                                             "I'll speak English with an Indian voice until it works again.")
+                return self._speak_english(original)
+            if not re.search(r"[\u0C00-\u0C7F]", text):
+                # the translator came back without Telugu script: never feed Latin text to a te-IN
+                # voice (Edge-TTS answers "No audio was received") — read the English reply instead
+                return self._speak_english(original)
+        voice = self.voice_for_text(self.telugu_voice, text)
+        wav, secs = self._edge_to_wav(text, voice)
         self._play(wav, secs)
+        return voice
 
     def _warn_once(self, key, msg):
         """Show a problem once every 10 minutes, not after every sentence."""
@@ -382,28 +421,34 @@ class Mouth:
         except OSError:
             return False
 
+    def voice_for_text(self, voice, text):
+        return voice_for_script(voice, text, self.english_voice)
+
     def _speak_english(self, text):
         if self.use_local_sapi:
             if self.on_engine_change:
                 self.on_engine_change("Windows SAPI")
             self._speak_windows(text)
-            return
+            return "Windows SAPI"
+        voice = self.voice_for_text(self.english_voice, text)
         try:
-            wav, secs = self._edge_to_wav(text, self.english_voice)
+            wav, secs = self._edge_to_wav(text, voice)
             if self.on_engine_change:
-                self.on_engine_change(f"Edge-TTS ({self.english_voice})")
+                self.on_engine_change(f"Edge-TTS ({voice})")
             self._play(wav, secs)
+            return voice
         except Exception as exc:
             if self._stop.is_set():
-                return
+                return None
             if self._network_available():
                 if self.on_engine_change:
                     self.on_engine_change("Voice unavailable")
                 self._warn_once("edge", f"Edge-TTS is unavailable while online ({type(exc).__name__}).")
-                return
+                return None
             if self.on_engine_change:
                 self.on_engine_change("Offline Voice")
             self._speak_windows(text)
+            return None
 
     def test_voice(self):
         """For the Voice check-up: speak one sentence and report what happened."""
@@ -422,44 +467,50 @@ class Mouth:
 
     def busy(self):
         """True while speaking, and for a moment after (so the mic doesn't hear Vega)."""
-        return self.speaking.is_set() or (time.time() - self.last_spoke) < 0.8
+        return self.speaking.is_set() or (time.time() - self.last_spoke) < SPEECH_ECHO_COOLDOWN_SECONDS
 
     def _run(self):
         while True:
             item = self.q.get()
             text, lang = item if isinstance(item, tuple) else (item, None)
-            self.speaking.set()
-            self._stop.clear()
-            try:
-                if IS_WINDOWS and self.use_local_sapi:
-                    self._speak_windows(text)
-                    continue
-                if IS_WINDOWS and (self.telugu if lang is None else lang == "te"):
-                    try:
-                        self._speak_telugu(text)
-                        if self.on_engine_change:
-                            self.on_engine_change(f"Edge-TTS ({self.telugu_voice})")
-                        continue
-                    except Exception as e:  # no internet, missing part... speak English instead
+            self.speak_item(text, lang)
+
+    def speak_item(self, text, lang=None):
+        """Speak one queued utterance (the mouth thread's whole work for that item)."""
+        self.speaking.set()
+        self._stop.clear()
+        try:
+            if IS_WINDOWS and self.use_local_sapi:
+                self._speak_windows(text)
+                return
+            if IS_WINDOWS and (self.telugu if lang is None else lang == "te"):
+                telugu_script = bool(re.search(r"[\u0C00-\u0C7F]", text))
+                try:
+                    used = self._speak_telugu(text)
+                    if self.on_engine_change and used:
+                        self.on_engine_change(f"Edge-TTS ({used})")
+                    return
+                except Exception as e:  # no internet, missing part... speak English instead
+                    # Only a reply that really is in Telugu script reports the Telugu failure: an
+                    # English reply must fail over to the English voice silently (the old banner
+                    # appeared on plain English replies whenever a te voice was selected).
+                    if telugu_script:
                         self._warn_once("voice", f"Couldn't speak Telugu ({str(e)[:160]}), so I spoke English.")
-                if IS_WINDOWS:
-                    self._speak_english(text)
-            except Exception as e:
-                if self._network_available():
-                    if self.on_engine_change:
-                        self.on_engine_change("Voice unavailable")
-                    self._warn_once("speak", f"I couldn't speak: {type(e).__name__}")
-                else:
-                    if self.on_engine_change:
-                        self.on_engine_change("Offline Voice")
-                    self._speak_windows(text)
-                log_problem(f"speak failed: {e!r}")
-            finally:
-                self.last_spoke = time.time()
-                if self.q.empty():
-                    self.speaking.clear()
-                    if self.on_speech_stop:
-                        self.on_speech_stop()
+            if IS_WINDOWS:
+                self._speak_english(text)
+        except Exception as e:
+            if self._network_available():
+                if self.on_engine_change:
+                    self.on_engine_change("Voice unavailable")
+                self._warn_once("speak", f"I couldn't speak: {type(e).__name__}")
+            else:
+                if self.on_engine_change:
+                    self.on_engine_change("Offline Voice")
+                self._speak_windows(text)
+            log_problem(f"speak failed: {e!r}")
+        finally:
+            if self.q.empty():
+                self._finish_speech()
 
 
 def beep(kind="wake"):
@@ -487,6 +538,27 @@ def normalize_audio(audio, target_peak=0.88):
     return audio
 
 
+def pcm_to_wav_bytes(audio, sample_rate=SAMPLE_RATE):
+    """Encode captured mono 16 kHz float PCM as a compact 16-bit WAV payload for upload."""
+    import io
+    import wave as _wave
+
+    samples = np.asarray(audio, dtype=np.float32)
+    if samples.ndim > 1:  # fold stereo captures down to mono
+        samples = samples.mean(axis=1)
+    peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+    if peak > 1.0:  # keep clipping out of the encoded payload
+        samples = samples / peak
+    pcm16 = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+    buf = io.BytesIO()
+    with _wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(int(sample_rate))
+        wav.writeframes(pcm16.tobytes())
+    return buf.getvalue()
+
+
 class Ears:
     def __init__(self, model_name="base.en", wake_model_name="base.en"):
         self.model_name, self.wake_model_name = model_name, wake_model_name
@@ -499,8 +571,10 @@ class Ears:
         self.language_mode = "auto"
         self.telugu_model_name = "small"
         self.last_lang = "en"  # the language of the last thing he said
-        # Kept only for settings compatibility. Recognition never sends microphone audio online.
-        # Only what you say AFTER "Hey Vega" or the Mic button is sent; "Hey Vega" itself stays on the laptop.
+        self.last_backend = "local_whisper"  # STT backend that produced the last transcript
+        # Kept only for settings compatibility. "Hey Vega" wake checks always stay local on the laptop;
+        # only what you say AFTER "Hey Vega" or the Mic button may go to Groq Whisper when online,
+        # and the cached local model stays the automatic offline fallback.
         self.cloud = False
         self._cloud_fails, self._cloud_off_until = 0, 0.0
 
@@ -563,10 +637,11 @@ class Ears:
                 kept.append(s.text.strip())
             return " ".join(kept).strip()
         elif self.language_mode in ("auto", "telugu"):  # preserve code-switching and technical terms in the recognized text
-            # Restrict Whisper strictly to Telugu (te) or English (en) to prevent 99-language multilingual drift (Spanish/Korean)
-            lang = "te" if self.language_mode == "telugu" else "en"
+            # Restrict Telugu mode explicitly to 'te'; allow 'auto' to auto-detect English/Telugu dynamically
+            # (hallucination filtering rejects foreign Spanish/Korean/CJK drift).
+            lang = "te" if self.language_mode == "telugu" else None
             segments, info = self._run_model(self.telugu_model_name, source, task="transcribe", language=lang, prompt=prompt)
-            det = getattr(info, "language", lang)
+            det = getattr(info, "language", lang or "en")
             self.last_lang = "te" if det == "te" else "en"
         else:
             segments, _ = self._run_model(self.model_name, source, language="en", prompt=prompt)
@@ -584,16 +659,27 @@ class Ears:
         rms = float(np.sqrt(np.mean(np.square(samples))))
         return duration >= minimum_seconds and rms >= minimum_rms
 
+    @staticmethod
+    def _audio_capture_stats(audio):
+        if not isinstance(audio, np.ndarray) or audio.size == 0:
+            return 0.0, 0.0
+        samples = np.asarray(audio, dtype=np.float32)
+        if samples.ndim > 1:
+            samples = samples.mean(axis=1)
+        duration = len(samples) / SAMPLE_RATE
+        rms = float(np.sqrt(np.mean(np.square(samples))))
+        return duration, rms
+
     def _run_model(self, name, source, task="transcribe", language=None, prompt=None):
         """Careful settings for commands: bigger search, names as 'hotwords', no carrying over old text."""
         kw = dict(task=task, vad_filter=True, beam_size=5, initial_prompt=prompt or self.hint,
                   condition_on_previous_text=False, without_timestamps=True,
-                  vad_parameters={"min_silence_duration_ms": 700, "speech_pad_ms": 300})
+                  vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 350})
         if language:
             kw["language"] = language
         elif self.language_mode == "telugu":
             kw["language"] = "te"
-        else:
+        elif self.language_mode == "english":
             kw["language"] = "en"
         if self.hotwords and not prompt:
             kw["hotwords"] = self.hotwords
@@ -634,14 +720,87 @@ class Ears:
         """Compatibility stub: audio is never sent to an online speech service."""
         return None
 
-    def transcribe_command(self, audio, prompt=None, timeout=25):
-        """Turn a spoken command into text with the cached local model; never download one.
-        If the main speech model isn't ready yet, use the "Hey Vega" model (English) for now."""
+    def groq_ready(self):
+        """True when Groq Whisper STT may be attempted: key configured, online, not in CI mode."""
+        if os.environ.get("VEGA_CI_MODE") == "1":
+            return False
+        if not os.environ.get("GROQ_API_KEY", "").strip():
+            return False
+        try:
+            from llm.engine import is_offline_or_low_data
+            restricted, _mode = is_offline_or_low_data()
+            return not restricted
+        except Exception:
+            return False
+
+    def transcribe_groq(self, audio, prompt=None, timeout=12.0):
+        """Transcribe a captured mono 16 kHz utterance with Groq whisper-large-v3-turbo.
+
+        Encodes the captured float PCM as a compact 16-bit WAV and posts it to Groq's
+        OpenAI-compatible endpoint; auto language detection lets English, Telugu and
+        code-switched "Tenglish" ("YouTube open chesi oka Telugu song play chey") pass
+        through naturally. Returns the recognized text, or None on any missing key,
+        offline mode, timeout, 429/5xx or other failure so callers fall back cleanly to
+        the local offline model. Bounded and exception-safe: never raises, never blocks
+        the caller for more than about `timeout` seconds.
+        """
+        if not self.groq_ready():
+            return None
+        if audio is None or (isinstance(audio, np.ndarray) and len(audio) < SAMPLE_RATE * 0.2):
+            return None
+        if not self._audio_passes_quality(audio):
+            duration, rms = self._audio_capture_stats(audio)
+            log_problem(f"capture diagnostic: duration={duration:.2f}s rms={rms:.5f} silent={rms < 0.0025} provider=groq_whisper transcript=(filtered)")
+            return None
+        result = {}
+
+        def work():
+            try:
+                from voice.friend_voice import transcribe_audio_groq
+                wav_bytes = pcm_to_wav_bytes(normalize_audio(audio) if isinstance(audio, np.ndarray) else audio)
+                lang = {"telugu": "te", "english": "en"}.get(self.language_mode, "auto")
+                result["res"] = transcribe_audio_groq(
+                    wav_bytes, filename="vega-utterance.wav", language=lang,
+                    prompt=(prompt or self.hint or None),
+                )
+            except Exception as exc:
+                result["error"] = exc
+                log_problem(f"groq stt error: {type(exc).__name__}")
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():  # hung request: leave it in the background, use the local model now
+            log_problem("groq stt: timed out, falling back to local Whisper")
+            return None
+        res = result.get("res") or {}
+        if not res.get("ok"):
+            log_voice_debug(f"Groq Whisper unavailable ({res.get('error', 'no response')}); using local model")
+            return None
+        text = str(res.get("text") or "").strip()
+        if not text:
+            return None
+        detected = str(res.get("language") or "").lower()
+        self.last_lang = "te" if detected.split("-", 1)[0] in ("te", "telugu") else "en"
+        self.last_backend = "groq_whisper_turbo"
+        log_voice_debug(f"Transcription (Groq whisper-large-v3-turbo): '{text[:100]}'")
+        return text
+
+    def transcribe_command(self, audio, prompt=None, timeout=25, groq_timeout=8.0):
+        """Turn a spoken command into text: Groq whisper-large-v3-turbo first when online
+        (accurate for English/Telugu/Tenglish code-switching), then the cached local model.
+        Never downloads a model. If the main speech model isn't ready yet, use the
+        "Hey Vega" model (English) for now."""
         if audio is None or (isinstance(audio, np.ndarray) and len(audio) < SAMPLE_RATE * 0.2):
             return ""
         if not self._audio_passes_quality(audio):
-            log_problem("command: dropped short or silent audio before Whisper")
+            duration, rms = self._audio_capture_stats(audio)
+            log_problem(f"capture diagnostic: duration={duration:.2f}s rms={rms:.5f} silent={rms < 0.0025} provider=whisper transcript=(filtered)")
             return ""
+        groq_text = self.transcribe_groq(audio, prompt=prompt, timeout=groq_timeout)
+        if groq_text:
+            return groq_text
+        self.last_backend = "local_whisper"
         name = self.main_model_name()
         if name not in self._models and self.language_mode == "english":
             log_problem(f"command: main model '{name}' not ready yet, using '{self.wake_model_name}' for now")
@@ -685,10 +844,15 @@ class Ears:
             log_voice_debug(f"Transcription (Whisper command): '{cmd_text}'")
         return cmd_text
 
-    def transcribe(self, audio, fast=False, prompt=None):
+    def transcribe(self, audio, fast=False, prompt=None, groq_timeout=8.0):
         if isinstance(audio, np.ndarray) and not self._audio_passes_quality(audio, minimum_seconds=0.25):
             log_problem("transcribe: dropped short or silent audio before Whisper")
             return ""
+        if not fast:  # wake-word checks always stay on the local laptop model
+            groq_text = self.transcribe_groq(audio, prompt=prompt, timeout=groq_timeout)
+            if groq_text:
+                return groq_text
+            self.last_backend = "local_whisper"
         clean_audio = normalize_audio(audio) if isinstance(audio, np.ndarray) else audio
         res = self._words(clean_audio, fast, prompt)
         if res:
@@ -705,8 +869,8 @@ class Ears:
     def transcribe_file(self, path):
         return self._words(path)
 
-    def listen_once(self, stop_event=None, max_seconds=20, silence=1.8, wait_seconds=7):
-        """Record until you stop talking (or press the mic again). Returns audio or None."""
+    def listen_once(self, stop_event=None, max_seconds=20, silence=1.35, wait_seconds=7):
+        """Record until you stop talking (or press the mic again), keeping a 1.5s pre-roll so opening words are not clipped."""
         import sounddevice as sd
         blocks = queue.Queue()
 
@@ -720,19 +884,23 @@ class Ears:
                 if stop_event is not None and stop_event.is_set():
                     break
                 try:
-                    b = blocks.get(timeout=0.5)
+                    b = blocks.get(timeout=0.25)
                 except queue.Empty:
+                    if not started and time.time() - begin > wait_seconds:
+                        log_problem("capture diagnostic: duration=0.00s rms=0.00000 silent=true provider=none transcript=(no speech)")
+                        return None
+                    if started and time.time() - begin > max_seconds:
+                        break
                     continue
                 rms = float(np.sqrt(np.mean(b ** 2)))
                 if noise is None:
-                    noise = rms
-                # Use 1.6x noise floor (not 2.0x) so first syllable is never clipped.
-                # Minimum 0.003 (slightly lower than before) for sensitive detection.
-                threshold = max(noise * 1.6, 0.0030)
+                    noise = min(rms, 0.02)
+                # 1.55x noise floor with an upper cap prevents startup mic clicks from desensitizing VAD.
+                threshold = min(max(noise * 1.55, 0.0028), 0.08)
                 if not started:
-                    noise = 0.92 * noise + 0.08 * rms if rms < threshold else noise
-                    # Keep 1.2s of pre-roll audio (12 blocks) so the first word is never clipped
-                    audio = (audio + [b])[-12:]
+                    noise = 0.92 * noise + 0.08 * min(rms, 0.03) if rms < threshold else noise
+                    # Keep 1.5s of pre-roll audio (15 blocks) so opening syllables are never clipped.
+                    audio = (audio + [b])[-15:]
                     if rms > threshold:
                         started = True
                     elif time.time() - begin > wait_seconds:
@@ -743,6 +911,8 @@ class Ears:
                 if quiet >= silence or len(audio) * 0.1 >= max_seconds:
                     break
         if not started or len(audio) < 2:
+            duration = len(audio) * 0.1
+            log_problem(f"capture diagnostic: duration={duration:.2f}s rms=0.00000 silent=true provider=none transcript=(no speech)")
             return None
         return np.concatenate(audio)
 
@@ -869,6 +1039,21 @@ def wake_word_in(text):
     return ""
 
 
+# How Whisper hears the name when the whole utterance is routed as one command (manual mic,
+# just-talk mode). Only close-to-"Vega" sounds are stripped, never a real word inside a command.
+_WAKE_NAME = r"(?:hey\s+vega|vega|wega|vegas|veega|vaiga|vayga|vaga|weiga|vegah|veiga|baega|bega|vegha|waiga|weega|wiga|vayega|vaigha|vegaa|wegah|rekha|reka|rayka|raika|reikha)"
+_WAKE_LEAD = re.compile(r"^\s*(?:hey|hi|ok|okay|hello|hai|hay)?[\s,.!:;]*" + _WAKE_NAME + r"\b(?!\s*ide)\s*[,.!:;]?\s*", re.I)
+_WAKE_TAIL = re.compile(r"[\s,.!:;]*(?:(?:hey|hi|ok|okay|hello|hai|hay)[\s,.!:;]+)?" + _WAKE_NAME + r"\b[\s,.!:;]*$", re.I)
+
+
+def strip_wake_phrases(text):
+    """Strip leading/trailing wake words ("hey vega", "vega,") so only the command itself is routed."""
+    t = " ".join((text or "").split())
+    t = _WAKE_LEAD.sub("", t, count=1)
+    t = _WAKE_TAIL.sub("", t, count=1)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def good_wake_variant(w):
     """Only words that sound like 'Vega' can be learned as your wake word."""
     w = (w or "").lower().strip()
@@ -967,17 +1152,66 @@ def push_wake_event(event_dict=None):
             log_problem(f"push_wake_event failed: {e}")
 
 
+def openwakeword_available() -> bool:
+    """Return True when the optional openwakeword package is installed."""
+    import importlib.util
+    try:
+        return importlib.util.find_spec("openwakeword") is not None
+    except Exception:
+        return False
+
+
+class OpenWakeWordDetector:
+    """Optional wake-word pre-detector using openwakeword when installed; degrades gracefully offline/absent."""
+
+    def __init__(self, threshold: float = 0.5):
+        self.threshold = float(threshold)
+        self.available = False
+        self._model = None
+        if not openwakeword_available():
+            return
+        try:
+            from openwakeword.model import Model  # type: ignore
+            self._model = Model()
+            self.available = True
+        except Exception as exc:
+            log_problem(f"openWakeWord unavailable (falling back to Whisper wake detector): {exc}")
+            self._model = None
+            self.available = False
+
+    def detect(self, audio, sample_rate: int = SAMPLE_RATE) -> bool:
+        """Return True if openwakeword predicts any wake model score >= threshold."""
+        if not self.available or self._model is None or audio is None or len(audio) == 0:
+            return False
+        try:
+            pcm = np.clip(np.asarray(audio, dtype=np.float32), -1.0, 1.0)
+            int16_pcm = (pcm * 32767.0).astype(np.int16)
+            scores = self._model.predict(int16_pcm)
+            if isinstance(scores, dict):
+                return any(float(val) >= self.threshold for val in scores.values())
+            return False
+        except Exception as exc:
+            log_problem(f"openWakeWord predict fallback: {exc}")
+            return False
+
+
 class WakeListener(threading.Thread):
     """
-    Listens all the time for "Hey Vega". Uses the small Whisper model on short bits of sound.
+    Listens all the time for "Hey Vega". Uses the small Whisper model (and optional openWakeWord pre-filter) on short bits of sound.
     on_wake()          -> called when she hears her name (show "Yes?")
     on_command(text)   -> called with what you said after her name
     is_busy()          -> True while Vega is speaking or thinking (then she doesn't listen)
     """
 
+    SINGLE_WORD_COMMANDS = frozenset({
+        "stop", "mute", "unmute", "lock", "weather", "news", "help",
+        "pause", "resume", "sleep", "wake", "time", "date", "screenshot",
+    })
+
     def __init__(self, ears, on_wake, on_command, is_busy, on_error=None):
         super().__init__(daemon=True)
         self.ears, self.on_wake, self.on_command, self.is_busy, self.on_error = ears, on_wake, on_command, is_busy, on_error
+        self.oww_detector = OpenWakeWordDetector()
         self.strictness = "normal"  # "strict", "normal" or "easy" (Settings -> Hey Vega sensitivity)
         self.auto_send = True       # Hands-free auto-send enabled for voice commands
         self.on_near_miss = None    # called with what was heard when it *almost* heard "Hey Vega"
@@ -993,8 +1227,10 @@ class WakeListener(threading.Thread):
         self._stream_closed = threading.Event()
         self._stream_closed.set()
 
-    def pause_for_capture(self, timeout=2.0):
-        """Pause the always-on stream and wait until PortAudio releases the mic for a one-shot capture."""
+    def pause_for_capture(self, timeout=1.5):
+        """Pause the always-on stream and wait until PortAudio releases the mic for a one-shot capture.
+        The wait is short and bounded: the listener loop aborts any in-flight transcription as soon as
+        `paused` is set, so the manual mic never has to fight "Vega's listener" for the device."""
         self.paused.set()
         with self._stream_lock:
             active = self._stream_open
@@ -1100,7 +1336,7 @@ class WakeListener(threading.Thread):
 
     def direct_command(self, audio, loud_secs=1.0):
         """Window open: no 'Hey Vega' needed. Still ignores clicks, typing noise, one-word mumbles and other voices."""
-        if loud_secs < 0.8:  # click, tap, key, or short noise, not a command
+        if loud_secs < 0.35:  # click, tap, or tiny blip, not a spoken command (allow brief commands like 'open brave' or 'mute')
             return
 
         # Check overall audio RMS energy - reject pure silence / ambient hum
@@ -1111,16 +1347,13 @@ class WakeListener(threading.Thread):
         except Exception:
             pass
 
-        # Check if mic is owned by HUD tab or Vega is speaking or in 1000ms cooldown
+        # Check if Vega is speaking or in the echo cooldown
         try:
             vw = sys.modules.get("vega_webview") or sys.modules.get("__main__")
             if vw:
-                _MIC_OWNER = getattr(vw, "_MIC_OWNER", "")
                 mouth = getattr(vw, "mouth", None)
                 S = getattr(vw, "S", {})
-                if _MIC_OWNER in ("hud", "tts"):
-                    return
-                if (mouth and mouth.busy()) or (time.time() - S.get("last_spoke", 0.0) < 1.0):
+                if (mouth and mouth.busy()) or (time.time() - S.get("last_spoke", 0.0) < SPEECH_ECHO_COOLDOWN_SECONDS):
                     return
         except Exception:
             pass
@@ -1129,7 +1362,9 @@ class WakeListener(threading.Thread):
         try:
             from voice.friend_voice import is_sleeping, is_hey_vega_phrase, set_sleep_state
             if is_sleeping():
-                quick = _norm(self.ears.transcribe(audio[:int(SAMPLE_RATE * 5)], fast=True, prompt=None))
+                quick = _norm(self._abortable_call(self.ears.transcribe, audio[:int(SAMPLE_RATE * 5)], fast=True, prompt=None))
+                if self.paused.is_set():  # manual mic clicked mid-check: let the capture take the stream
+                    return
                 if is_hey_vega_phrase(quick):
                     set_sleep_state(False)
                     beep("wake")
@@ -1151,11 +1386,14 @@ class WakeListener(threading.Thread):
             pass
         # Always run a quick cheap pre-filter first (fast=True uses the small wake-word model).
         # This avoids sending every background sound to the full command model or to Google.
-        quick = _norm(self.ears.transcribe(audio[:int(SAMPLE_RATE * 5)], fast=True, prompt=None))
+        quick = _norm(self._abortable_call(self.ears.transcribe, audio[:int(SAMPLE_RATE * 5)], fast=True, prompt=None))
+        if self.paused.is_set():  # manual mic clicked mid-check: let the capture take the stream
+            return
         wake_chimed = find_wake(quick, loose=True) is not None
         if wake_chimed:
             beep("wake")
-        if len(quick.split()) < 2 or quick in self.JUNK:
+        quick_words = quick.split()
+        if (len(quick_words) < 2 and quick not in self.SINGLE_WORD_COMMANDS) or quick in self.JUNK:
             # Background noise, music, or ambient chatter: definitely not a command
             return
         try:
@@ -1171,7 +1409,9 @@ class WakeListener(threading.Thread):
             if g == "":  # Google heard NO human words - don't bother Whisper
                 log_problem("direct: google heard no words (ambient noise), ignoring")
                 return
-        text = g if g else self.ears.transcribe_command(audio)
+        text = g if g else self._abortable_call(self.ears.transcribe_command, audio)
+        if self.paused.is_set():  # manual mic took over: drop this turn, never hold the mic open
+            return
         t = _norm(text)
         if not t or t in self.JUNK:
             return
@@ -1241,6 +1481,29 @@ class WakeListener(threading.Thread):
 
     def set_enabled(self, on):
         (self.enabled.set if on else self.enabled.clear)()
+
+    def _abortable_call(self, fn, *args, **kwargs):
+        """Run a bounded transcription without ever holding the mic hostage: if a manual capture
+        (Mic button / /api/mic/start) pauses the listener while `fn` is still running, the result is
+        dropped and None returned so the input stream can close within the ~1.5 s pause window.
+        (The abandoned helper thread holds no microphone; it only computes on audio already captured.)"""
+        if self.paused.is_set():
+            return None
+        out = {}
+
+        def work():
+            try:
+                out["value"] = fn(*args, **kwargs)
+            except Exception as e:
+                log_problem(f"wake transcribe helper failed: {type(e).__name__}: {e}")
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        while t.is_alive():
+            if self.paused.is_set():
+                return None
+            t.join(0.1)
+        return out.get("value")
 
     def run(self):
         import sounddevice as sd
@@ -1345,15 +1608,16 @@ class WakeListener(threading.Thread):
                 try:
                     from voice.friend_voice import is_sleeping
                     vw = sys.modules.get("vega_webview") or sys.modules.get("__main__")
-                    _mic_owner = getattr(vw, "_MIC_OWNER", "") if vw else ""
                     _mouth = getattr(vw, "mouth", None) if vw else None
                     _S = getattr(vw, "S", {}) if vw else {}
-                    if is_sleeping() or _mic_owner in ("hud", "tts") or (_mouth and _mouth.busy()) or (time.time() - _S.get("last_spoke", 0.0) < 1.0):
+                    if is_sleeping() or (_mouth and _mouth.busy()) or (time.time() - _S.get("last_spoke", 0.0) < SPEECH_ECHO_COOLDOWN_SECONDS):
                         continue
                 except Exception:
                     pass
                 self.status("Understanding…")
-                text = self.ears.transcribe_command(audio)
+                text = self._abortable_call(self.ears.transcribe_command, audio)
+                if self.paused.is_set():  # manual mic took over: leave the stream so it can be captured
+                    continue
                 if not text:
                     self.status("")
                 if text:
@@ -1376,10 +1640,14 @@ class WakeListener(threading.Thread):
             if time.time() - getattr(self, "_last_check", 0) < 0.8:  # at most ~1 check a second
                 continue
             self._last_check = time.time()
+            # Optional low-CPU openWakeWord pre-signal when installed; always falls back cleanly to Whisper wake check.
+            oww_hit = self.oww_detector.detect(audio) if getattr(self, "oww_detector", None) and self.oww_detector.available else False
             # only the first 2.5 seconds can hold "Hey Vega", so check just that part: much faster
-            heard = self.ears.transcribe(audio[:int(SAMPLE_RATE * 2.5)], fast=True)
-            loose = self.strictness in ("easy", "very_easy")
-            rest = find_wake(heard, loose=loose) if heard else None
+            heard = self._abortable_call(self.ears.transcribe, audio[:int(SAMPLE_RATE * 2.5)], fast=True)
+            if self.paused.is_set():  # manual mic clicked mid-check: leave the stream so it can be captured
+                continue
+            loose = self.strictness in ("easy", "very_easy") or oww_hit
+            rest = find_wake(heard, loose=loose) if heard else ("" if oww_hit else None)
             if heard:
                 log_problem(f"heard: “{heard[:80]}” -> {'WAKE' if rest is not None else 'ignored'} ({self.strictness})")
             if rest is None:
@@ -1400,7 +1668,10 @@ class WakeListener(threading.Thread):
             if len(rest.split()) >= 2:
                 # "Hey Vega, what's the weather": hear it again with the better model, with NO wake-word hint
                 self.status("Understanding…")
-                text = self.ears.transcribe_command(audio, prompt=self.ears.hint.replace("Hey Vega", "").strip(" ,.") or ".")
+                text = self._abortable_call(self.ears.transcribe_command, audio,
+                                            prompt=self.ears.hint.replace("Hey Vega", "").strip(" ,.") or ".")
+                if self.paused.is_set():  # manual mic took over: drop this turn, never hold the mic open
+                    continue
                 cmd = find_wake(text, loose=loose) if text else None
                 second_ok = cmd is not None or (bool(text) and self.second_check_ok(text))
                 if not self.decide(audio, second_ok, heard, text):
@@ -1411,7 +1682,9 @@ class WakeListener(threading.Thread):
                 push_wake_event({"type": "wake_word_detected"})
                 self.on_command(cmd if cmd and len(cmd.split()) >= 2 else rest, audio)
             else:
-                again = self.ears.transcribe(audio[:int(SAMPLE_RATE * 2.5)], fast=True, prompt="Vega.")
+                again = self._abortable_call(self.ears.transcribe, audio[:int(SAMPLE_RATE * 2.5)], fast=True, prompt="Vega.")
+                if self.paused.is_set():  # manual mic took over: drop this turn, never hold the mic open
+                    continue
                 second_ok = find_wake(again, loose=loose) is not None or self.second_check_ok(again)
                 if not self.decide(audio, second_ok, heard, again):
                     self.near_miss(heard, again)

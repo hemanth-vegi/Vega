@@ -1082,8 +1082,8 @@ class App:
 
     def personalize(self):
         """Like ChatGPT's custom instructions: what Vega should know about you, and how she should answer."""
-        from vega_core import read_json, write_json
-        data = read_json("personal.json", {}) or {}
+        from vega_core import read_personal_json, write_personal_json
+        data = read_personal_json("personal.json", {}) or {}
         win = tk.Toplevel(self.root)
         win.title("Personalize Vega")
         win.configure(bg=C["bg"], padx=20, pady=16)
@@ -1110,7 +1110,12 @@ class App:
                  font=F_SMALL, bg=C["bg"], fg=C["muted"], anchor="w").pack(fill="x")
 
         def save():
-            write_json("personal.json", {k: b.get("1.0", "end").strip()[:4000] for k, b in boxes.items()})
+            existing = read_personal_json("personal.json", {}) or {}
+            if isinstance(existing, dict):
+                existing.update({k: b.get("1.0", "end").strip()[:4000] for k, b in boxes.items()})
+            else:
+                existing = {k: b.get("1.0", "end").strip()[:4000] for k, b in boxes.items()}
+            write_personal_json("personal.json", existing)
             win.destroy()
             self.system("Saved. I'll use this in every chat.")
 

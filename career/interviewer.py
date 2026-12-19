@@ -1,5 +1,5 @@
 """
-Vega v2.2 — Voice + HUD 10-Minute Mock Technical Interviewer.
+Vega v2.2 — Voice + Mock Technical Interviewer.
 Grounds technical and behavioral interview questions directly in:
 1. Candidate's verified Profile Vault projects (career_vault/profile.json).
 2. Selected Job Posting requirements (career_vault/jobs.db).

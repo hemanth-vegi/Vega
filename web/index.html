@@ -4,20 +4,22 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Vega</title>
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="highlight.css?v=2.7.3">
-  <link rel="stylesheet" href="style.css?v=2.7.5">
-  <link rel="stylesheet" href="hud.css?v=2.7.5">
-  <script src="marked.min.js?v=2.7.5"></script>
-  <script src="highlight.min.js?v=2.7.5"></script>
+  <link rel="icon" type="image/svg+xml" href="/vega_infinity.svg">
+  <link rel="icon" type="image/x-icon" href="/vega_infinity.ico">
+  <link rel="stylesheet" href="highlight.css?v=2026-12-19-v20">
+  <link rel="stylesheet" href="style.css?v=2026-12-19-v20">
+  <script src="marked.min.js?v=2026-12-19-v20"></script>
+  <script src="highlight.min.js?v=2026-12-19-v20"></script>
 </head>
-<body class="dark-theme">
+<body class="dark-theme" data-theme="dark">
   <div id="app-container">
     <!-- LEFT SIDEBAR -->
     <aside id="sidebar">
       <div class="sidebar-header">
         <div class="brand">
-          <div class="brand-avatar">V</div>
+          <div class="brand-avatar" aria-hidden="true">
+            <img src="/vega_infinity.svg" alt="" width="28" height="28">
+          </div>
           <div class="brand-info">
             <span class="brand-name">Vega</span>
             <span class="brand-version">v2.0</span>
@@ -155,6 +157,16 @@
             <span id="status-badge-text">Ready</span>
           </div>
 
+          <!-- Collapse to the floating pill (dock bottom-center above the taskbar) -->
+          <button id="mini-pill-btn" class="icon-btn" title="Collapse to the floating pill">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="9" width="20" height="7" rx="3.5"></rect>
+              <circle cx="8" cy="12.5" r="1.4" fill="currentColor" stroke="none"></circle>
+              <line x1="13" y1="10.8" x2="13" y2="14.2"></line>
+              <line x1="17" y1="10.8" x2="17" y2="14.2"></line>
+            </svg>
+          </button>
+
           <!-- Quick Settings Trigger Button -->
           <button id="quick-settings-btn" class="quick-settings-trigger" title="Quick Settings & Controls">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -219,176 +231,23 @@
         </div>
       </header>
 
-      <!-- AI MEETING NOTE BANNER -->
+      <!-- AI MEETING NOTE BANNER (Compact & Unobtrusive Pill Bar) -->
       <div id="meeting-note-banner" class="meeting-note-banner" role="region" aria-label="AI Meeting Note Recorder">
         <div class="meeting-note-info">
           <span class="meeting-note-dot" id="meeting-note-dot"></span>
           <span id="meeting-note-status" class="meeting-note-status">AI Meeting Notes ready · click to capture audio notes</span>
         </div>
-        <button type="button" id="meeting-note-btn" class="meeting-note-btn" title="Start or stop AI Meeting Note recording">
-          Start AI Meeting Note
-        </button>
-        <button type="button" id="meeting-study-btn" class="mini-btn" style="margin-left:8px; display:inline-flex; align-items:center; gap:6px;" title="Extract study flashcards & schedule deadlines">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1-2.5-2.5Z"/><path d="M6 6h10M6 10h10"/></svg>
-          Study Flashcards
-        </button>
-      </div>
-
-      <!-- COMPACT VOICE & HUD CONTROL BAR (Unified into Chat Workspace) -->
-      <div id="compact-hud-bar" class="compact-hud-bar" role="region" aria-label="Vega Voice and Telemetry Control Bar">
-        <div class="compact-hud-left">
-          <div id="hud-compact-status" class="compact-hud-pill idle" title="Live Voice State (Click to toggle Silent Mode)">
-            <span class="hud-status-dot"></span>
-            <span id="hud-compact-status-text">Idle</span>
-          </div>
-          <span id="hud-compact-engine" class="compact-engine-badge" title="Active Neural Voice Engine">Edge-TTS (Neural)</span>
-        </div>
-
-        <div id="hud-compact-telemetry" class="compact-hud-telemetry" title="Workstation Telemetry & Active AI Brain">
-          <span class="telemetry-compact-item" id="hud-compact-cpu">CPU --%</span>
-          <span class="telemetry-compact-sep">·</span>
-          <span class="telemetry-compact-item" id="hud-compact-ram">RAM --G</span>
-          <span class="telemetry-compact-sep">·</span>
-          <span class="telemetry-compact-item highlight" id="hud-compact-vram">VRAM --M</span>
-          <span class="telemetry-compact-sep">·</span>
-          <span class="telemetry-compact-item" id="hud-actual-brain">Ready</span>
-        </div>
-
-        <div class="compact-hud-actions">
-          <button type="button" id="hud-btn-focus-orb" class="compact-hud-btn primary-glow" title="Toggle Dedicated In-Chat Voice Focus Mode with VEGA Orb">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="4" r="1.5"/><circle cx="12" cy="20" r="1.5"/></svg>
-            <span>Focus Orb</span>
+        <div class="meeting-note-actions">
+          <button type="button" id="meeting-note-btn" class="meeting-note-btn" title="Start or stop AI Meeting Note recording">
+            Start AI Meeting Note
           </button>
-          <details class="compact-hud-tools">
-            <summary class="compact-hud-btn" aria-label="Open secondary tools">Tools</summary>
-            <div class="compact-hud-tools-menu">
-              <button type="button" id="hud-pill-interview" class="compact-hud-btn hud-pill-interview-btn" title="Start 10-minute mock interview session">🎯 Mock Interview</button>
-              <button type="button" id="hud-pill-screen" class="compact-hud-btn hud-pill-screen-btn" title="Analyze active screen with Gemini Vision">🖥️ Look at Screen</button>
-              <button type="button" id="hud-pill-clipboard" class="compact-hud-btn hud-pill-clipboard-btn" title="Diagnose copied error or code from clipboard">📋 Explain Clipboard</button>
-              <button type="button" id="hud-pill-coach" class="compact-hud-btn hud-pill-coach-btn" title="Toggle Interview English phrasing tips">💡 English Coach: OFF</button>
-            </div>
-          </details>
-          <button type="button" id="hud-pill-persona" class="compact-hud-btn hud-pill-persona-btn" title="Toggle between Friend & Pro Persona">👥 Persona: Friend</button>
-          <button type="button" id="hud-pill-sleep" class="compact-hud-btn hud-pill-sleep-btn" title="Toggle between Silent Sleep Mode and Active Listening">🌙 Go Silent</button>
-          <button type="button" id="hud-interrupt-compact-btn" class="compact-hud-btn danger" title="Stop audio playback and active thinking">⏹ Stop</button>
-          <button type="button" id="hud-interrupt-btn" class="compact-hud-btn danger" style="display:none;" title="Stop audio playback and active thinking" aria-hidden="true">⏹ Stop</button>
-        </div>
-      </div>
-
-      <!-- ARC REACTOR HUD / VOICE FOCUS VIEW -->
-      <div id="hud-view">
-        <div class="hud-grid-overlay"></div>
-        <div id="hud-stat-streak" class="hidden"></div>
-        <button type="button" id="hud-btn-back-to-chat" class="hud-pill-btn primary hud-back-to-chat-btn" title="Return to full Chat conversation">← Back to Chat</button>
-
-        <!-- Top Panel: Core Telemetry -->
-        <div class="hud-telemetry-panel hud-panel-top">
-          <div>
-            <div class="hud-stat-title">CPU Load</div>
-            <div id="hud-stat-cpu" class="hud-stat-value">--%</div>
-          </div>
-          <div>
-            <div class="hud-stat-title">Memory Allocation</div>
-            <div id="hud-stat-ram" class="hud-stat-value">-- GB</div>
-          </div>
-          <div>
-            <div class="hud-stat-title">NVIDIA VRAM & GPU</div>
-            <div id="hud-stat-vram" class="hud-stat-value highlight">-- MB</div>
-          </div>
-          <div>
-            <div class="hud-stat-title">Selected AI Brain</div>
-            <select id="hud-brain-select" class="hud-brain-selector" aria-label="Focus Orb AI brain selector"></select>
-            <div id="hud-stat-model" class="hud-stat-value">Local model: not loaded</div>
-          </div>
-        </div>
-
-        <!-- Left Panel: Live Side Strip -->
-        <div id="hud-side-strip" class="hud-telemetry-panel hud-panel-left">
-          <div class="hud-stat-title">Open Tasks & Reminders</div>
-          <div id="hud-strip-tasks" class="hud-stat-value highlight">0 Pending</div>
-          <div style="margin-top:10px;" class="hud-stat-title">Network Mode</div>
-          <div id="hud-strip-network" class="hud-stat-value">Online 5-Brain</div>
-          <div style="margin-top:10px;" class="hud-stat-title">Persona Mode</div>
-          <div id="hud-strip-persona" class="hud-stat-value highlight">Friend (Telugu/Tenglish)</div>
-          <div style="margin-top:10px;" class="hud-stat-title">English Coach</div>
-          <div id="hud-strip-coach" class="hud-stat-value">OFF</div>
-        </div>
-
-        <!-- Central Arc Reactor Assembly -->
-        <div class="reactor-assembly">
-          <div class="reactor-ring-outer ambient-pulse"></div>
-          <div class="reactor-ring-mid ambient-pulse"></div>
-          <div class="reactor-ring-inner ambient-pulse"></div>
-          <div id="reactor-core" class="reactor-core ambient-pulse" title="Click core to trigger voice listening">
-            <span class="core-label">VEGA</span>
-          </div>
-        </div>
-        <div class="hud-bottom-stack">
-          <div class="hud-mode-pill-wrap">
-            <span id="hud-state-badge" class="hud-state-badge">IDLE</span>
-            <span id="hud-active-mode-badge" class="hud-mode-badge" style="cursor: pointer;" title="Click to toggle Chat / Work Mode">CHAT MODE</span>
-          </div>
-
-          <!-- Quick Action Pills below the reactor -->
-          <div class="hud-quick-pills">
-            <button type="button" id="hud-pill-persona-focus" class="hud-pill-btn hud-pill-persona-btn" title="Toggle between Friend & Pro Persona">👥 Persona: Friend</button>
-          </div>
-
-          <!-- Bottom Panel: Live Transcript & Input Bar -->
-          <div class="hud-telemetry-panel hud-panel-bottom">
-            <div class="hud-stat-title">Real-Time Voice Stream & Transcript</div>
-            <div id="hud-transcript" class="hud-transcript-text">"Listening for 'Hey Vega' or voice commands..."</div>
-
-            <!-- HUD Text Input Bar for quiet environments -->
-            <div class="hud-input-bar">
-              <input type="text" id="hud-text-input" name="hud-text-input" class="hud-text-input" placeholder="Type a message or command for Vega..." aria-label="Type a message or command for Vega" />
-              <button type="button" id="hud-text-send-btn" class="hud-input-btn primary" title="Send message to Vega">Send</button>
-              <button type="button" id="hud-mic-btn" class="hud-input-btn" title="Toggle microphone listening">🎙️ Mic</button>
-              <button type="button" id="hud-bottom-stop-btn" class="hud-input-btn danger" title="Stop Vega speech / generation">⏹ Stop</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Right Panel: Audio & Biometrics -->
-        <div class="hud-telemetry-panel hud-panel-right">
-          <div class="hud-stat-title">Voice Pipeline</div>
-          <div id="hud-stat-voice-pipeline" class="hud-stat-value highlight">Edge-TTS / Groq STT</div>
-          <div style="margin-top:8px;" class="hud-stat-title">Voice Engine</div>
-          <div id="hud-stat-voice-engine" class="hud-stat-value highlight">Edge-TTS (Neural)</div>
-          <div style="margin-top:8px;" class="hud-stat-title">Speaker Biometrics</div>
-          <div class="hud-stat-value">Voiceprint Active</div>
-          <div style="margin-top:8px;" class="hud-stat-title">Orchestrator Bridge</div>
-          <div id="hud-stat-orchestrator" class="hud-stat-value">Ready (Port 8765)</div>
-        </div>
-
-        <!-- Mock Interview Overlay inside HUD -->
-        <div id="hud-interview-overlay" class="hud-interview-overlay hidden">
-          <div class="hud-interview-card">
-            <div class="hud-interview-header">
-              <div class="hud-interview-title-wrap">
-                <span class="hud-interview-badge">10-MIN MOCK INTERVIEW</span>
-                <h3 id="hud-interview-role">DevOps & Cloud Engineer</h3>
-                <span id="hud-interview-company" class="hud-interview-sub">Target Cloud Tech</span>
-              </div>
-              <div class="hud-interview-meta">
-                <span id="hud-interview-step" class="interview-step-pill">Question 1 / 5</span>
-                <button type="button" id="hud-interview-exit-btn" class="mini-btn" title="End Interview Session">Exit</button>
-              </div>
-            </div>
-            <div class="hud-interview-body">
-              <div class="hud-interview-qtype" id="hud-interview-qtype">Core Technical Competency</div>
-              <div class="hud-interview-question" id="hud-interview-question">Loading interview question...</div>
-              <div id="hud-interview-feedback" class="hud-interview-feedback hidden"></div>
-            </div>
-            <div class="hud-interview-footer">
-              <div class="hud-interview-input-wrap">
-                <textarea id="hud-interview-answer-input" name="hud-interview-answer-input" rows="2" placeholder="Type your answer, or speak clearly via microphone..." aria-label="Type your interview answer"></textarea>
-                <button type="button" id="hud-interview-submit-btn" class="primary-btn mini-btn">Submit Answer</button>
-                <button type="button" id="hud-interview-next-btn" class="secondary-btn mini-btn hidden">Next Question</button>
-                <button type="button" id="hud-interview-end-btn" class="mini-btn">End Interview</button>
-              </div>
-            </div>
-          </div>
+          <button type="button" id="meeting-study-btn" class="mini-btn meeting-study-pill" title="Extract study flashcards & schedule deadlines">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1-2.5-2.5Z"/><path d="M6 6h10M6 10h10"/></svg>
+            <span>Study Flashcards</span>
+          </button>
+          <button type="button" id="meeting-note-dismiss-btn" class="meeting-note-dismiss-btn" title="Hide quick actions bar" aria-label="Hide AI Meeting Notes bar">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
         </div>
       </div>
 
@@ -423,29 +282,32 @@
       <div id="messages-container">
         <!-- WELCOME SCREEN -->
         <div id="welcome-screen">
-          <div class="welcome-badge">VEGA</div>
+          <div class="welcome-emblem" aria-hidden="true">
+            <img src="/vega_infinity.svg" alt="" width="46" height="46">
+          </div>
+          <div class="welcome-badge">VEGA STUDIO</div>
           <h1 id="welcome-heading">Welcome to Vega</h1>
-          <p class="welcome-sub">How can I assist you with your studies, code, or laptop today?</p>
+          <p class="welcome-sub">Hey! What are we building or exploring today?</p>
           <div class="suggestion-grid">
-            <div class="card" id="card-briefing">
-              <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M13 2 5 13h6l-1 9 9-12h-6l1-8Z"/></svg></div>
-              <div class="card-title">Morning Briefing</div>
-              <div class="card-desc">Weather, tasks, reminders, and daily news</div>
+            <div class="card" id="card-briefing" role="button" tabindex="0">
+              <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg></div>
+              <div class="card-title">What’s on my screen?</div>
+              <div class="card-desc">Inspect my active window, summarize, or help debug</div>
             </div>
-            <div class="card" id="card-python">
-              <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3c-4 0-6 2-6 5v3h8v2H6c-2 0-3 1-3 3s1 4 4 4h3v-3c0-2 1-3 3-3h5c2 0 3-2 3-5s-2-6-6-6h-3Z"/><circle cx="9" cy="6" r=".6"/><circle cx="16" cy="18" r=".6"/></svg></div>
-              <div class="card-title">Python Code</div>
-              <div class="card-desc">Monitor CPU & GPU usage with step-by-step notes</div>
+            <div class="card" id="card-python" role="button" tabindex="0">
+              <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/></svg></div>
+              <div class="card-title">Scan India tech internships</div>
+              <div class="card-desc">Find fresh verified SWE, Cloud &amp; DevOps openings</div>
             </div>
-            <div class="card" id="card-tenglish">
-              <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4V5Z"/><path d="M8 9h8M8 12h5"/></svg></div>
-              <div class="card-title">Tenglish Chat</div>
-              <div class="card-desc">Natural Telugu-English conversation & study</div>
+            <div class="card" id="card-tenglish" role="button" tabindex="0">
+              <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/><path d="M4 6h5M6.5 3.5v5"/></svg></div>
+              <div class="card-title">Switch to VS Code &amp; lower volume</div>
+              <div class="card-desc">Run fast desktop actions and system controls hands-free</div>
             </div>
-            <div class="card" id="card-lablog">
-              <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M2 20h20M9 17l-1 3m7-3 1 3"/></svg></div>
-              <div class="card-title">DevOps & Lab Log</div>
-              <div class="card-desc">Linux, Docker, and practical milestone tracking</div>
+            <div class="card" id="card-lablog" role="button" tabindex="0">
+              <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></div>
+              <div class="card-title">Find my resume</div>
+              <div class="card-desc">Locate local resume drafts, PDFs, or tailor a new one</div>
             </div>
           </div>
         </div>
@@ -607,29 +469,35 @@
           </div>
         </div>
 
-        <!-- GMAIL LABEL SYNC & STATUS BAR (Read-Only) -->
-        <div class="career-gmail-sync-bar" id="career-gmail-bar">
-          <div class="gmail-bar-left">
+        <!-- GMAIL LABEL SYNC & STATUS BAR (Read-Only, Compact & Collapsible when Unconfigured) -->
+        <div class="career-gmail-sync-bar is-compact" id="career-gmail-bar">
+          <div class="gmail-bar-summary">
             <span class="gmail-logo-badge">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
               <span>Gmail Label Sync</span>
             </span>
             <span id="gmail-status-pill" class="gmail-status-pill status-unconfigured">Unconfigured</span>
-            <div class="gmail-label-input-wrap">
-              <label for="gmail-target-label">Label:</label>
-              <input type="text" id="gmail-target-label" name="gmail-target-label" class="gmail-label-input" value="Vega-Career" title="Syncs strictly from this single Gmail label" aria-label="Target Gmail label" />
-            </div>
-            <label class="gmail-calendar-toggle" for="gmail-calendar-toggle" title="Opt-in: automatically create reminders & Google Calendar events for OA/interview deadlines">
-              <input type="checkbox" id="gmail-calendar-toggle" name="gmail-calendar-toggle" aria-label="Toggle Google Calendar deadlines" />
-              <span>Calendar Deadlines</span>
-            </label>
+            <button type="button" id="gmail-bar-expand-btn" class="mini-btn gmail-expand-toggle" aria-expanded="false">Configure ▾</button>
           </div>
-          <div class="gmail-bar-right">
-            <button type="button" id="gmail-sync-btn" class="mini-btn sync-gmail-btn">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/></svg>
-              <span>Sync Label Now</span>
-            </button>
-            <button type="button" id="gmail-setup-toggle-btn" class="mini-btn setup-toggle-btn">Setup Guide ▾</button>
+          <div class="gmail-bar-details" id="gmail-bar-details">
+            <div class="gmail-bar-left">
+              <div class="gmail-label-input-wrap">
+                <label for="gmail-target-label">Label:</label>
+                <input type="text" id="gmail-target-label" name="gmail-target-label" class="gmail-label-input" value="Vega-Career" title="Syncs strictly from this single Gmail label" aria-label="Target Gmail label" />
+              </div>
+              <label class="gmail-calendar-toggle vega-switch-inline" for="gmail-calendar-toggle" title="Opt-in: automatically create reminders & Google Calendar events for OA/interview deadlines">
+                <input type="checkbox" id="gmail-calendar-toggle" name="gmail-calendar-toggle" class="vega-toggle-input" aria-label="Toggle Google Calendar deadlines" />
+                <span class="vega-toggle-track" aria-hidden="true"></span>
+                <span>Calendar Deadlines</span>
+              </label>
+            </div>
+            <div class="gmail-bar-right">
+              <button type="button" id="gmail-sync-btn" class="mini-btn sync-gmail-btn">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/></svg>
+                <span>Sync Label Now</span>
+              </button>
+              <button type="button" id="gmail-setup-toggle-btn" class="mini-btn setup-toggle-btn">Setup Guide ▾</button>
+            </div>
           </div>
         </div>
 
@@ -674,11 +542,20 @@
         <!-- 1. FEED & SCANNER SUB-VIEW -->
         <div id="career-view-feed" class="career-subview">
           <div class="career-dropin-card">
+            <div id="career-scan-wave" class="vega-wave career-scan-wave" aria-hidden="true">
+              <svg class="vega-wave-layer vega-wave-primary" viewBox="0 0 600 12" preserveAspectRatio="none">
+                <path d="M 0 6 Q 37.5 1.2, 75 6 T 150 6 T 225 6 T 300 6 T 375 6 T 450 6 T 525 6 T 600 6" fill="none" stroke="#f43f5e" stroke-width="2.1" stroke-linecap="round"></path>
+              </svg>
+              <svg class="vega-wave-layer vega-wave-secondary" viewBox="0 0 600 12" preserveAspectRatio="none">
+                <path d="M 0 6 Q 25 10.6, 50 6 T 100 6 T 150 6 T 200 6 T 250 6 T 300 6 T 350 6 T 400 6 T 450 6 T 500 6 T 550 6 T 600 6" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-linecap="round"></path>
+              </svg>
+            </div>
             <div class="dropin-header">
               <h4>Quick Opportunity Scan & Scam Check</h4>
               <div class="feed-controls-group">
-                <label class="adzuna-checkbox-label" for="career-include-adzuna" title="Adzuna requires manual trigger to preserve API quota">
-                  <input type="checkbox" id="career-include-adzuna" name="career-include-adzuna" aria-label="Include Adzuna feeds" />
+                <label class="adzuna-checkbox-label vega-switch-inline" for="career-include-adzuna" title="Adzuna requires manual trigger to preserve API quota">
+                  <input type="checkbox" id="career-include-adzuna" name="career-include-adzuna" class="vega-toggle-input" aria-label="Include Adzuna feeds" />
+                  <span class="vega-toggle-track" aria-hidden="true"></span>
                   <span>Include Adzuna (Manual)</span>
                 </label>
                 <button id="career-scan-btn" class="primary-btn">
@@ -702,16 +579,64 @@
           </div>
 
           <div class="career-feed-container">
+            <!-- Live Scan Telemetry Bar + Manage Watchlist Drawer Toggle -->
+            <div class="career-telemetry-bar" id="career-telemetry-bar">
+              <div class="career-telemetry-text">
+                <span class="telemetry-dot" id="career-telemetry-dot"></span>
+                <span id="career-telemetry-summary">Ready — India Tech &amp; GCC Radar (Greenhouse · Lever · Ashby · SmartRecruiters · Workable)</span>
+              </div>
+              <div class="career-telemetry-actions">
+                <button type="button" id="career-force-refresh-btn" class="mini-btn" title="Bypass 15-min board cache and re-fetch live ATS feeds">Force Refresh</button>
+                <button type="button" id="career-watchlist-toggle-btn" class="mini-btn">Manage ATS Watchlist ▾</button>
+              </div>
+            </div>
+
+            <!-- Collapsible Manage ATS Watchlist Drawer -->
+            <div id="career-watchlist-drawer" class="watchlist-drawer hidden">
+              <div class="watchlist-drawer-header">
+                <h5>Tracked Company ATS Boards <span id="career-watchlist-count" class="pill-count"></span></h5>
+                <span id="career-watchlist-status" class="career-status-text"></span>
+              </div>
+              <div class="watchlist-add-row">
+                <input type="text" id="wl-company-input" class="career-input" placeholder="Company name (e.g. Freshworks)" aria-label="Watchlist company name" />
+                <select id="wl-ats-select" class="watchlist-select" aria-label="ATS provider">
+                  <option value="greenhouse">Greenhouse</option>
+                  <option value="lever">Lever</option>
+                  <option value="ashby">Ashby</option>
+                  <option value="smartrecruiters">SmartRecruiters</option>
+                  <option value="workable">Workable</option>
+                </select>
+                <input type="text" id="wl-slug-input" class="career-input" placeholder="Board slug (e.g. Freshworks)" aria-label="Watchlist board slug" />
+                <button type="button" id="wl-validate-btn" class="mini-btn">Validate Slug</button>
+                <button type="button" id="wl-add-btn" class="primary-btn mini-btn">Add Board</button>
+              </div>
+              <div id="career-watchlist-chips" class="watchlist-chips-grid"></div>
+            </div>
+
             <div class="career-feed-header-row">
-              <h4 class="section-title">Discovered Opportunities & Direct Ingests</h4>
-              <div class="career-filter-pills" id="career-filter-pills" role="tablist">
-                <button type="button" class="career-filter-pill active" data-filter="promising">Promising & Safe <span class="pill-count" id="count-promising"></span></button>
-                <button type="button" class="career-filter-pill" data-filter="internships">Internships <span class="pill-count" id="count-internships"></span></button>
-                <button type="button" class="career-filter-pill" data-filter="fresher">Fresher / Entry <span class="pill-count" id="count-fresher"></span></button>
-                <button type="button" class="career-filter-pill" data-filter="fake">Fake / Quarantined <span class="pill-count" id="count-fake"></span></button>
-                <button type="button" class="career-filter-pill" data-filter="all">All <span class="pill-count" id="count-all"></span></button>
-                <button type="button" class="career-filter-pill toggle-pill" id="career-india-toggle" title="Filter strictly for jobs in India or Indian tech hubs">India Only</button>
-                <button type="button" class="career-filter-pill toggle-pill" id="career-worldwide-remote-toggle" title="Filter strictly for unrestricted worldwide global remote roles">Worldwide Remote</button>
+              <h4 class="section-title">Discovered Opportunities &amp; Direct Ingests</h4>
+              <div class="career-filter-groups" id="career-filter-pills">
+                <div class="career-filter-row" role="tablist" aria-label="Track and fit filters">
+                  <span class="career-filter-group-label">Track / Fit</span>
+                  <button type="button" class="career-filter-pill active" data-filter="promising" title="High-signal tech roles (excludes HR, Recruitment, Audit, Sales, Legal, Finance, PM noise)">Tech Matches <span class="pill-count" id="count-promising"></span></button>
+                  <button type="button" class="career-filter-pill" data-filter="internships">Internships <span class="pill-count" id="count-internships"></span></button>
+                  <button type="button" class="career-filter-pill" data-filter="fresher">Fresher / Entry (0–1y) <span class="pill-count" id="count-fresher"></span></button>
+                  <button type="button" class="career-filter-pill" data-filter="devops">DevOps &amp; Cloud <span class="pill-count" id="count-devops"></span></button>
+                  <button type="button" class="career-filter-pill" data-filter="swe">SWE &amp; Python <span class="pill-count" id="count-swe"></span></button>
+                </div>
+                <div class="career-filter-row" aria-label="Region filters">
+                  <span class="career-filter-group-label">Region</span>
+                  <button type="button" class="career-filter-pill toggle-pill region-pill active" id="career-india-remote-toggle" data-region="india_remote" title="Includes India tech hubs plus India-eligible APAC / Worldwide Remote roles">India + Remote <span class="pill-count" id="count-india-remote"></span></button>
+                  <button type="button" class="career-filter-pill toggle-pill region-pill" id="career-india-toggle" data-region="india" title="Filter strictly for jobs in India or Indian tech hubs (Bengaluru, Hyderabad, Chennai, Pune, Mumbai, Delhi NCR, Noida, Gurugram)">India Only <span class="pill-count" id="count-india"></span></button>
+                  <button type="button" class="career-filter-pill toggle-pill region-pill" id="career-worldwide-remote-toggle" data-region="worldwide_remote" title="Filter for India-eligible unrestricted global remote &amp; APAC roles">Worldwide / APAC Remote <span class="pill-count" id="count-worldwide-remote"></span></button>
+                </div>
+                <div class="career-filter-row" aria-label="Trust and freshness filters">
+                  <span class="career-filter-group-label">Trust / Age</span>
+                  <button type="button" class="career-filter-pill toggle-pill trust-pill" id="career-fresh-toggle" data-trust="fresh" title="Show only postings released within the last 14 days">Fresh (≤14d) <span class="pill-count" id="count-fresh"></span></button>
+                  <button type="button" class="career-filter-pill toggle-pill trust-pill active" id="career-hide-stale-toggle" data-trust="hide_stale" title="Hide postings older than 45 days (Possible Ghost jobs)">Hide Stale / Ghost <span class="pill-count" id="count-stale"></span></button>
+                  <button type="button" class="career-filter-pill" data-filter="fake" data-trust="fake" title="Strictly real scam indicators (fees, WhatsApp/Telegram-only, shady domains, MLM)">Fake / Quarantined <span class="pill-count" id="count-fake"></span></button>
+                  <button type="button" class="career-filter-pill" data-filter="all">All <span class="pill-count" id="count-all"></span></button>
+                </div>
               </div>
             </div>
             <div id="career-feed-cards" class="career-cards-grid"></div>
@@ -779,10 +704,6 @@
                 <div class="interview-prep-box">
                   <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
                     <h5>Technical Interview Prep (Tied to Your Real Projects)</h5>
-                    <button id="career-start-mock-btn" class="primary-btn mini-btn" title="Launch 10-Minute Voice/HUD Mock Interview grounded in this job">
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
-                      <span>Launch Mock Interview</span>
-                    </button>
                   </div>
                   <div id="inspector-interview-questions" class="interview-questions-list"></div>
                 </div>
@@ -1207,6 +1128,14 @@
         </div>
 
         <div class="input-card">
+          <div id="composer-wave" class="vega-wave composer-wave" aria-hidden="true">
+            <svg class="vega-wave-layer vega-wave-primary" viewBox="0 0 600 12" preserveAspectRatio="none">
+              <path d="M 0 6 Q 37.5 1.2, 75 6 T 150 6 T 225 6 T 300 6 T 375 6 T 450 6 T 525 6 T 600 6" fill="none" stroke="#f43f5e" stroke-width="2.1" stroke-linecap="round"></path>
+            </svg>
+            <svg class="vega-wave-layer vega-wave-secondary" viewBox="0 0 600 12" preserveAspectRatio="none">
+              <path d="M 0 6 Q 25 10.6, 50 6 T 100 6 T 150 6 T 200 6 T 250 6 T 300 6 T 350 6 T 400 6 T 450 6 T 500 6 T 550 6 T 600 6" fill="none" stroke="#fb7185" stroke-width="1.5" stroke-linecap="round"></path>
+            </svg>
+          </div>
           <!-- Attach Files / Screenshots (Multiple files and screenshots supported) -->
           <input type="file" id="file-input" name="file-input" style="display: none;" multiple aria-label="Attach files or screenshots">
           <button id="attach-btn" title="Attach multiple files or screenshots (Ctrl+V to paste screenshots, or drag & drop)">
@@ -1261,7 +1190,7 @@
           </button>
         </div>
         <div id="transcription-status" class="transcription-status" role="status" aria-live="polite">Hands-free voice active · auto-sending commands</div>
-        <div id="composer-caption" class="input-caption">Say “Hey Vega” · Talk: Ctrl+Alt+V · Open: Ctrl+Alt+Space</div>
+        <div id="composer-caption" class="input-caption">Say “Hey Vega” · Ctrl+Alt+K for quick pill</div>
       </div>
     </main>
 
@@ -1448,7 +1377,7 @@
             </select>
             <button id="vega-voice-test" type="button" class="mini-btn accent">Test Voice</button>
           </div>
-          <div id="vega-voice-status" class="setting-hint" role="status" aria-live="polite">Chat and Focus Orb use the same voice.</div>
+          <div id="vega-voice-status" class="setting-hint" role="status" aria-live="polite">Chat and the floating pill use the same voice.</div>
         </div>
 
         <div class="setting-row">
@@ -1580,8 +1509,9 @@
             <span>without use</span>
           </div>
           <div class="inline-row" style="margin-top: 6px;">
-            <label style="display:flex; align-items:center; gap:8px; cursor:pointer;" for="lock-on-start-check">
-              <input type="checkbox" id="lock-on-start-check" name="lock-on-start-check" aria-label="Lock Vega on startup">
+            <label class="vega-switch-inline" for="lock-on-start-check">
+              <input type="checkbox" id="lock-on-start-check" name="lock-on-start-check" class="vega-toggle-input" aria-label="Lock Vega on startup">
+              <span class="vega-toggle-track" aria-hidden="true"></span>
               <span>Lock Vega on startup</span>
             </label>
           </div>
@@ -1862,13 +1792,13 @@
     </div>
   </div>
 
-  <script src="api_client.js?v=2.7.5"></script>
-  <script src="lablog.js?v=2.7.5"></script>
+  <script src="api_client.js?v=2026-12-19-v20"></script>
+  <script src="audio.js?v=2026-12-19-v20"></script>
+  <script src="lablog.js?v=2026-12-19-v20"></script>
   <script>window.VegaFrontendVersion = "__VEGA_BUILD_VERSION__";</script>
-  <script src="settings.js?v=2.7.5"></script>
-  <script src="app.js?v=2.7.5"></script>
-  <script src="work_mode.js?v=2.7.5"></script>
-  <script src="career.js?v=2.7.5"></script>
-  <script src="hud.js?v=2.7.5"></script>
+  <script src="settings.js?v=2026-12-19-v20"></script>
+  <script src="app.js?v=2026-12-19-v20"></script>
+  <script src="work_mode.js?v=2026-12-19-v20"></script>
+  <script src="career.js?v=2026-12-19-v20"></script>
 </body>
 </html>

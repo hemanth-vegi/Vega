@@ -1581,3 +1581,7 @@ class AgentTaskManager:
             if not isinstance(records, list):
                 raise AgentTaskError("The redacted audit file has an invalid format.")
             return records[-200:]
+
+
+# Phase 8: Friendly multi-step desktop agent planner across browser, files, IDEs & system tools.
+from vega_agent_planner import DesktopAgentPlanner, MAX_PLANNER_STEPS  # noqa: E402,F401

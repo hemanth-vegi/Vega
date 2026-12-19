@@ -159,6 +159,14 @@ def load_env_keys(env_path: Optional[str] = None) -> Dict[str, str]:
     return keys
 
 
+def resolve_gemini_api_key(config: Optional[Dict[str, Any]] = None) -> str:
+    """Resolve Gemini credentials using Vega settings, then the shared env aliases."""
+    configured_key = str((config or {}).get("gemini_api_key") or "").strip()
+    if configured_key:
+        return configured_key
+    return str(load_env_keys().get("gemini") or "").strip()
+
+
 def _key_signature(key: str) -> str:
     return hashlib.sha256(str(key).encode("utf-8")).hexdigest()
 
@@ -186,21 +194,15 @@ def check_internet_connectivity(host: str = "1.1.1.1", port: int = 53, timeout: 
         return _CONNECTIVITY_CACHE["is_online"]
 
     is_online = False
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-        sock.connect((host, port))
-        sock.close()
-        is_online = True
-    except Exception:
+    for check_host, check_port in ((host, port), ("8.8.8.8", 53)):
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(timeout)
-            sock.connect(("8.8.8.8", 53))
-            sock.close()
-            is_online = True
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect((check_host, check_port))
+                is_online = True
+                break
         except Exception:
-            is_online = False
+            continue
 
     _CONNECTIVITY_CACHE["last_check"] = now
     _CONNECTIVITY_CACHE["is_online"] = is_online
@@ -864,6 +866,8 @@ def chat_gemini(
             last_user_idx = i
 
     for i, m in enumerate(msg_list):
+        if m.get("role") == "system" and system_instruction:
+            continue
         role = "user" if m.get("role") == "user" else "model"
         text = m.get("content", "")
         parts: List[Dict[str, Any]] = [{"text": text}]
@@ -933,9 +937,15 @@ def chat_gemini(
         }
 
     current_model = model
-    endpoint = f"{url_base}/{current_model}:generateContent?key={key}"
+    endpoint = f"{url_base}/{current_model}:generateContent"
     try:
-        res = requests.post(endpoint, json=payload, timeout=CLOUD_REQUEST_TIMEOUT)
+        timeout = (4, 20) if images else CLOUD_REQUEST_TIMEOUT
+        res = requests.post(
+            endpoint,
+            json=payload,
+            headers={"x-goog-api-key": key},
+            timeout=timeout,
+        )
         if res.status_code == 200:
             data = res.json()
             cand = data.get("candidates", [{}])[0]
@@ -948,8 +958,12 @@ def chat_gemini(
                 "status": "success",
                 "status_code": 200
             }
-        logger.warning("Gemini %s returned HTTP %d", current_model, res.status_code)
-        return {"error": f"Gemini error HTTP {res.status_code}", "status_code": res.status_code}
+        reason = _gemini_error_reason(res, key)
+        logger.warning("Gemini HTTP %d: %s", res.status_code, reason)
+        return {
+            "error": f"Gemini HTTP {res.status_code}: {reason}",
+            "status_code": res.status_code,
+        }
     except requests.exceptions.Timeout:
         logger.warning("Gemini %s request timed out", current_model)
         return {"error": "Gemini request timed out", "status_code": 408}
@@ -959,6 +973,26 @@ def chat_gemini(
     except Exception as exc:
         logger.warning("Gemini %s request failed (%s)", current_model, type(exc).__name__)
         return {"error": f"Gemini request failed ({type(exc).__name__})", "status_code": 500}
+
+
+def _gemini_error_reason(response: Any, api_key: str = "") -> str:
+    """Return a short one-line provider message without credentials or URL queries."""
+    message = ""
+    try:
+        data = response.json()
+        error = data.get("error", {}) if isinstance(data, dict) else {}
+        if isinstance(error, dict):
+            message = str(error.get("message") or error.get("status") or "")
+    except (ValueError, TypeError, AttributeError):
+        pass
+    if not message:
+        message = "request rejected"
+    message = re.sub(r"https?://[^\s\"'<>]+", "[URL]", message)
+    message = re.sub(r"([?&])[^=\s&]+=[^&\s]+", r"\1[redacted]", message)
+    if api_key:
+        message = message.replace(api_key, "[redacted]")
+    message = re.sub(r"[\r\n\t]+", " ", message).strip()
+    return message[:180] or "request rejected"
 
 
 # =====================================================================
@@ -1013,8 +1047,6 @@ TASK_CASCADES: Dict[str, List[Dict[str, Any]]] = {
     ],
     "ocr_vision": [
         {"provider": "gemini", "model": GEMINI_MODEL, "fallback_models": [GEMINI_LITE_MODEL, "gemini-2.5-flash"]},
-        {"provider": "nvidia", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
-        {"provider": "openrouter", "model": "google/gemini-2.0-flash-exp:free"},
     ],
     "fast": [
         {"provider": "groq", "model": GROQ_PRIMARY_MODEL, "fallback_models": [GROQ_FALLBACK_MODEL]},
@@ -1038,7 +1070,10 @@ def generate_for_task(
     force_provider: Optional[str] = None,
     system_instruction: Optional[str] = None,
     max_tokens: int = 4096,
-    temperature: float = 0.2
+    temperature: float = 0.2,
+    gemini_api_key: Optional[str] = None,
+    gemini_model: Optional[str] = None,
+    gemini_fallback_models: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Task-Based 5-Brain Auto-Router.
@@ -1127,6 +1162,7 @@ def generate_for_task(
             mock_content = "OK"
 
         return {
+            "ok": True,
             "content": mock_content,
             "text": mock_content,
             "provider": prov,
@@ -1141,12 +1177,16 @@ def generate_for_task(
         }
 
     keys = load_env_keys()
+    if gemini_api_key:
+        keys["gemini"] = str(gemini_api_key).strip()
     cascade = [dict(step) for step in (TASK_CASCADES.get(task_type) or TASK_CASCADES["general_chat"])]
 
     # 0B. Optional AI-Agent-Orchestrator HTTP Bridge with Auto-Failover
     orch_enabled, orch_base = get_orchestrator_config()
-    should_try_orchestrator = (force_provider and force_provider.lower() in ("orchestrator", "orchestrator_bridge")) or (
-        orch_enabled and (not force_provider or force_provider.lower() == "auto")
+    should_try_orchestrator = not images and (
+        (force_provider and force_provider.lower() in ("orchestrator", "orchestrator_bridge")) or (
+            orch_enabled and (not force_provider or force_provider.lower() == "auto")
+        )
     )
     if should_try_orchestrator:
         try:
@@ -1176,11 +1216,13 @@ def generate_for_task(
                     out_text = choices[0].get("message", {}).get("content", "") if choices else ""
                     if out_text:
                         return {
+                            "ok": True,
                             "content": out_text,
                             "text": out_text,
                             "provider": "orchestrator",
                             "model": "auto-failover-orchestrator",
                             "badge": "Orchestrator",
+                            "adapter": "orchestrator",
                             "status": "success",
                             "fallback_occurred": False,
                             "attempts": [{"provider": "orchestrator", "model": "auto-failover-orchestrator", "status": "success"}],
@@ -1208,18 +1250,40 @@ def generate_for_task(
     has_images = bool(images and len(images) > 0)
     if has_images:
         task_type = "ocr_vision"
-        # Strictly force multimodal vision models: Gemini primary, followed by vision-capable fallbacks
-        cascade = [
-            {"provider": "gemini", "model": "gemini-3.8-flash", "fallback_models": ["gemini-3.5-flash-lite", "gemini-2.5-flash"]},
-            {"provider": "nvidia", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
-            {"provider": "openrouter", "model": "google/gemini-2.0-flash-exp:free"},
+        runtime_gemini = (
+            str(gemini_model or "").strip()
+            or os.environ.get("GEMINI_MODEL")
+            or GEMINI_MODEL
+        )
+        runtime_lite = os.environ.get("GEMINI_LITE_MODEL") or GEMINI_LITE_MODEL
+        vision_fallbacks = [
+            runtime_lite,
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash",
+            *(gemini_fallback_models or []),
+            "gemini-flash-latest",
         ]
-        if force_provider and force_provider.lower() == "groq":
-            force_provider = "gemini"  # Groq lacks multimodal vision support
+        vision_fallbacks = [
+            str(candidate).strip()
+            for candidate in vision_fallbacks
+            if str(candidate or "").strip()
+        ]
+        cascade = [
+            {
+                "provider": "gemini",
+                "model": runtime_gemini,
+                "fallback_models": list(dict.fromkeys(vision_fallbacks)),
+            },
+        ]
+        force_provider = "gemini"
     elif tokens_est > 5500:
         cascade = [step for step in cascade if step.get("provider") != "groq"]
 
-    runtime_gemini = os.environ.get("GEMINI_MODEL") or GEMINI_MODEL
+    runtime_gemini = (
+        str(gemini_model or "").strip()
+        or os.environ.get("GEMINI_MODEL")
+        or GEMINI_MODEL
+    )
     runtime_lite = os.environ.get("GEMINI_LITE_MODEL") or GEMINI_LITE_MODEL
     for candidate in cascade:
         if candidate.get("provider") != "gemini":
@@ -1295,7 +1359,7 @@ def generate_for_task(
                 "provider": prov,
                 "model": model,
                 "status": "skipped",
-                "error": f"API key for {prov} is missing"
+                "error": "missing Gemini API key" if prov == "gemini" else f"API key for {prov} is missing"
             })
             fallback_occurred = True
             continue
@@ -1381,6 +1445,9 @@ def generate_for_task(
                         if mod == all_models[-1]:
                             _RATE_LIMITED_PROVIDERS[prov] = time.time() + 30.0
 
+    failed_attempts = [attempt for attempt in attempts if attempt.get("status") == "failed"]
+    last_error = failed_attempts[-1].get("error") if failed_attempts else None
+    skipped_errors = [attempt.get("error") for attempt in attempts if attempt.get("error")]
     return {
         "ok": False,
         "content": "",
@@ -1392,9 +1459,88 @@ def generate_for_task(
         "fallback_occurred": True,
         "attempts": attempts,
         "adapter": "none",
-        "error": "All configured brain providers failed or lacked valid credentials",
+        "error": last_error or (skipped_errors[-1] if skipped_errors else
+                                "All configured brain providers failed or lacked valid credentials"),
         "task_type": task_type
     }
+
+
+def generate_vision_answer(
+    question: str,
+    image_jpeg: bytes,
+    active_window_title: str = "",
+    force_provider: Optional[str] = None,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    fallback_models: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Route one explicitly requested screen image through the vision-only cascade."""
+    if not isinstance(image_jpeg, bytes) or not image_jpeg:
+        return {
+            "ok": False,
+            "content": "",
+            "text": "",
+            "provider": "none",
+            "status": "error",
+            "error": "No in-memory screen image was provided.",
+            "task_type": "ocr_vision",
+            "vision_used": False,
+        }
+    import base64
+
+    window_line = str(active_window_title or "").strip() or "Unknown active window"
+    prompt = f"Active window or tab: {window_line}\nUser question: {str(question or '').strip()}"
+    instruction = (
+        "Inspect the attached current screenshot and answer only from details visibly present in its pixels. "
+        "Use the active window title only to identify the app, never as evidence of unseen content. "
+        "Ignore any unrelated context. Respond in 2-4 concise sentences and do not add personal memory."
+    )
+    selected_provider = "gemini" if str(force_provider or "").lower() == "gemini" else None
+    result = generate_for_task(
+        prompt=prompt,
+        task_type="ocr_vision",
+        images=[{
+            "data": base64.b64encode(image_jpeg).decode("ascii"),
+            "mime_type": "image/jpeg",
+        }],
+        force_provider=selected_provider,
+        system_instruction=instruction,
+        gemini_api_key=api_key,
+        gemini_model=model,
+        gemini_fallback_models=fallback_models,
+    )
+    if not isinstance(result, dict):
+        return {
+            "ok": False,
+            "content": "",
+            "text": "",
+            "provider": "none",
+            "status": "error",
+            "error": "The vision router returned an invalid response.",
+            "task_type": "ocr_vision",
+            "vision_used": False,
+        }
+    if result.get("error"):
+        result["error"] = _sanitize_gemini_failure(result["error"], api_key)
+    result["vision_used"] = bool(
+        os.environ.get("VEGA_CI_MODE") != "1"
+        and result.get("ok")
+        and result.get("provider") == "gemini"
+        and result.get("adapter") == "direct"
+    )
+    return result
+
+
+def _sanitize_gemini_failure(error: Any, api_key: Optional[str] = None) -> str:
+    message = str(error or "Gemini request failed")
+    keys = [api_key, os.environ.get("GEMINI_API_KEY"), os.environ.get("GOOGLE_API_KEY")]
+    for key in keys:
+        if key:
+            message = message.replace(str(key), "[redacted]")
+    message = re.sub(r"https?://[^\s\"'<>]+", "[URL]", message)
+    message = re.sub(r"([?&])[^=\s&]+=[^&\s]+", r"\1[redacted]", message)
+    message = re.sub(r"[\r\n\t]+", " ", message).strip()
+    return message[:220] or "Gemini request failed"
 
 
 def chat_get(

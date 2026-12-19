@@ -1,15 +1,15 @@
 """
-Skill Matcher & Fact-Locked Resume Tailor for Vega v2.2.
-Scores fit (0-100) against career_vault/profile.json and synced GitHub repos,
-identifies matched & missing skills, selects the best base track, and compiles
-structured resume JSON locked strictly to candidate's verified facts (ZERO HALLUCINATION).
+Skill Matcher, Hard Tech-Domain Classifier, Seniority Gate & Fact-Locked Resume Tailor for Vega Career Hub v2.
+Scores fit (0-100) against career_vault/profile.json and core engineering domains,
+eliminates non-tech/HR/audit/sales noise from tech matches, and compiles structured
+resume JSON locked strictly to candidate's verified facts (ZERO HALLUCINATION).
 """
 
 import os
 import re
 import json
 from copy import deepcopy
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -119,6 +119,195 @@ DEFAULT_PROFILE: Dict[str, Any] = {
         "IBM DevOps & Software Engineering (Coursera)"
     ]
 }
+
+# ── Hard Non-Tech Exclusion Patterns (checked against title & department) ──
+NON_TECH_EXCLUSION_REGEX = re.compile(
+    r"\b("
+    r"talent\s+acquisition|recruiter|recruiting|recruitment|sourcer|staffing|"
+    r"hr|human\s+resources|people\s+operations|people\s+partner|people\s+team|"
+    r"internal\s+audit|audit\s+manager|auditor|chartered\s+accountant|"
+    r"account\s+executive|account\s+manager|sales|business\s+development|bdr|sdr|revops|"
+    r"marketing|brand\s+manager|growth\s+marketing|demand\s+gen|communications|public\s+relations|"
+    r"legal|counsel|attorney|paralegal|compliance\s+officer|"
+    r"finance|financial\s+analyst|accounting|accountant|payroll|treasury|tax\s+analyst|"
+    r"customer\s+support|customer\s+experience|customer\s+success|call\s+center|help\s*desk|"
+    r"program\s+manager|operations\s+manager|business\s+operations|facility|facilities|"
+    r"workplace|office\s+manager|executive\s+assistant|admin\s+assistant|procurement|"
+    r"supply\s+chain|logistics|copywriter|content\s+writer|graphic\s+designer|video\s+editor|"
+    r"store\s+manager|field\s+executive|relationship\s+manager"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Explicit high-signal role tracks
+DEVOPS_CLOUD_REGEX = re.compile(
+    r"\b(devops|cloud|sre|site\s+reliability|infrastructure|infra|platform\s+engineer|kubernetes|k8s|"
+    r"docker|terraform|ansible|aws|azure|gcp|linux|sysadmin|systems?\s+engineer|build\s+(?:&|and)\s+release|"
+    r"release\s+engineer|ci/cd|cicd|observability|monitoring|cloudops|devsecops|network\s+engineer)\b",
+    re.IGNORECASE,
+)
+AI_AUTOMATION_REGEX = re.compile(
+    r"\b(ai|llm|genai|generative\s+ai|machine\s+learning|ml\s+engineer|mlops|agent|agentic|"
+    r"automation\s+engineer|nlp|computer\s+vision|data\s+scientist|deep\s+learning|applied\s+ai|prompt\s+engineer)\b",
+    re.IGNORECASE,
+)
+QA_SDET_REGEX = re.compile(
+    r"\b(qa|sdet|quality\s+assurance|test\s+engineer|testing|automation\s+test|software\s+test|reliability\s+test)\b",
+    re.IGNORECASE,
+)
+SWE_BACKEND_REGEX = re.compile(
+    r"\b(software\s+engineer|software\s+developer|sde|swe|backend|back-end|full[\s-]?stack|frontend|front-end|"
+    r"python|java|golang|go\s+developer|node\.?js|typescript|javascript|c\+\+|rust|api\s+engineer|"
+    r"web\s+developer|mobile\s+developer|android|ios|data\s+engineer|solutions\s+engineer|demo\s+engineer|"
+    r"developer|engineer|programmer|unity|game\s+dev)\b",
+    re.IGNORECASE,
+)
+
+# ── Seniority & Experience Gating Patterns ──
+INTERN_LEVEL_REGEX = re.compile(
+    r"\b(intern|internship|summer\s+intern|winter\s+intern|industrial\s+trainee|co-?op|apprentice|student\s+engineer)\b",
+    re.IGNORECASE,
+)
+FRESHER_LEVEL_REGEX = re.compile(
+    r"\b(fresher|freshers|entry[\s-]?level|new\s+grad|graduate|grad\s+engineer|junior|jr\.?|"
+    r"associate|trainee|sde[\s-]?1|sde[\s-]?i|swe[\s-]?1|engineer[\s-]?i|l1|0[\s-]?1\s*y|0[\s-]?2\s*y)\b",
+    re.IGNORECASE,
+)
+SENIOR_MGMT_REGEX = re.compile(
+    r"\b(senior|sr\.?|staff|principal|lead|manager|director|vp|vice\s+president|"
+    r"head\s+of|architect|distinguished|chief|fellow|avp|svp|evp)\b",
+    re.IGNORECASE,
+)
+HIGH_YEARS_JD_REGEX = re.compile(
+    r"\b([4-9]|1\d)\s*\+\s*(?:years?|yrs?)\b|\b(?:minimum|at\s+least)\s+([4-9]|1\d)\s*(?:years?|yrs?)\b",
+    re.IGNORECASE,
+)
+
+# Tech keywords aligned to candidate profile for realistic match scoring
+CORE_MATCH_KEYWORDS: Tuple[Tuple[str, float], ...] = (
+    ("devops", 10.0),
+    ("cloud", 8.0),
+    ("aws", 9.0),
+    ("linux", 10.0),
+    ("docker", 10.0),
+    ("kubernetes", 9.0),
+    ("ci/cd", 9.0),
+    ("python", 11.0),
+    ("bash", 7.0),
+    ("shell", 5.0),
+    ("yaml", 5.0),
+    ("git", 6.0),
+    ("github", 5.0),
+    ("github actions", 7.0),
+    ("fastapi", 8.0),
+    ("asyncio", 6.0),
+    ("sqlite", 5.0),
+    ("rest api", 6.0),
+    ("sre", 9.0),
+    ("automation", 7.0),
+    ("systemctl", 7.0),
+    ("journalctl", 7.0),
+    ("cron", 6.0),
+    ("llm", 8.0),
+    ("ai", 5.0),
+    ("agent", 5.0),
+    ("java", 5.0),
+    ("c++", 5.0),
+    ("javascript", 5.0),
+    ("typescript", 4.0),
+    ("unity", 5.0),
+    ("backend", 7.0),
+    ("software engineer", 7.0),
+    ("platform", 6.0),
+    ("infrastructure", 7.0),
+)
+
+
+def classify_job_track(title: str, department: str = "", raw_text: str = "") -> str:
+    """
+    Classifies a posting into one of:
+      devops_cloud | swe_backend | ai_automation | qa_sdet | other_tech | non_tech
+    Non-tech exclusion runs FIRST on title + department so HR/Audit/Sales/PM roles
+    never leak into tech matches even if the JD mentions Python or cloud tools.
+    """
+    title_clean = (title or "").strip()
+    dept_clean = (department or "").strip()
+    header = f"{title_clean} {dept_clean}".strip()
+
+    # Special carve-out: explicit technical program/engineering manager? No, prompt excludes program manager / operations manager.
+    # Also allow "Technical Recruiter" / "IT Recruitment" to be strictly classified as non_tech.
+    if NON_TECH_EXCLUSION_REGEX.search(title_clean):
+        return "non_tech"
+    if dept_clean and NON_TECH_EXCLUSION_REGEX.search(dept_clean):
+        # Allow pure SWE/DevOps titles if department says e.g. "Engineering Operations", otherwise exclude
+        if not (DEVOPS_CLOUD_REGEX.search(title_clean) or SWE_BACKEND_REGEX.search(title_clean)):
+            return "non_tech"
+
+    if DEVOPS_CLOUD_REGEX.search(title_clean):
+        return "devops_cloud"
+    if AI_AUTOMATION_REGEX.search(title_clean):
+        return "ai_automation"
+    if QA_SDET_REGEX.search(title_clean):
+        return "qa_sdet"
+    if SWE_BACKEND_REGEX.search(title_clean):
+        return "swe_backend"
+
+    # Secondary check using department or text only when department is clearly engineering
+    if dept_clean and re.search(r"\b(engineering|technology|platform|infra|cloud|devops|security|data)\b", dept_clean, re.I):
+        if DEVOPS_CLOUD_REGEX.search(header):
+            return "devops_cloud"
+        if AI_AUTOMATION_REGEX.search(header):
+            return "ai_automation"
+        return "other_tech"
+
+    if raw_text and DEVOPS_CLOUD_REGEX.search(raw_text[:800]) and re.search(r"\b(engineer|developer|intern|sre|admin)\b", title_clean, re.I):
+        return "devops_cloud"
+    if re.search(r"\b(engineer|developer|analyst|architect|security|data|systems?|ops)\b", title_clean, re.I):
+        return "other_tech"
+    return "non_tech"
+
+
+def classify_job_level(title: str, employment_type: str = "", raw_text: str = "") -> str:
+    """
+    Classifies seniority level into:
+      intern | fresher_entry | mid | senior_mgmt
+    """
+    t = (title or "").strip()
+    emp = (employment_type or "").strip()
+    raw = (raw_text or "").strip()
+
+    # Senior/mgmt titles always take precedence over intern/associate substrings (e.g. "Assistant Program Manager", "Senior Engineer")
+    if SENIOR_MGMT_REGEX.search(t):
+        return "senior_mgmt"
+
+    if INTERN_LEVEL_REGEX.search(t) or INTERN_LEVEL_REGEX.search(emp):
+        # Even if labeled intern, verify it isn't demanding 5+ years senior experience
+        if raw and re.search(r"\b([5-9]|1\d)\s*\+\s*(?:years?|yrs?)\b", raw, re.I):
+            return "senior_mgmt"
+        return "intern"
+
+    # If JD demands 4+ / 5+ years experience, do not tag as fresher_entry
+    has_high_exp = bool(raw and HIGH_YEARS_JD_REGEX.search(raw))
+
+    if FRESHER_LEVEL_REGEX.search(t):
+        return "mid" if has_high_exp else "fresher_entry"
+
+    if raw and not has_high_exp:
+        if re.search(r"\b(0[\s-]?1\s*years?|0[\s-]?2\s*years?|entry[\s-]?level|fresher|new\s+grad|batch\s+of\s+202[4-7])\b", raw, re.I):
+            return "fresher_entry"
+
+    if has_high_exp:
+        return "senior_mgmt"
+    return "mid"
+
+
+def classify_job_metadata(job: Dict[str, Any]) -> Tuple[str, str]:
+    """Returns (track, level) for a job dict."""
+    title = str(job.get("role") or job.get("title") or "")
+    dept = str(job.get("department") or "")
+    emp = str(job.get("employment_type") or job.get("job_type") or "")
+    raw = str(job.get("raw_text") or "")
+    return classify_job_track(title, dept, raw), classify_job_level(title, emp, raw)
 
 
 def load_profile() -> Dict[str, Any]:
@@ -284,7 +473,7 @@ def parse_resume_from_text_and_links(text: str, links: Optional[List[Dict[str, A
 
 def extract_skills_from_text(text: str, skill_pool: List[str]) -> List[str]:
     """Finds which skills from skill_pool appear in text."""
-    lower_text = text.lower()
+    lower_text = (text or "").lower()
     found = []
     for skill in skill_pool:
         s_clean = skill.split("(")[0].strip()
@@ -305,53 +494,120 @@ COMMON_TECH_REQUIREMENTS = [
 ]
 
 
-def match_job_and_tailor(jd_text: str, company: str = "", role: str = "") -> Dict[str, Any]:
+def _compute_match_score(
+    role: str,
+    jd_text: str,
+    track: str,
+    level: str,
+    matched_skills: List[str],
+    all_verified_skills: List[str],
+) -> int:
+    """
+    Skill-weighted fit score (0-98).
+    Guarantees non-tech roles (HR, Recruitment, Internal Audit, Sales, Program Mgmt)
+    NEVER inflate into the 40-55% range.
+    """
+    if track == "non_tech":
+        # Tiny deterministic overlap only; capped hard at 12%
+        return min(len(matched_skills) * 4, 12)
+
+    combined = f"{role} {jd_text}".lower()
+    role_lower = (role or "").lower()
+
+    score = 18.0
+    # 1. Track alignment bonus
+    track_bonus = {
+        "devops_cloud": 24.0,
+        "ai_automation": 18.0,
+        "swe_backend": 16.0,
+        "qa_sdet": 12.0,
+        "other_tech": 8.0,
+    }.get(track, 0.0)
+    score += track_bonus
+
+    # 2. Level alignment (bonus for intern/fresher, penalty for senior/mgmt)
+    if level == "intern":
+        score += 14.0
+    elif level == "fresher_entry":
+        score += 12.0
+    elif level == "senior_mgmt":
+        score -= 22.0
+
+    # 3. Direct weighted keyword hits against role + JD
+    kw_score = 0.0
+    for kw, weight in CORE_MATCH_KEYWORDS:
+        pat = r"\b" + re.escape(kw) + r"\b" if re.match(r"^[a-z0-9]+$", kw) else re.escape(kw)
+        if re.search(pat, role_lower):
+            kw_score += weight * 1.15
+        elif re.search(pat, combined):
+            kw_score += weight * 0.55
+
+    # 4. Profile Vault verified skill bonus (captures user-added custom skills too)
+    vault_bonus = min(len(matched_skills) * 4.5, 22.0)
+
+    # Slight extra bonus if verified profile skills appear in title
+    title_hits = extract_skills_from_text(role, all_verified_skills)
+    title_bonus = min(len(title_hits) * 4.0, 10.0)
+
+    total = score + min(kw_score, 32.0) + vault_bonus + title_bonus
+    return int(max(5, min(round(total), 98)))
+
+
+def match_job_and_tailor(
+    jd_text: str,
+    company: str = "",
+    role: str = "",
+    department: str = "",
+    employment_type: str = "",
+) -> Dict[str, Any]:
     """
     Evaluates fit between a job description and candidate's profile.
-    Produces matched/missing skills, fit score, and fact-locked resume data.
+    Produces track, level, matched/missing skills, realistic fit score, and fact-locked resume data.
     """
     profile = load_profile()
-    all_verified_skills = []
+    all_verified_skills: List[str] = []
     skills_dict = profile.get("verified_skills", {})
     for cat, slist in skills_dict.items():
         if isinstance(slist, list):
             all_verified_skills.extend(slist)
 
-    # 1. Deterministic skill matching
-    matched_skills = extract_skills_from_text(jd_text, all_verified_skills)
+    # 0. Classify hard tech track & experience level FIRST
+    track = classify_job_track(role, department=department, raw_text=jd_text)
+    level = classify_job_level(role, employment_type=employment_type, raw_text=jd_text)
 
-    # 2. Extract potential missing skills required by the JD
-    jd_skills = extract_skills_from_text(jd_text, COMMON_TECH_REQUIREMENTS)
-    missing_skills = []
-    for s in jd_skills:
-        s_lower = s.lower()
-        if not any(s_lower in vs.lower() for vs in all_verified_skills):
-            missing_skills.append(s)
+    # 1. Deterministic skill matching (include role title + JD)
+    match_corpus = f"{role}\n{jd_text or ''}"
+    matched_skills = extract_skills_from_text(match_corpus, all_verified_skills)
+
+    # 2. Extract potential missing skills required by the JD (skip for non-tech noise)
+    missing_skills: List[str] = []
+    if track != "non_tech":
+        jd_skills = extract_skills_from_text(match_corpus, COMMON_TECH_REQUIREMENTS)
+        for s in jd_skills:
+            s_lower = s.lower()
+            if not any(s_lower in vs.lower() for vs in all_verified_skills):
+                missing_skills.append(s)
 
     # 3. Base track recommendation (DevOps, Cloud, Backend, SDE - zero gaming tracks)
     role_lower = f"{role} {jd_text}".lower()
-    if any(k in role_lower for k in ["devops", "cloud", "aws", "docker", "kubernetes", "infra", "sre", "platform"]):
+    if track == "devops_cloud":
         recommended_track = "DevOps & Cloud Intern/Fresher"
-    elif any(k in role_lower for k in ["agent", "llm", "orchestrator", "ai", "machine learning"]):
+    elif track == "ai_automation":
         recommended_track = "AI Systems & DevOps Intern"
     elif any(k in role_lower for k in ["python", "automation", "scripting", "backend", "fastapi"]):
         recommended_track = "Python & Backend Systems Intern"
     else:
         recommended_track = "Software Development Engineer (SDE) Intern/Fresher"
 
-    # 4. Fit scoring (heuristic baseline)
-    score_base = 40
-    if len(matched_skills) >= 5:
-        score_base += 40
-    elif len(matched_skills) >= 3:
-        score_base += 25
-    elif len(matched_skills) >= 1:
-        score_base += 15
-
-    # Target track alignment bonus
-    if any(t.lower() in role_lower for t in ["intern", "fresher", "junior", "trainee"]):
-        score_base += 15
-    match_score = min(score_base, 98)
+    # 4. Realistic skill-weighted fit scoring
+    match_score = _compute_match_score(
+        role=role,
+        jd_text=jd_text or "",
+        track=track,
+        level=level,
+        matched_skills=matched_skills,
+        all_verified_skills=all_verified_skills,
+    )
 
     # 5. Fact-Locked Tailored Resume Assembly
     verified_projects = profile.get("verified_projects", [])
@@ -446,6 +702,8 @@ def match_job_and_tailor(jd_text: str, company: str = "", role: str = "") -> Dic
 
     return {
         "match_score": match_score,
+        "track": track,
+        "level": level,
         "matched_skills": matched_skills,
         "missing_skills": missing_skills[:6],
         "recommended_track": recommended_track,
@@ -525,6 +783,8 @@ def analyze_jd(jd_text: str, company: str = "", role: str = "") -> Dict[str, Any
         "company": match_result["tailored_resume_data"].get("company", ""),
         "role": match_result["tailored_resume_data"].get("role", role),
         "match_score": match_result.get("match_score", 70),
+        "track": match_result.get("track", "other_tech"),
+        "level": match_result.get("level", "mid"),
         "matched_skills": matched_skills,
         "missing_skills": missing_skills,
         "recommended_projects": top_3_projects,
