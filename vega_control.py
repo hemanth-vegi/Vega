@@ -232,6 +232,14 @@ TENGLISH_WORDS = [(r"\brepu\b", "tomorrow"), (r"\b(?:ivala|ivvala|eeroju|ee roju
 
 def tenglish_to_command(t):
     """Turn Telugu-English mixed commands into Vega's English ones. Returns the new text (or the same text)."""
+    try:
+        from voice.friend_voice import TELUGU_SCRIPT_RE, normalize_telugu_script_command
+        if TELUGU_SCRIPT_RE.search(t or ""):
+            normalized = normalize_telugu_script_command(t)
+            if normalized != t:
+                t = normalized
+    except Exception:
+        pass
     s = re.sub(_END, "", t.strip()).strip()
     s = re.sub(r"^(?:konchem|oka saari|okasari|please|ra)\s+", "", s)
     for pattern, repl in TENGLISH_RULES:
@@ -1162,6 +1170,12 @@ class ControlMixin:
 
     def _volume_media(self, t, raw):
         from vega_core import reply
+        is_tenglish_or_te = False
+        try:
+            from voice.friend_voice import detect_conversation_language
+            is_tenglish_or_te = detect_conversation_language(raw) in ("tenglish", "telugu_script")
+        except Exception:
+            pass
         t = normalize_volume_command(t)
         m = re.match(r"^set\s+(?:the\s+)?(?:volume|sound)\s+to\s+(\d{1,3})\s*(?:%|percent)?$", t) or \
             re.match(r"^(?:volume|sound)\s+(\d{1,3})\s*(?:%|percent)?$", t)
@@ -1172,8 +1186,8 @@ class ControlMixin:
             n = 100 if full else max(0, min(100, int(m.group(1))))
             executed, verified, detail = set_system_volume(n)
             if verified:
-                return reply(f"System volume is set to {n}%.", f"System volume is set to {n}%.",
-                             executed=True, source_label="VEGA", model="VEGA")
+                msg = f"Done, volume {n}% ki pettesa." if is_tenglish_or_te else f"System volume is set to {n}%."
+                return reply(msg, msg, executed=True, source_label="VEGA", model="VEGA")
             if executed:
                 return reply(f"I sent the volume change for {n}%, but it could not be verified exactly.",
                              "I sent the volume change, but could not verify the exact percentage.",
@@ -1191,7 +1205,11 @@ class ControlMixin:
             steps = 10 if "a lot" in t else 5
             sent = _key(VK_VOL_UP if up else VK_VOL_DOWN, steps)
             if sent:
-                return reply(f"Volume {'up' if up else 'down'} command sent.", "",
+                if is_tenglish_or_te:
+                    msg = "Done, volume pencha." if up else "Done, volume taggincha."
+                else:
+                    msg = f"Volume {'up' if up else 'down'} command sent."
+                return reply(msg, "" if not is_tenglish_or_te else msg,
                              executed=True, source_label="VEGA", model="VEGA")
             return reply("I couldn't send the volume adjustment.", "",
                          executed=False, source_label="VEGA", model="VEGA")
@@ -1200,8 +1218,8 @@ class ControlMixin:
                 return self._need_windows()
             sent = _key(VK_VOL_MUTE)
             if sent:
-                return reply("Mute command sent.", "Mute command sent.",
-                             executed=True, source_label="VEGA", model="VEGA")
+                msg = "Done, mute chesesa." if is_tenglish_or_te else "Mute command sent."
+                return reply(msg, msg, executed=True, source_label="VEGA", model="VEGA")
             return reply("I couldn't send the mute command.", "I couldn't send the mute command.",
                          executed=False, source_label="VEGA", model="VEGA")
         if re.match(r"^(?:unmute|unmute (?:the )?(?:sound|volume|laptop|audio)|sound on(?:\s+(?:chey|cheyyi|cheyu))?)$", t):
@@ -1210,8 +1228,8 @@ class ControlMixin:
             sent_up = _key(VK_VOL_UP)
             sent_down = _key(VK_VOL_DOWN)
             if sent_up and sent_down:
-                return reply("Unmute command sent.", "Unmute command sent.",
-                             executed=True, source_label="VEGA", model="VEGA")
+                msg = "Done, unmute chesesa." if is_tenglish_or_te else "Unmute command sent."
+                return reply(msg, msg, executed=True, source_label="VEGA", model="VEGA")
             return reply("I couldn't send the unmute command.", "I couldn't send the unmute command.",
                          executed=False, source_label="VEGA", model="VEGA")
         if re.match(r"^(?:pause|pause (?:the |that |this )?(?:music|song|video|track|audio|it|that|this)|stop(?: (?:the |that |this )?(?:music|song|video|track))?)$", t):
@@ -1220,7 +1238,8 @@ class ControlMixin:
             if not send_media_key("media_play_pause"):
                 return reply("I couldn't pause playback: Windows did not confirm the transport command.",
                              executed=False, source_label="VEGA", model="VEGA")
-            return reply("Paused.", "Paused.", executed=True, source_label="VEGA", model="VEGA")
+            msg = "Done, song pause chesa." if is_tenglish_or_te else "Paused."
+            return reply(msg, msg, executed=True, source_label="VEGA", model="VEGA")
         if re.match(r"^(?:resume|continue|play|unpause|resume (?:the |that |this )?(?:music|song|video|track|it|that|this)|"
                     r"press (?:the )?(?:song|track|video|music)|play (?:the |that |this )?(?:music|song|video|track|it|that|this)(?: again)?)$", t):
             if self._need_windows():
@@ -1228,7 +1247,8 @@ class ControlMixin:
             if not send_media_key("media_play_pause"):
                 return reply("I couldn't resume playback: Windows did not confirm the transport command.",
                              executed=False, source_label="VEGA", model="VEGA")
-            return reply("Playing.", "Playing.", executed=True, source_label="VEGA", model="VEGA")
+            msg = "Done, play chesa." if is_tenglish_or_te else "Playing."
+            return reply(msg, msg, executed=True, source_label="VEGA", model="VEGA")
         if re.match(r"^(?:next|skip)(?:\s+(?:the\s+|this\s+)?(?:song|track|video|one))?$|^play (?:the )?next (?:song|track|video)$", t):
             if self._need_windows():
                 return self._need_windows()
@@ -1236,7 +1256,8 @@ class ControlMixin:
                 receipt = pop_media_receipt("media_next")
                 msg = (receipt or {}).get("message") or "I couldn't skip to the next track: Windows did not confirm the transport command."
                 return reply(msg, msg, executed=False, source_label="VEGA", model="VEGA")
-            return reply("Next one.", "Next one.", executed=True, source_label="VEGA", model="VEGA")
+            msg = "Done, next song ki marchanu." if is_tenglish_or_te else "Next one."
+            return reply(msg, msg, executed=True, source_label="VEGA", model="VEGA")
         if re.match(r"^(?:previous|prev|last|go back)(?:\s+(?:song|track|video))$|^play (?:the )?previous (?:song|track|video)$", t):
             if self._need_windows():
                 return self._need_windows()
@@ -1244,7 +1265,8 @@ class ControlMixin:
                 receipt = pop_media_receipt("media_previous")
                 msg = (receipt or {}).get("message") or "I couldn't go to the previous track: Windows did not confirm the transport command."
                 return reply(msg, msg, executed=False, source_label="VEGA", model="VEGA")
-            return reply("Previous one.", "Previous one.", executed=True, source_label="VEGA", model="VEGA")
+            msg = "Done, previous song ki vella." if is_tenglish_or_te else "Previous one."
+            return reply(msg, msg, executed=True, source_label="VEGA", model="VEGA")
         return None
 
     def _brightness(self, t, raw):

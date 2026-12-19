@@ -506,6 +506,11 @@ def _is_screen_vision_request(value):
 
 
 def classify_awareness_intent(text):
+    try:
+        from voice.friend_voice import normalize_telugu_script_command
+        text = normalize_telugu_script_command(text)
+    except Exception:
+        pass
     value = _normalize_awareness_query(text)
     if re.fullmatch(
         r"(?:"

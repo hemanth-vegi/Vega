@@ -960,6 +960,7 @@ def set_voice_language(mode, persist=False):
     ears.set_language_mode(mode)
     cfg["voice_language"] = mode
     cfg["understand_telugu"] = mode in ("auto", "telugu")
+    mouth.language_mode = mode
     mouth.telugu = mode == "telugu"  # explicit Telugu spoken output: translate replies, then te voice
     if persist:
         save_config_value("voice_language", mode)
@@ -1015,7 +1016,7 @@ def speak(out, prompt_text=None):
                     mouth.telugu_voice = selected_voice
                 else:
                     mouth.english_voice = selected_voice
-                    mouth.telugu_voice = selected_voice
+                    mouth.telugu_voice = cfg.get("telugu_voice") or "te-IN-ShrutiNeural"
         except Exception:
             mouth.use_local_sapi = False
         user_p = _coerce_text(prompt_text or getattr(vega, "_last_user_prompt", "") or "").lower()
@@ -1026,16 +1027,19 @@ def speak(out, prompt_text=None):
         full = bool(out.get("full_speech")) or is_explain_query if isinstance(out, dict) else False
         speech_text = _coerce_text(out.get("say") if isinstance(out, dict) else None) or _coerce_text(out.get("text") if isinstance(out, dict) else out)
         language = (out.get("voice_lang") if isinstance(out, dict) else None) or cfg.get("voice_language", "auto")
+        mouth.language_mode = language
         if language == "telugu":
             speech_lang = "te"  # explicit Telugu output: translate the reply, then the Telugu voice
         elif language == "english":
             speech_lang = "en"
         else:
-            # Auto: the Telugu voice only for replies that actually contain Telugu script. A prompt
-            # that merely mentions "Telugu" ("play a Telugu song") must NOT switch the voice: pure
-            # Latin replies stay on the Indian English voice (a te-IN voice synthesizes no audio
-            # for Latin text and Edge-TTS fails with "No audio was received").
-            speech_lang = "te" if speech_text and re.search(r"[\u0c00-\u0c7f]", speech_text) else "en"
+            # Auto: dual-voice routing (Neerja for English, Shruti for Telugu script / Tenglish).
+            try:
+                from voice.friend_voice import detect_conversation_language
+                detected_lang = detect_conversation_language(speech_text)
+                speech_lang = "te" if detected_lang in ("telugu_script", "tenglish") else "en"
+            except Exception:
+                speech_lang = "te" if speech_text and re.search(r"[\u0c00-\u0c7f]", speech_text) else "en"
         mouth.say(shorten_for_speech(speech_text, full_speech=full), lang=speech_lang)
 
 
@@ -5921,7 +5925,7 @@ def voice_speak_endpoint():
         from voice.friend_voice import synthesize_speech, register_spoken_reply, extract_speech_text
         clean = extract_speech_text(text)
         register_spoken_reply(clean)
-        res = synthesize_speech(text, voice_name=voice_id)
+        res = synthesize_speech(text, voice_name=voice_id, language_mode=cfg.get("voice_language", "auto"))
         return as_json(res)
     except Exception as exc:
         log_error(f"voice speak endpoint error: {exc}\n{traceback.format_exc()}")

@@ -146,6 +146,7 @@ class Mouth:
         # Telugu voice: translate the answer to Telugu (Google Translate) and speak it with
         # Microsoft's free neural Telugu voice. Needs internet; falls back to English if it fails.
         self.telugu = False
+        self.language_mode = "auto"
         self.telugu_voice = "te-IN-ShrutiNeural"
         self.english_voice = "en-IN-NeerjaNeural"
         self.use_local_sapi = False
@@ -208,7 +209,9 @@ class Mouth:
         try:
             import json
             with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "telugu_cache.json"), encoding="utf-8") as f:
-                cls._te_cache.update(json.load(f))
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                cls._te_cache.update({k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)})
         except Exception:
             pass
         cls._te_cache.setdefault("", "")
@@ -217,9 +220,20 @@ class Mouth:
     def _te_cache_save(cls):
         try:
             import json
-            items = list(cls._te_cache.items())[-400:]  # keep the newest 400 sentences
-            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "telugu_cache.json"), "w", encoding="utf-8") as f:
-                json.dump(dict(items), f, ensure_ascii=False)
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telugu_cache.json")
+            extra = {}
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        disk = json.load(f)
+                    if isinstance(disk, dict):
+                        extra = {k: v for k, v in disk.items() if not isinstance(v, str)}
+                except Exception:
+                    extra = {}
+            items = dict(list(cls._te_cache.items())[-400:])  # keep the newest 400 sentences
+            items.update(extra)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(items, f, ensure_ascii=False)
         except Exception:
             pass
 
@@ -371,6 +385,17 @@ class Mouth:
         Returns the Edge-TTS voice that actually spoke (None on the offline Windows fallback)."""
         original = text
         if not re.search(r"[\u0C00-\u0C7F]", text):
+            # Fast local TTS-only phonetic preprocessor for Romanized Tenglish replies (zero latency).
+            if self.language_mode != "english":
+                try:
+                    from voice.friend_voice import detect_conversation_language, prepare_tenglish_for_tts
+                    if detect_conversation_language(text) == "tenglish":
+                        phonetic = prepare_tenglish_for_tts(text)
+                        if re.search(r"[\u0C00-\u0C7F]", phonetic):
+                            text = phonetic
+                except Exception:
+                    pass
+        if not re.search(r"[\u0C00-\u0C7F]", text):
             if not self.telugu:  # Telugu output is not explicitly on: quietly use the English voice
                 return self._speak_english(text)
             try:  # explicit Telugu output: translate the reply to Telugu first
@@ -483,7 +508,14 @@ class Mouth:
             if IS_WINDOWS and self.use_local_sapi:
                 self._speak_windows(text)
                 return
-            if IS_WINDOWS and (self.telugu if lang is None else lang == "te"):
+            use_telugu = self.telugu if lang is None else (lang == "te")
+            if lang is None and not use_telugu and self.language_mode == "auto":
+                try:
+                    from voice.friend_voice import detect_conversation_language
+                    use_telugu = detect_conversation_language(text) in ("telugu_script", "tenglish")
+                except Exception:
+                    pass
+            if IS_WINDOWS and use_telugu:
                 telugu_script = bool(re.search(r"[\u0C00-\u0C7F]", text))
                 try:
                     used = self._speak_telugu(text)
@@ -951,6 +983,8 @@ def drop_filler(text):
             return ""
     except Exception:
         pass
+    if re.search(r"[\u0C00-\u0C7F]", text or ""):
+        return text
     t = re.sub(r"[^a-z' ]", "", (text or "").lower()).strip()
     # Drop if it exactly matches a known hallucination
     if t in WHISPER_HALLUCINATIONS:
@@ -958,7 +992,9 @@ def drop_filler(text):
     # Drop very short clips (1 word): almost never a real command, usually noise
     if len(t.split()) == 1 and t not in {"yes", "no", "stop", "mute", "unmute", "pause",
                                           "next", "back", "play", "news", "weather",
-                                          "screenshot", "battery", "lock", "diary", "vega"}:
+                                          "screenshot", "battery", "lock", "diary", "vega",
+                                          "cheppu", "sare", "avunu", "vaddu", "ledhu", "ledu",
+                                          "aapu", "chudu"}:
         return ""
     return text
 
@@ -1412,11 +1448,12 @@ class WakeListener(threading.Thread):
         text = g if g else self._abortable_call(self.ears.transcribe_command, audio)
         if self.paused.is_set():  # manual mic took over: drop this turn, never hold the mic open
             return
+        has_telugu = bool(re.search(r"[\u0C00-\u0C7F]", text or ""))
         t = _norm(text)
-        if not t or t in self.JUNK:
+        if (not has_telugu and not t) or (t and t in self.JUNK):
             return
         # Also drop if it matches known Whisper hallucinations
-        if t in {_norm(h) for h in WHISPER_HALLUCINATIONS if h}:
+        if not has_telugu and t in {_norm(h) for h in WHISPER_HALLUCINATIONS if h}:
             log_problem(f"direct: dropped hallucination: '{t[:60]}'")
             return
         try:
