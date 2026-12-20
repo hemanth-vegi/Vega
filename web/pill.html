@@ -1,60 +1,77 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-mode="orb">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Vega Pill</title>
   <link rel="icon" type="image/svg+xml" href="/vega_infinity.svg">
   <link rel="icon" type="image/x-icon" href="/vega_infinity.ico">
-  <link rel="stylesheet" href="/pill.css?v=2026-12-19-v20">
+  <link rel="stylesheet" href="/pill.css?v=2026-12-20-v23">
 </head>
-<body class="pill-body" data-state="ready">
-  <!-- Always-on-top frameless floating pill: one horizontal bar docked above the taskbar.
+<body class="pill-body" data-state="ready" data-mode="orb">
+  <!-- Always-on-top frameless floating pill: two-state desktop companion (orb <-> command bar).
        Everything here talks only to Vega's loopback server. -->
-  <main id="pill" class="pill" data-state="ready" role="status" aria-label="Vega floating pill">
+  <main id="pill" class="pill" data-state="ready" data-mode="orb" role="status" aria-label="Vega floating pill">
     <div class="pill-border-shimmer" aria-hidden="true"></div>
 
-    <!-- LEFT: dedicated native drag handle and live state indicator -->
-    <div id="pill-orb" class="pill-orb" title="Drag to move; double-click to re-center">
-      <svg class="orb-mark companion-orb" viewBox="0 0 44 44" aria-hidden="true">
+    <!-- LEFT: dedicated native drag handle and big living companion orb -->
+    <div id="pill-orb" class="pill-orb" title="Click to expand · Double-click to talk · Drag to move · Right-click for menu">
+      <svg class="orb-mark companion-orb" viewBox="0 0 64 64" aria-hidden="true">
         <defs>
           <radialGradient id="companion-aura-grad" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stop-color="#f07c5a" stop-opacity="0.72"></stop>
-            <stop offset="52%" stop-color="#e25d49" stop-opacity="0.34"></stop>
+            <stop offset="0%" stop-color="#ff9672" stop-opacity="0.82"></stop>
+            <stop offset="48%" stop-color="#e25d49" stop-opacity="0.46"></stop>
+            <stop offset="78%" stop-color="#e11d48" stop-opacity="0.18"></stop>
             <stop offset="100%" stop-color="#e25d49" stop-opacity="0"></stop>
           </radialGradient>
           <linearGradient id="companion-shell-grad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#261b1f"></stop>
-            <stop offset="100%" stop-color="#120d10"></stop>
+            <stop offset="0%" stop-color="#2a1d22"></stop>
+            <stop offset="100%" stop-color="#110b0e"></stop>
           </linearGradient>
           <linearGradient id="companion-rim-grad" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stop-color="rgba(255, 226, 214, 0.34)"></stop>
-            <stop offset="100%" stop-color="rgba(226, 93, 73, 0.42)"></stop>
+            <stop offset="0%" stop-color="rgba(255, 226, 214, 0.44)"></stop>
+            <stop offset="100%" stop-color="rgba(226, 93, 73, 0.56)"></stop>
           </linearGradient>
-          <radialGradient id="companion-core-grad" cx="38%" cy="34%" r="68%">
-            <stop offset="0%" stop-color="#ffb28a"></stop>
-            <stop offset="40%" stop-color="#f07c5a"></stop>
-            <stop offset="76%" stop-color="#e25d49"></stop>
-            <stop offset="100%" stop-color="#96292f"></stop>
+          <radialGradient id="companion-core-grad" cx="38%" cy="30%" r="70%">
+            <stop offset="0%" stop-color="#ffc8a2"></stop>
+            <stop offset="36%" stop-color="#f07c5a"></stop>
+            <stop offset="72%" stop-color="#e25d49"></stop>
+            <stop offset="100%" stop-color="#991f2f"></stop>
           </radialGradient>
           <radialGradient id="companion-sheen-grad" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stop-color="rgba(255, 246, 242, 0.52)"></stop>
-            <stop offset="100%" stop-color="rgba(255, 246, 242, 0)"></stop>
+            <stop offset="0%" stop-color="rgba(255, 248, 244, 0.62)"></stop>
+            <stop offset="100%" stop-color="rgba(255, 248, 244, 0)"></stop>
           </radialGradient>
         </defs>
-        <g class="companion-float-group">
-          <circle class="companion-aura" cx="22" cy="22" r="18" fill="url(#companion-aura-grad)"></circle>
-          <circle class="companion-bloom" cx="22" cy="22" r="16" fill="none" stroke="#f07c5a" stroke-width="2"></circle>
-          <circle class="companion-shell" cx="22" cy="22" r="13.6" fill="url(#companion-shell-grad)" stroke="url(#companion-rim-grad)" stroke-width="1.2"></circle>
-          <circle class="companion-core" cx="22" cy="22" r="10.4" fill="url(#companion-core-grad)"></circle>
-          <ellipse class="companion-sheen" cx="18.4" cy="17" rx="4.2" ry="2.1" transform="rotate(-24 18.4 17)" fill="url(#companion-sheen-grad)"></ellipse>
-          <g class="companion-eyes">
-            <rect class="companion-eye companion-eye-left" x="16.3" y="19.5" width="3.1" height="4.8" rx="1.55" fill="#fff7f4"></rect>
-            <rect class="companion-eye companion-eye-right" x="24.6" y="19.5" width="3.1" height="4.8" rx="1.55" fill="#fff7f4"></rect>
+        <g class="companion-tilt-group">
+          <g class="companion-float-group">
+            <circle class="companion-aura" cx="32" cy="32" r="30.5" fill="url(#companion-aura-grad)"></circle>
+            <circle class="companion-bloom" cx="32" cy="32" r="27.2" fill="none" stroke="#f07c5a" stroke-width="2.6"></circle>
+            <circle class="companion-shell" cx="32" cy="32" r="26.0" fill="url(#companion-shell-grad)" stroke="url(#companion-rim-grad)" stroke-width="1.6"></circle>
+            <circle class="companion-core" cx="32" cy="32" r="22.8" fill="url(#companion-core-grad)"></circle>
+            <ellipse class="companion-sheen" cx="24.5" cy="19.5" rx="8.5" ry="3.8" transform="rotate(-24 24.5 19.5)" fill="url(#companion-sheen-grad)"></ellipse>
+            <g class="companion-eyes-glance">
+              <g class="companion-eyes-look">
+                <g class="companion-brows" aria-hidden="true">
+                  <path class="companion-brow companion-brow-left" d="M 18.6 22.6 Q 23.0 20.2 27.4 22.6" fill="none" stroke="#fff6f0" stroke-width="2.2" stroke-linecap="round"></path>
+                  <path class="companion-brow companion-brow-right" d="M 36.6 22.6 Q 41.0 20.2 45.4 22.6" fill="none" stroke="#fff6f0" stroke-width="2.2" stroke-linecap="round"></path>
+                </g>
+                <g class="companion-eyes">
+                  <rect class="companion-eye companion-eye-left" x="19.2" y="25.8" width="7.6" height="12.4" rx="3.8" fill="#fffaf7" stroke="rgba(64, 14, 20, 0.42)" stroke-width="0.9"></rect>
+                  <rect class="companion-eye companion-eye-right" x="37.2" y="25.8" width="7.6" height="12.4" rx="3.8" fill="#fffaf7" stroke="rgba(64, 14, 20, 0.42)" stroke-width="0.9"></rect>
+                  <circle class="companion-eye-spark" cx="21.6" cy="28.8" r="1.5" fill="#ffffff" opacity="0.92"></circle>
+                  <circle class="companion-eye-spark" cx="39.6" cy="28.8" r="1.5" fill="#ffffff" opacity="0.92"></circle>
+                </g>
+                <g class="companion-eyes-happy" aria-hidden="true">
+                  <path class="companion-happy-arc" d="M 18.4 33.4 Q 23.0 26.0 27.6 33.4" fill="none" stroke="#fffaf7" stroke-width="3.2" stroke-linecap="round"></path>
+                  <path class="companion-happy-arc" d="M 36.4 33.4 Q 41.0 26.0 45.6 33.4" fill="none" stroke="#fffaf7" stroke-width="3.2" stroke-linecap="round"></path>
+                </g>
+              </g>
+            </g>
           </g>
         </g>
       </svg>
-      <span class="orb-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span class="orb-bars" aria-hidden="true"><i></i><i></i><i></i></span>
     </div>
 
     <!-- CENTER: live status / transcript / reply ticker + click-to-type quick command -->
@@ -63,16 +80,24 @@
       <input id="pill-input" class="pill-input" type="text" placeholder="Type a command…" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Quick command for Vega">
     </div>
 
-    <!-- RIGHT: mic / barge-in, expand to the full dashboard, hide -->
+    <!-- RIGHT: mic / barge-in, collapse to orb, expand to full dashboard, hide -->
     <div id="pill-actions" class="pill-actions">
-      <button id="pill-mic-btn" class="pill-btn" type="button" title="Talk (Ctrl+Alt+V) — tap while Vega speaks to interrupt her">
+      <button id="pill-mic-btn" class="pill-btn" type="button" title="Talk (Ctrl+Alt+V) — tap while Vega speaks to interrupt her" aria-label="Talk to Vega">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <rect x="9" y="2" width="6" height="12" rx="3"></rect>
           <path d="M5 10v1a7 7 0 0 0 14 0v-1"></path>
           <line x1="12" y1="19" x2="12" y2="22"></line>
         </svg>
       </button>
-      <button id="pill-expand-btn" class="pill-btn" type="button" title="Open the full Vega dashboard">
+      <button id="pill-collapse-btn" class="pill-btn" type="button" title="Collapse to orb (Esc)" aria-label="Collapse to orb">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="4 14 10 14 10 20"></polyline>
+          <polyline points="20 10 14 10 14 4"></polyline>
+          <line x1="14" y1="10" x2="21" y2="3"></line>
+          <line x1="3" y1="21" x2="10" y2="14"></line>
+        </svg>
+      </button>
+      <button id="pill-expand-btn" class="pill-btn" type="button" title="Open the full Vega dashboard" aria-label="Open Vega dashboard">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="15 3 21 3 21 9"></polyline>
           <polyline points="9 21 3 21 3 15"></polyline>
@@ -80,7 +105,7 @@
           <line x1="3" y1="21" x2="10" y2="14"></line>
         </svg>
       </button>
-      <button id="pill-hide-btn" class="pill-btn pill-close" type="button" title="Hide the pill (Ctrl+Alt+Space brings it back)">
+      <button id="pill-hide-btn" class="pill-btn pill-close" type="button" title="Hide the pill (Ctrl+Alt+K brings it back)" aria-label="Hide pill">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
           <line x1="18" y1="6" x2="6" y2="18"></line>
           <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -97,7 +122,33 @@
       </svg>
     </div>
 
+    <!-- Right-click dark-glass context menu -->
+    <div id="pill-context-menu" class="pill-context-menu" popover="auto" role="menu" aria-label="Vega companion actions">
+      <button type="button" class="pill-menu-item" role="menuitem" data-action="open-main" title="Open Vega" aria-label="Open Vega">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="15 3 21 3 21 9"></polyline>
+          <polyline points="9 21 3 21 3 15"></polyline>
+          <line x1="21" y1="3" x2="14" y2="10"></line>
+          <line x1="3" y1="21" x2="10" y2="14"></line>
+        </svg>
+        <span class="pill-menu-label">Open Vega</span>
+      </button>
+      <button type="button" class="pill-menu-item" role="menuitem" data-action="reset-pos" title="Re-center pill" aria-label="Re-center pill">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M12 2v4M12 18v4M2 12h4M18 12h4"></path>
+        </svg>
+        <span class="pill-menu-label">Center</span>
+      </button>
+      <button type="button" class="pill-menu-item pill-menu-danger" role="menuitem" data-action="hide" title="Hide pill (Ctrl+Alt+K)" aria-label="Hide pill">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+        <span class="pill-menu-label">Hide</span>
+      </button>
+    </div>
   </main>
-  <script src="/pill.js?v=2026-12-19-v20"></script>
+  <script src="/pill.js?v=2026-12-20-v22"></script>
 </body>
 </html>

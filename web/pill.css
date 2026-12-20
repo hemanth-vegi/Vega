@@ -1,4 +1,4 @@
-/* Vega floating pill — Warm Obsidian Studio compact overlay above the Windows taskbar. */
+/* Vega floating pill — Two-state living companion orb <-> sunset command bar. */
 :root {
   /* Legacy compatibility tokens referenced by overlay tests */
   --pill-legacy-surface: #111216;
@@ -7,15 +7,17 @@
 
   /* Active warm obsidian dusk + sunset-red companion palette */
   --pill-base: #0f0b0d;
-  --pill-surface: rgba(21, 15, 18, 0.92);
-  --pill-rim: rgba(255, 238, 232, 0.10);
+  --pill-surface: rgba(21, 15, 18, 0.94);
+  --pill-rim: rgba(255, 238, 232, 0.12);
   --pill-accent: #e25d49;
   --pill-accent-soft: #f07c5a;
   --pill-accent-ember: #ffb088;
   --pill-ink: #f5f0ee;
-  --pill-muted: #a39592;
-  --pill-radius: 20px;
+  --pill-muted: #a89894;
+  --pill-radius: 9999px;
   --pill-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --pill-morph-ease: cubic-bezier(0.2, 0, 0, 1);
+  --pill-morph-ms: 180ms;
 }
 
 html, body {
@@ -25,17 +27,35 @@ html, body {
   height: 100%;
   overflow: hidden;
   border-radius: var(--pill-radius);
-  background: var(--pill-base);
+  background: transparent;
+  border: none;
+  outline: none;
+  box-shadow: none;
   background-clip: padding-box;
   font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased;
   -webkit-user-select: none;
   user-select: none;
+  transition: border-radius var(--pill-morph-ms) var(--pill-morph-ease);
+}
+
+html[data-mode="orb"],
+body[data-mode="orb"] {
+  border-radius: 50%;
+  background: transparent;
+  border: none;
+  outline: none;
+  box-shadow: none;
 }
 
 .pill-body {
   display: flex;
   align-items: stretch;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  outline: none;
+  box-shadow: none;
 }
 
 .pill {
@@ -44,25 +64,97 @@ html, body {
   flex: 1;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   margin: 0;
-  padding: 0 10px 0 8px;
+  padding: 0 22px 0 14px;
   min-width: 0;
-  height: 64px;
+  width: 100%;
+  height: 100%;
   box-sizing: border-box;
-  background: radial-gradient(circle at 28px 50%, rgba(226, 93, 73, 0.16) 0%, transparent 48%), var(--pill-surface);
-  backdrop-filter: blur(18px) saturate(145%);
-  -webkit-backdrop-filter: blur(18px) saturate(145%);
+  background: radial-gradient(circle at 46px 50%, rgba(226, 93, 73, 0.24) 0%, transparent 56%), var(--pill-surface);
+  backdrop-filter: blur(18px) saturate(148%);
+  -webkit-backdrop-filter: blur(18px) saturate(148%);
   border: 1px solid var(--pill-rim);
-  border-radius: 20px;
+  border-radius: 9999px;
+  outline: none;
   overflow: hidden;
   background-clip: padding-box;
-  box-shadow: inset 0 1px 0 rgba(255, 238, 232, 0.08), inset 0 0 20px rgba(226, 93, 73, 0.06);
-  transition: border-color 0.22s var(--pill-ease), box-shadow 0.22s var(--pill-ease);
+  box-shadow: inset 0 1px 0 rgba(255, 238, 232, 0.1), inset 0 0 24px rgba(226, 93, 73, 0.08);
+  transition: border-radius var(--pill-morph-ms) var(--pill-morph-ease),
+              padding var(--pill-morph-ms) var(--pill-morph-ease),
+              gap var(--pill-morph-ms) var(--pill-morph-ease),
+              border-color 0.22s var(--pill-ease),
+              box-shadow 0.22s var(--pill-ease),
+              background 0.22s var(--pill-ease);
 }
 
-.pill:hover {
-  border-color: rgba(240, 124, 90, 0.28);
+.pill:focus,
+.pill:focus-visible,
+.pill-orb:focus,
+.pill-orb:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+/* ---------------------------------------------------------------- Two-State Modes */
+.pill[data-mode="orb"] {
+  border-radius: 50%;
+  padding: 0;
+  gap: 0;
+  justify-content: center;
+  border: none;
+  outline: none;
+  background: radial-gradient(circle at 50% 50%, rgba(240, 124, 90, 0.24) 0%, rgba(226, 93, 73, 0.12) 48%, rgba(15, 11, 13, 0.98) 82%);
+  box-shadow: none;
+}
+
+.pill[data-mode="orb"]:hover {
+  border: none;
+  box-shadow: inset 0 0 26px rgba(240, 124, 90, 0.2);
+}
+
+.pill[data-mode="orb"] .pill-center,
+.pill[data-mode="orb"] .pill-actions,
+.pill[data-mode="orb"] .pill-wave {
+  display: none;
+}
+
+.pill[data-mode="orb"] .pill-orb {
+  width: 102px;
+  height: 102px;
+}
+
+.pill[data-mode="orb"] .orb-mark,
+.pill[data-mode="orb"] .companion-orb {
+  width: 84px;
+  height: 84px;
+}
+
+.pill[data-mode="bar"] {
+  border-radius: 9999px;
+  padding-left: 14px;
+  padding-right: 22px;
+  gap: 12px;
+}
+
+.pill[data-mode="bar"]:hover {
+  border-color: rgba(240, 124, 90, 0.3);
+}
+
+.pill[data-mode="bar"] .pill-orb {
+  width: 68px;
+  height: 68px;
+}
+
+.pill[data-mode="bar"] .orb-mark,
+.pill[data-mode="bar"] .companion-orb {
+  width: 60px;
+  height: 60px;
+}
+
+.pill[data-mode="bar"].is-morphing .pill-center,
+.pill[data-mode="bar"].is-morphing .pill-actions {
+  animation: bar-content-reveal var(--pill-morph-ms) var(--pill-morph-ease) both;
 }
 
 .pill::after {
@@ -105,31 +197,31 @@ html, body {
   height: 100%;
   background: linear-gradient(
     90deg,
-    rgba(226, 93, 73, 0.15) 0%,
+    rgba(226, 93, 73, 0.16) 0%,
     #c7413c 18%,
-    #e25d49 34%,
-    #f07c5a 46%,
-    #ffb38a 50%,
-    #f07c5a 54%,
-    #e25d49 66%,
-    #c7413c 82%,
-    rgba(226, 93, 73, 0.15) 100%
+    #e25d49 32%,
+    #f59e0b 44%,
+    #ffc18f 50%,
+    #f07c5a 58%,
+    #e11d48 72%,
+    #c7413c 84%,
+    rgba(226, 93, 73, 0.16) 100%
   );
   will-change: transform;
 }
 
 .pill.is-entering {
-  animation: pill-enter 380ms var(--pill-ease) both;
+  animation: pill-enter 340ms var(--pill-morph-ease) both;
 }
 
 .pill[data-state="listening"] {
-  border-color: rgba(240, 124, 90, 0.44);
-  box-shadow: inset 0 1px 0 rgba(255, 238, 232, 0.10), inset 0 0 24px rgba(226, 93, 73, 0.12);
+  border-color: rgba(240, 124, 90, 0.48);
+  box-shadow: inset 0 1px 0 rgba(255, 238, 232, 0.12), inset 0 0 28px rgba(226, 93, 73, 0.15);
 }
 
 .pill[data-state="thinking"],
 .pill[data-state="executing"] {
-  border-color: rgba(226, 93, 73, 0.34);
+  border-color: rgba(240, 124, 90, 0.36);
 }
 
 .pill[data-state="thinking"]::after {
@@ -148,8 +240,8 @@ html, body {
 }
 
 .pill[data-state="done"] {
-  border-color: rgba(255, 176, 136, 0.46);
-  box-shadow: inset 0 1px 0 rgba(255, 238, 232, 0.14), inset 0 0 26px rgba(240, 124, 90, 0.18);
+  border-color: rgba(255, 176, 136, 0.5);
+  box-shadow: inset 0 1px 0 rgba(255, 238, 232, 0.16), inset 0 0 28px rgba(240, 124, 90, 0.22);
 }
 
 .pill[data-state="done"] .pill-border-shimmer {
@@ -160,30 +252,36 @@ html, body {
 .pill-orb {
   position: relative;
   flex: 0 0 auto;
-  width: 44px;
-  height: 44px;
+  width: 68px;
+  height: 68px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  cursor: grab;
+  cursor: pointer;
   touch-action: none;
   background: radial-gradient(circle, rgba(226, 93, 73, 0.14) 0%, transparent 72%);
-  transition: background 0.22s var(--pill-ease), transform 0.2s var(--pill-ease);
+  transition: background 0.22s var(--pill-ease),
+              width var(--pill-morph-ms) var(--pill-morph-ease),
+              height var(--pill-morph-ms) var(--pill-morph-ease),
+              transform 0.2s var(--pill-ease);
 }
 
 .pill-orb:hover {
-  background: radial-gradient(circle, rgba(240, 124, 90, 0.22) 0%, transparent 74%);
+  background: radial-gradient(circle, rgba(240, 124, 90, 0.24) 0%, transparent 74%);
 }
 
-.pill-orb:active { cursor: grabbing; }
+.pill.is-dragging .pill-orb,
+.pill-orb:active {
+  cursor: grabbing;
+}
 
 .pill-orb::before,
 .pill-orb::after {
   content: "";
   position: absolute;
-  inset: 3px;
-  border: 1px solid rgba(226, 93, 73, 0.22);
+  inset: 2px;
+  border: 1.25px solid rgba(226, 93, 73, 0.24);
   border-radius: 50%;
   pointer-events: none;
   opacity: 0;
@@ -195,98 +293,178 @@ html, body {
 .companion-orb {
   position: relative;
   z-index: 1;
-  width: 38px;
-  height: 38px;
+  width: 60px;
+  height: 60px;
   overflow: visible;
-  transition: transform 0.22s var(--pill-ease), filter 0.24s var(--pill-ease);
+  transition: width var(--pill-morph-ms) var(--pill-morph-ease),
+              height var(--pill-morph-ms) var(--pill-morph-ease),
+              transform 0.22s var(--pill-ease),
+              filter 0.24s var(--pill-ease);
 }
 
+.companion-tilt-group,
 .companion-float-group,
 .companion-aura,
 .companion-core,
+.companion-eyes-glance,
+.companion-eyes-look,
+.companion-brows,
+.companion-brow,
 .companion-eyes,
+.companion-eyes-happy,
 .companion-eye,
 .companion-bloom {
   transform-box: fill-box;
   transform-origin: center;
 }
 
+.companion-tilt-group {
+  transform: rotate(var(--drag-tilt, 0deg)) scale(1);
+  transition: transform 140ms var(--pill-morph-ease);
+}
+
 .companion-bloom {
   opacity: 0;
-  transform: scale(0.82);
+  transform: scale(0.84);
+}
+
+.companion-eyes-look {
+  transform: translate(var(--eye-x, 0px), var(--eye-y, 0px));
+  transition: transform 110ms ease-out;
+}
+
+.companion-brows,
+.companion-brow {
+  transition: transform 0.2s var(--pill-ease), opacity 0.18s var(--pill-ease);
 }
 
 .companion-eyes {
-  transition: transform 0.22s var(--pill-ease);
+  opacity: 1;
+  transition: transform 0.2s var(--pill-ease), opacity 0.16s var(--pill-ease);
 }
 
-/* Hover perk-up */
+.companion-eyes-happy {
+  opacity: 0;
+  transform: scale(0.92);
+  transition: transform 0.18s var(--pill-ease), opacity 0.16s var(--pill-ease);
+}
+
+/* Hover perk-up & warm glow boost */
 .pill-orb:hover .orb-mark {
-  transform: translateY(-1.5px) scale(1.07);
+  transform: translateY(-2px) scale(1.06);
 }
 
 .pill-orb:hover .companion-aura {
-  opacity: 0.92;
+  opacity: 0.96;
+  transform: scale(1.06);
+}
+
+.pill-orb:hover .companion-eyes-glance {
+  animation-play-state: paused;
+  transform: translateX(0);
+}
+
+.pill-orb:hover .companion-brow-left {
+  transform: translateY(-1.8px) rotate(-7deg);
+}
+
+.pill-orb:hover .companion-brow-right {
+  transform: translateY(-2.2px) rotate(7deg);
 }
 
 .pill-orb:hover .companion-eyes {
-  transform: scale(1.07);
+  transform: scale(1.08);
 }
 
+/* Drag tilt & playful focused expression */
+.pill.is-dragging .companion-tilt-group {
+  transform: rotate(var(--drag-tilt, 0deg)) scale(1.03);
+}
+
+.pill.is-dragging .companion-eyes-glance {
+  animation-play-state: paused;
+  transform: translateX(0);
+}
+
+.pill.is-dragging .companion-brow-left {
+  transform: translateY(1.2px) rotate(10deg);
+}
+
+.pill.is-dragging .companion-brow-right {
+  transform: translateY(1.2px) rotate(-10deg);
+}
+
+.pill.is-dragging .companion-eyes {
+  transform: scale(1.08, 0.8);
+}
+
+/* 3-bar micro-waveform for listening/speaking */
 .orb-bars {
   position: absolute;
   z-index: 2;
-  bottom: 2px;
+  bottom: 4px;
   left: 50%;
   display: none;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  width: 20px;
-  height: 9px;
+  gap: 2.5px;
+  width: 18px;
+  height: 10px;
   transform: translateX(-50%);
   pointer-events: none;
 }
 
-.orb-bars i {
-  width: 2.2px;
-  height: 8px;
-  border-radius: 2px;
-  background: linear-gradient(180deg, #ffb088 0%, #f07c5a 50%, #e25d49 100%);
-  transform-origin: center;
-  opacity: 0.95;
+.pill[data-mode="orb"] .orb-bars {
+  bottom: 8px;
 }
 
-/* IDLE (ready): gentle 2px float + breathing sunset aura + natural ~4.5s blink */
+.orb-bars i {
+  width: 2.5px;
+  height: 9px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #ffc09a 0%, #f07c5a 50%, #e25d49 100%);
+  transform-origin: center;
+  opacity: 0.96;
+}
+
+/* IDLE (ready): gentle 3px float + breathing sunset aura + natural ~4.6s blink + curious glance */
 .pill[data-state="ready"] .companion-float-group {
-  animation: companion-float 3.6s ease-in-out infinite;
+  animation: companion-float 3.8s ease-in-out infinite;
 }
 
 .pill[data-state="ready"] .companion-aura {
-  animation: orb-breathe 3.4s ease-in-out infinite;
+  animation: orb-breathe 3.6s ease-in-out infinite;
 }
 
 .pill[data-state="ready"] .companion-eye {
-  animation: companion-blink 4.5s ease-in-out infinite;
+  animation: companion-blink 4.6s ease-in-out infinite;
 }
 
-/* LISTENING: widened bright eyes + expanding ripple rings + sunset soundwave bars */
+.pill[data-state="ready"] .companion-eyes-glance {
+  animation: companion-glance 21s ease-in-out infinite;
+}
+
+/* LISTENING: widened happy eyes + expanding sunset-red ripple rings + 3-bar micro-waveform */
 .pill[data-state="listening"] .pill-orb {
-  background: radial-gradient(circle, rgba(240, 124, 90, 0.26) 0%, transparent 74%);
+  background: radial-gradient(circle, rgba(240, 124, 90, 0.28) 0%, transparent 74%);
 }
 
 .pill[data-state="listening"] .pill-orb::before {
-  border-color: rgba(240, 124, 90, 0.85);
+  border-color: rgba(240, 124, 90, 0.88);
   animation: orb-ripple 1.4s ease-out infinite;
 }
 
 .pill[data-state="listening"] .pill-orb::after {
-  border-color: rgba(226, 93, 73, 0.72);
+  border-color: rgba(226, 93, 73, 0.76);
   animation: orb-ripple 1.4s ease-out 0.7s infinite;
 }
 
+.pill[data-state="listening"] .companion-brows {
+  transform: translateY(-2.4px);
+}
+
 .pill[data-state="listening"] .companion-eyes {
-  transform: scale(1.18, 1.22);
+  transform: scale(1.16, 1.2);
 }
 
 .pill[data-state="listening"] .companion-eye {
@@ -306,7 +484,7 @@ html, body {
   animation: listening-wave 620ms ease-in-out infinite;
 }
 
-/* SPEAKING: lively bars + pulsing aura + natural blink */
+/* SPEAKING: lively 3-bar waveform + pulsing aura + natural blink */
 .pill[data-state="speaking"] .orb-bars i {
   animation: speaking-wave 760ms ease-in-out infinite;
 }
@@ -316,14 +494,13 @@ html, body {
 }
 
 .pill[data-state="speaking"] .companion-eye {
-  animation: companion-blink 4.5s ease-in-out infinite;
+  animation: companion-blink 4.6s ease-in-out infinite;
 }
 
-.orb-bars i:nth-child(2) { animation-delay: 90ms !important; }
-.orb-bars i:nth-child(3) { animation-delay: 180ms !important; }
-.orb-bars i:nth-child(4) { animation-delay: 270ms !important; }
+.orb-bars i:nth-child(2) { animation-delay: 110ms !important; }
+.orb-bars i:nth-child(3) { animation-delay: 220ms !important; }
 
-/* THINKING / EXECUTING: flowing border shimmer + rotating ember arc + focused core pulse */
+/* THINKING / EXECUTING: amber-to-crimson border shimmer + rotating ember arc + rhythmic core pulse */
 .pill[data-state="thinking"] .pill-orb,
 .pill[data-state="executing"] .pill-orb {
   background: radial-gradient(circle, rgba(226, 93, 73, 0.24) 0%, transparent 74%);
@@ -331,17 +508,27 @@ html, body {
 
 .pill[data-state="thinking"] .pill-orb::after,
 .pill[data-state="executing"] .pill-orb::after {
-  opacity: 0.95;
+  opacity: 0.96;
   transform: none;
   border: 1.5px solid transparent;
-  border-top-color: #f07c5a;
+  border-top-color: #f59e0b;
   border-right-color: #e25d49;
   animation: border-sweep 1.35s linear infinite;
 }
 
 .pill[data-state="thinking"] .companion-core,
 .pill[data-state="executing"] .companion-core {
-  animation: thinking-glow 1.3s ease-in-out infinite alternate;
+  animation: thinking-glow 1.25s ease-in-out infinite alternate;
+}
+
+.pill[data-state="thinking"] .companion-brow-left,
+.pill[data-state="executing"] .companion-brow-left {
+  transform: translateY(1px) rotate(8deg);
+}
+
+.pill[data-state="thinking"] .companion-brow-right,
+.pill[data-state="executing"] .companion-brow-right {
+  transform: translateY(-0.8px) rotate(-6deg);
 }
 
 .pill[data-state="thinking"] .companion-eye,
@@ -354,13 +541,27 @@ html, body {
   animation-delay: 0.3s;
 }
 
-/* DONE: brief warm glow bloom settling cleanly back to idle */
+/* DONE: brief happy squint / nod + warm bloom settling cleanly to idle */
+.pill[data-state="done"] .companion-brows {
+  transform: translateY(-2.2px);
+}
+
+.pill[data-state="done"] .companion-eyes {
+  opacity: 0;
+  transform: scale(1.06, 0.55);
+}
+
+.pill[data-state="done"] .companion-eyes-happy {
+  opacity: 1;
+  transform: scale(1.04);
+}
+
 .pill[data-state="done"] .companion-bloom {
   animation: companion-done-bloom 950ms var(--pill-ease) forwards;
 }
 
 .pill[data-state="done"] .companion-float-group {
-  animation: companion-done-lift 950ms var(--pill-ease) forwards;
+  animation: companion-done-nod 950ms var(--pill-ease) forwards;
 }
 
 /* LOCKED: calmly sleeping dimmed companion */
@@ -370,8 +571,14 @@ html, body {
 
 .pill[data-state="locked"] .companion-float-group,
 .pill[data-state="locked"] .companion-aura,
-.pill[data-state="locked"] .companion-eye {
+.pill[data-state="locked"] .companion-eye,
+.pill[data-state="locked"] .companion-eyes-glance {
   animation: none;
+}
+
+.pill[data-state="locked"] .companion-brows {
+  transform: translateY(2px);
+  opacity: 0.45;
 }
 
 .pill[data-state="locked"] .companion-eye {
@@ -386,34 +593,38 @@ html, body {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 4px;
+  gap: 6px;
   padding: 6px 2px;
 }
 
 .pill-ticker-text {
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 500;
-  line-height: 14px;
+  line-height: 16px;
   color: var(--pill-ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  cursor: default;
+  cursor: grab;
   transition: color 0.18s var(--pill-ease), opacity 0.18s var(--pill-ease);
+}
+
+.pill-ticker-text:active {
+  cursor: grabbing;
 }
 
 .pill-input {
   position: relative;
   z-index: 1;
   width: 100%;
-  height: 22px;
-  padding: 0 9px;
+  height: 30px;
+  padding: 0 12px;
   font-family: inherit;
-  font-size: 11.5px;
-  line-height: 22px;
+  font-size: 12.5px;
+  line-height: 30px;
   color: var(--pill-ink);
-  background: rgba(255, 238, 232, 0.045);
-  border: 1px solid rgba(255, 238, 232, 0.08);
+  background: rgba(255, 238, 232, 0.055);
+  border: 1px solid rgba(255, 238, 232, 0.1);
   border-radius: 999px;
   outline: none;
   box-sizing: border-box;
@@ -425,13 +636,13 @@ html, body {
 
 .pill-input::placeholder { color: var(--pill-muted); }
 .pill-input:hover {
-  background: rgba(255, 238, 232, 0.07);
-  border-color: rgba(255, 238, 232, 0.15);
+  background: rgba(255, 238, 232, 0.08);
+  border-color: rgba(255, 238, 232, 0.18);
 }
 .pill-input:focus {
-  background: rgba(255, 238, 232, 0.08);
-  border-color: rgba(226, 93, 73, 0.65);
-  box-shadow: 0 0 0 2px rgba(226, 93, 73, 0.22);
+  background: rgba(255, 238, 232, 0.09);
+  border-color: rgba(226, 93, 73, 0.68);
+  box-shadow: 0 0 0 2px rgba(226, 93, 73, 0.24);
 }
 
 /* ---------------------------------------------------------------- Action Buttons */
@@ -439,12 +650,12 @@ html, body {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 
 .pill-btn {
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   display: flex;
   align-items: center;
@@ -461,34 +672,34 @@ html, body {
 }
 
 .pill-btn:hover {
-  background: rgba(255, 238, 232, 0.08);
-  border-color: rgba(255, 238, 232, 0.10);
+  background: rgba(255, 238, 232, 0.09);
+  border-color: rgba(255, 238, 232, 0.12);
   color: var(--pill-ink);
 }
 
 .pill-btn:active {
-  transform: scale(0.95);
-  background: rgba(255, 238, 232, 0.12);
+  transform: scale(0.94);
+  background: rgba(255, 238, 232, 0.14);
 }
 
 #pill-mic-btn:hover,
 .pill[data-state="listening"] #pill-mic-btn {
   color: var(--pill-accent-soft);
-  background: rgba(226, 93, 73, 0.16);
-  border-color: rgba(240, 124, 90, 0.38);
+  background: rgba(226, 93, 73, 0.18);
+  border-color: rgba(240, 124, 90, 0.4);
 }
 
 #pill-mic-btn.recording {
   color: var(--pill-accent);
-  background: rgba(226, 93, 73, 0.2);
+  background: rgba(226, 93, 73, 0.22);
 }
 
 #pill-mic-btn.busy { opacity: 0.45; pointer-events: none; }
 
 .pill-close:hover {
   color: var(--pill-accent-soft);
-  background: rgba(226, 93, 73, 0.16);
-  border-color: rgba(240, 124, 90, 0.32);
+  background: rgba(226, 93, 73, 0.18);
+  border-color: rgba(240, 124, 90, 0.34);
 }
 
 /* Flowing crimson sine-wave activity indicator (GPU translateX + opacity only) */
@@ -504,10 +715,10 @@ html, body {
 }
 
 .pill-wave {
-  left: 14px;
-  right: 14px;
+  left: 44px;
+  right: 44px;
   bottom: 0;
-  height: 10px;
+  height: 11px;
   z-index: 3;
 }
 
@@ -539,20 +750,110 @@ html, body {
   animation: vega-wave-flow 2.4s linear infinite;
 }
 
+/* ---------------------------------------------------------------- Dark-Glass Context Menu */
+.pill-context-menu {
+  position: fixed;
+  inset: auto;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  margin: 0;
+  padding: 4px;
+  display: none;
+  align-items: center;
+  gap: 2px;
+  z-index: 20;
+  background: rgba(19, 13, 16, 0.96);
+  border: 1px solid rgba(255, 226, 214, 0.16);
+  border-radius: 999px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 238, 232, 0.08);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+.pill-context-menu:is(:popover-open, .is-open) {
+  display: flex;
+}
+
+@supports not selector(:popover-open) {
+  .pill-context-menu:not(.is-open) {
+    display: none;
+  }
+}
+
+.pill-menu-item {
+  height: 26px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--pill-ink);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms var(--pill-ease), color 140ms var(--pill-ease), border-color 140ms var(--pill-ease);
+}
+
+.pill-menu-item:hover,
+.pill-menu-item:focus-visible {
+  outline: none;
+  background: rgba(255, 238, 232, 0.1);
+  border-color: rgba(240, 124, 90, 0.32);
+}
+
+.pill-menu-danger:hover,
+.pill-menu-danger:focus-visible {
+  color: var(--pill-accent-soft);
+  background: rgba(226, 93, 73, 0.2);
+}
+
+/* Compact cluster inside the 116x116 circular orb window */
+.pill[data-mode="orb"] .pill-context-menu {
+  padding: 4px;
+  gap: 3px;
+  max-width: 98px;
+}
+
+.pill[data-mode="orb"] .pill-menu-item {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+}
+
+.pill[data-mode="orb"] .pill-menu-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* ---------------------------------------------------------------- Keyframes (compositor-only) */
+@keyframes bar-content-reveal {
+  from { opacity: 0; transform: translateX(-8px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
 @keyframes vega-wave-flow {
   from { transform: translateX(0); }
   to { transform: translateX(-50%); }
 }
 
 @keyframes pill-enter {
-  from { opacity: 0; transform: translateY(14px) scale(0.985); }
+  from { opacity: 0; transform: translateY(10px) scale(0.96); }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
 @keyframes companion-float {
   0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-2px); }
+  50% { transform: translateY(-3px); }
 }
 
 @keyframes companion-blink {
@@ -560,24 +861,30 @@ html, body {
   94% { transform: scaleY(0.08); }
 }
 
+@keyframes companion-glance {
+  0%, 38%, 48%, 86%, 96%, 100% { transform: translateX(0); }
+  41%, 45% { transform: translateX(-3.2px); }
+  89%, 93% { transform: translateX(3.2px); }
+}
+
 @keyframes companion-alert-eye {
-  0%, 100% { opacity: 0.92; transform: scale(1); }
-  50% { opacity: 1; transform: scale(1.06); }
+  0%, 100% { opacity: 0.94; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.07); }
 }
 
 @keyframes companion-think-eye {
-  0%, 100% { opacity: 0.78; transform: scaleY(0.72); }
+  0%, 100% { opacity: 0.8; transform: scaleY(0.72); }
   50% { opacity: 1; transform: scaleY(0.84); }
 }
 
 @keyframes orb-breathe {
-  0%, 100% { transform: scale(0.92); opacity: 0.36; }
-  50% { transform: scale(1.08); opacity: 0.78; }
+  0%, 100% { transform: scale(0.93); opacity: 0.42; }
+  50% { transform: scale(1.08); opacity: 0.86; }
 }
 
 @keyframes orb-ripple {
-  0% { opacity: 0.85; transform: scale(0.76); }
-  100% { opacity: 0; transform: scale(1.52); }
+  0% { opacity: 0.88; transform: scale(0.76); }
+  100% { opacity: 0; transform: scale(1.48); }
 }
 
 @keyframes listening-wave {
@@ -594,7 +901,7 @@ html, body {
 
 @keyframes thinking-glow {
   from { transform: scale(0.96); opacity: 0.86; }
-  to { transform: scale(1.05); opacity: 1; }
+  to { transform: scale(1.06); opacity: 1; }
 }
 
 @keyframes border-sweep {
@@ -607,14 +914,15 @@ html, body {
 }
 
 @keyframes companion-done-bloom {
-  0% { opacity: 0; transform: scale(0.82); }
-  36% { opacity: 0.9; transform: scale(1.18); }
+  0% { opacity: 0; transform: scale(0.84); }
+  36% { opacity: 0.92; transform: scale(1.18); }
   100% { opacity: 0; transform: scale(1.48); }
 }
 
-@keyframes companion-done-lift {
+@keyframes companion-done-nod {
   0% { transform: translateY(0) scale(1); }
-  35% { transform: translateY(-2.5px) scale(1.08); }
+  28% { transform: translateY(2.2px) scale(1.06, 0.96); }
+  58% { transform: translateY(-2.6px) scale(1.05); }
   100% { transform: translateY(0) scale(1); }
 }
 
@@ -626,8 +934,11 @@ html, body {
 
 @media (prefers-reduced-motion: reduce) {
   .pill.is-entering,
+  .pill.is-morphing .pill-center,
+  .pill.is-morphing .pill-actions,
   .companion-float-group,
   .companion-aura,
+  .companion-eyes-glance,
   .companion-eye,
   .companion-core,
   .companion-bloom,
@@ -641,8 +952,13 @@ html, body {
   }
 
   .companion-float-group,
-  .companion-core {
-    transform: none;
+  .companion-core,
+  .companion-eyes-glance,
+  .companion-eyes-look,
+  .companion-brows,
+  .companion-brow,
+  .companion-tilt-group {
+    transform: none !important;
   }
 
   .companion-eye {
@@ -650,7 +966,12 @@ html, body {
     opacity: 1;
   }
 
-  .pill[data-state="locked"] .companion-eye {
+  .pill[data-state="locked"] .companion-brows {
+  transform: translateY(2px);
+  opacity: 0.45;
+}
+
+.pill[data-state="locked"] .companion-eye {
     transform: scaleY(0.14);
     opacity: 0.65;
   }
