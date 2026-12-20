@@ -20,7 +20,7 @@
   --pill-morph-ms: 180ms;
 }
 
-html, body {
+html, body, .pill-body {
   margin: 0;
   padding: 0;
   width: 100%;
@@ -59,7 +59,8 @@ body[data-mode="orb"] {
 }
 
 .pill {
-  position: relative;
+  position: fixed;
+  inset: 0;
   isolation: isolate;
   flex: 1;
   display: flex;
@@ -68,8 +69,8 @@ body[data-mode="orb"] {
   margin: 0;
   padding: 0 22px 0 14px;
   min-width: 0;
-  width: 100%;
-  height: 100%;
+  width: 100vw;
+  height: 100vh;
   box-sizing: border-box;
   background: radial-gradient(circle at 46px 50%, rgba(226, 93, 73, 0.24) 0%, transparent 56%), var(--pill-surface);
   backdrop-filter: blur(18px) saturate(148%);
@@ -108,6 +109,18 @@ body[data-mode="orb"] {
   box-shadow: none;
 }
 
+.pill[data-mode="orb"]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  box-sizing: border-box;
+  border: 1.5px solid rgba(255, 140, 56, 0.85);
+  border-radius: 50%;
+  box-shadow: inset 0 0 14px rgba(255, 122, 42, 0.22);
+  pointer-events: none;
+}
+
 .pill[data-mode="orb"]:hover {
   border: none;
   box-shadow: inset 0 0 26px rgba(240, 124, 90, 0.2);
@@ -135,10 +148,56 @@ body[data-mode="orb"] {
   padding-left: 14px;
   padding-right: 22px;
   gap: 12px;
+  background: radial-gradient(circle at 46px 50%, rgba(226, 93, 73, 0.24) 0%, transparent 56%), var(--pill-surface);
+  backdrop-filter: blur(18px) saturate(148%);
+  -webkit-backdrop-filter: blur(18px) saturate(148%);
+  border: none;
+  box-shadow: none;
+}
+
+.pill[data-mode="bar"]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  box-sizing: border-box;
+  border: 1.5px solid rgba(255, 140, 56, 0.85);
+  border-radius: 999px;
+  box-shadow: inset 0 0 14px rgba(255, 122, 42, 0.22);
+  pointer-events: none;
 }
 
 .pill[data-mode="bar"]:hover {
-  border-color: rgba(240, 124, 90, 0.3);
+  border-color: transparent;
+}
+
+.pill[data-mode="bar"]:hover::before {
+  border-color: #ff8c38;
+  box-shadow: inset 0 0 14px rgba(255, 122, 42, 0.32);
+}
+
+.pill[data-mode="bar"][data-state="listening"],
+.pill[data-mode="bar"][data-state="thinking"],
+.pill[data-mode="bar"][data-state="executing"],
+.pill[data-mode="bar"][data-state="done"] {
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.pill[data-mode="bar"][data-state="listening"]::before {
+  border-color: rgba(255, 140, 56, 1);
+  box-shadow: inset 0 0 14px rgba(255, 122, 42, 0.34);
+}
+
+.pill[data-mode="bar"][data-state="thinking"]::before,
+.pill[data-mode="bar"][data-state="executing"]::before {
+  border-color: rgba(255, 151, 64, 0.98);
+  box-shadow: inset 0 0 14px rgba(255, 122, 42, 0.3);
+}
+
+.pill[data-mode="bar"][data-state="done"]::before {
+  border-color: rgba(255, 176, 92, 1);
+  box-shadow: inset 0 0 14px rgba(255, 122, 42, 0.36);
 }
 
 .pill[data-mode="bar"] .pill-orb {
@@ -152,8 +211,31 @@ body[data-mode="orb"] {
   height: 60px;
 }
 
-.pill[data-mode="bar"].is-morphing .pill-center,
-.pill[data-mode="bar"].is-morphing .pill-actions {
+.pill[data-mode="bar"] .pill-center,
+.pill[data-mode="bar"] .pill-actions {
+  opacity: 1;
+  transform: translateX(0);
+  will-change: transform, opacity;
+  transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1),
+              transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pill[data-mode="bar"].is-opening .pill-center,
+.pill[data-mode="bar"].is-opening .pill-actions {
+  opacity: 0;
+  transform: translateX(-10px);
+  transition: none;
+}
+
+.pill[data-mode="bar"].is-closing .pill-center,
+.pill[data-mode="bar"].is-closing .pill-actions {
+  opacity: 0;
+  transform: translateX(-8px);
+  transition: opacity 65ms ease-out, transform 65ms ease-out;
+}
+
+.pill[data-mode="bar"].is-morphing:not(.is-opening) .pill-center,
+.pill[data-mode="bar"].is-morphing:not(.is-opening) .pill-actions {
   animation: bar-content-reveal var(--pill-morph-ms) var(--pill-morph-ease) both;
 }
 
@@ -933,6 +1015,24 @@ body[data-mode="orb"] {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .pill[data-mode="bar"]::before,
+  .pill[data-mode="bar"] .pill-center,
+  .pill[data-mode="bar"] .pill-actions {
+    transition: none !important;
+  }
+
+  .pill[data-mode="bar"].is-opening .pill-center,
+  .pill[data-mode="bar"].is-opening .pill-actions {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
+  }
+
+  .pill[data-mode="bar"].is-closing .pill-center,
+  .pill[data-mode="bar"].is-closing .pill-actions {
+    transition: none !important;
+  }
+
   .pill.is-entering,
   .pill.is-morphing .pill-center,
   .pill.is-morphing .pill-actions,

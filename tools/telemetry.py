@@ -274,7 +274,8 @@ def start_telemetry_loop():
 
 
 # Ensure telemetry background thread starts when module is imported
-start_telemetry_loop()
+if os.environ.get("VEGA_CI_MODE") != "1":
+    start_telemetry_loop()
 
 
 def get_hardware_vitals() -> Dict[str, Any]:

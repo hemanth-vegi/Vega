@@ -41,9 +41,15 @@ class TestPCActionRouter(unittest.TestCase):
         self.assertTrue(is_system_command("set brightness 80"))
         self.assertTrue(is_system_command("take a screenshot"))
         self.assertTrue(is_system_command("remind me at 5pm to study"))
+        self.assertTrue(is_system_command("Minimize Gemini"))
+        self.assertTrue(is_system_command("maximize brave"))
+        self.assertTrue(is_system_command("gemini minimize chey"))
+        self.assertTrue(is_system_command("minimize all"))
+        self.assertTrue(is_system_command("You to minimize it"))
         # Non-system chat questions
         self.assertFalse(is_system_command("what is kubernetes"))
         self.assertFalse(is_system_command("explain docker networking"))
+        self.assertFalse(is_system_command("minimize latency in docker"))
 
     def test_volume_phrases_route_deterministically_without_llm(self):
         phrases = ("keep the volume to 70", "put volume at 70%", "set volume to 70",
@@ -147,6 +153,30 @@ class TestPCActionRouter(unittest.TestCase):
             self.assertNotIn("Rider", res_missing["text"])
             self.assertIn("Vega IDE", res_missing["text"])
             mock_chat.assert_not_called()
+
+    def test_window_control_routes_locally_without_llm(self):
+        import vega_system
+        with patch.object(vega_system, "IS_WINDOWS", True), \
+             patch.object(vega_system, "arrange_window",
+                          side_effect=lambda action, query=None: {
+                              "ok": True,
+                              "message": f"{action}:{query or 'active'}",
+                              "found": True,
+                          }) as arrange_fn, \
+             patch.object(self.vega, "chat") as mock_chat:
+            for phrase, expected in (
+                ("Minimize Gemini", "minimize:gemini"),
+                ("maximize brave", "maximize:brave"),
+                ("gemini minimize chey", "minimize:gemini"),
+                ("minimize all", "minimize_all:active"),
+                ("You to minimize it", "minimize:gemini"),
+            ):
+                res = self.vega.handle(phrase)
+                self.assertEqual(res["text"], expected, phrase)
+                self.assertTrue(res.get("executed"), phrase)
+                self.assertEqual(res.get("source_label"), "VEGA", phrase)
+                mock_chat.assert_not_called()
+            self.assertEqual(arrange_fn.call_count, 5)
 
 
 class TestLocalDataPersistence(unittest.TestCase):
@@ -276,7 +306,7 @@ class TestTelemetryAutoBrainMode(unittest.TestCase):
         mock_resp_tags.read.return_value = json.dumps({"models": []}).encode("utf-8")
         mock_resp_tags.__enter__.return_value = mock_resp_tags
 
-        mock_urlopen.side_effect = [mock_resp_ps, mock_resp_tags]
+        mock_urlopen.return_value = mock_resp_ps
 
         with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test_mock"}, clear=False):
             telemetry._poll_hardware_and_model()

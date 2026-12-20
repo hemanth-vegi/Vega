@@ -610,8 +610,24 @@ WINDOW_ALIASES = {
     "notepad": ("notepad.exe",), "spotify": ("spotify.exe",),
     "whatsapp": ("whatsapp.exe", "whatsapp.root.exe"), "telegram": ("telegram.exe",),
     "word": ("winword.exe",), "excel": ("excel.exe",), "powerpoint": ("powerpnt.exe",),
-    "vlc": ("vlc.exe",), "discord": ("discord.exe",), "outlook": ("outlook.exe",),
+    "vlc": ("vlc.exe",), "discord": ("discord.exe",), "outlook": ("outlook.exe", "olk.exe"),
+    "explorer": ("explorer.exe",), "file explorer": ("explorer.exe",),
+    "calculator": ("calculatorapp.exe", "calc.exe"), "paint": ("mspaint.exe",),
+    "settings": ("systemsettings.exe",), "teams": ("ms-teams.exe", "teams.exe"),
+    "zoom": ("zoom.exe",), "steam": ("steam.exe",),
+    "virtualbox": ("virtualbox.exe", "virtualboxvm.exe"),
+    "instagram": ("instagram.exe",), "phone link": ("phoneexperiencehost.exe",),
+    "apple music": ("applemusic.exe",), "slack": ("slack.exe",),
+    "postman": ("postman.exe",), "obs": ("obs64.exe", "obs32.exe"),
+    "docker": ("docker desktop.exe",),
 }
+WINDOW_TITLE_APPS = frozenset({
+    "gemini", "google gemini", "chatgpt", "chat gpt", "claude", "perplexity",
+    "youtube", "gmail", "github", "linkedin", "netflix", "coursera",
+    "google meet", "meet", "google drive", "google docs", "google sheets",
+    "google calendar", "whatsapp web", "notion", "figma", "canva",
+    "leetcode", "hackerrank", "internshala", "reddit", "twitter",
+})
 _WS_EX_TOOLWINDOW = 0x00000080
 _WS_EX_APPWINDOW = 0x00040000
 _GWL_EXSTYLE = -20
@@ -715,8 +731,15 @@ def window_alias_key(query):
     return None
 
 
+def is_known_window_target(query):
+    q = _normalize_window_query(query)
+    if not q:
+        return False
+    return window_alias_key(q) is not None or q in WINDOW_TITLE_APPS
+
+
 def find_window(query, windows=None):
-    """Best open window for 'vs code', 'brave', 'terminal', ...; None when nothing matches."""
+    """Best open window for 'vs code', 'brave', 'gemini', 'terminal', ...; None when nothing matches."""
     q = _normalize_window_query(query)
     if not q:
         return None
@@ -727,12 +750,19 @@ def find_window(query, windows=None):
         for item in windows:
             if ntpath.basename(item["process_name"]).lower() in wanted:
                 return item
+    q_compact = q.replace(" ", "")
+    q_short = q[7:].strip() if q.startswith("google ") else ""
     for item in windows:
-        if q in item["title"].lower():
+        title_low = item["title"].lower()
+        if q in title_low:
+            return item
+        if len(q_compact) >= 4 and q_compact in title_low.replace(" ", ""):
+            return item
+        if q_short and q_short in title_low:
             return item
     for item in windows:
         stem = ntpath.splitext(ntpath.basename(item["process_name"]).lower())[0]
-        if stem and (q.replace(" ", "") == stem or difflib.SequenceMatcher(None, q, stem).ratio() >= 0.85):
+        if stem and (q_compact == stem or difflib.SequenceMatcher(None, q, stem).ratio() >= 0.85):
             return item
     return None
 
@@ -800,32 +830,104 @@ def switch_to_window(query):
     return receipt
 
 
-def arrange_window(action):
-    """minimize / maximize / snap_left / snap_right on the last real (non-Vega) window."""
+def minimize_all_windows():
+    """Minimize every open non-Vega app window and keep the floating pill on top."""
     if not IS_WINDOWS:
         return _receipt(False, "Window control only works on Windows.")
     import vega_context
-    context = vega_context.get_fresh_active_window()
-    hwnd = context.get("hwnd") if context else None
+    windows = list_open_windows()
+    if not windows:
+        return _receipt(False, "I don't see any open app windows besides Vega.", count=0, verified=False)
+    try:
+        user32 = _user32()
+        minimized, already_minimized = 0, 0
+        for item in windows:
+            hwnd = item.get("hwnd")
+            if not hwnd:
+                continue
+            handle = wintypes.HWND(int(hwnd))
+            if not user32.IsWindow(handle):
+                continue
+            details = vega_context._window_details(user32, int(hwnd)) or item
+            if _is_vega_context(details):
+                continue
+            if user32.IsIconic(handle):
+                already_minimized += 1
+                continue
+            user32.ShowWindow(handle, _SW_MINIMIZE)
+            done = bool(user32.IsIconic(handle))
+            if not done and os.environ.get("VEGA_CI_MODE") != "1":
+                time.sleep(0.05)
+                done = bool(user32.IsIconic(handle))
+            if done:
+                minimized += 1
+        reassert_pill_topmost()
+        if minimized > 0:
+            noun = "window" if minimized == 1 else "windows"
+            return _receipt(True, f"Minimized {minimized} {noun}.", count=minimized, verified=True)
+        if already_minimized > 0:
+            return _receipt(True, "All open windows are already minimized.", count=0, verified=True)
+        return _receipt(False, "I tried to minimize the open windows, but Windows did not confirm the change.",
+                        count=0, verified=False)
+    except (OSError, ctypes.ArgumentError) as exc:
+        return _receipt(False, f"I couldn't minimize the open windows: {exc}")
+
+
+def arrange_window(action, query=None):
+    """minimize / maximize / restore / snap_left / snap_right / minimize_all on a named or active non-Vega window."""
+    if action == "minimize_all":
+        return minimize_all_windows()
+    if not IS_WINDOWS:
+        return _receipt(False, "Window control only works on Windows.")
+    import vega_context
+    matched_item = None
+    if query:
+        matched_item = find_window(query)
+        if matched_item is None:
+            return _receipt(False, f"I couldn't find an open window for “{str(query).strip()}”.", found=False)
+        hwnd = matched_item.get("hwnd")
+    else:
+        context = vega_context.get_fresh_active_window()
+        hwnd = context.get("hwnd") if context else None
     if not hwnd:
-        return _receipt(False, "I don't have a non-Vega window to arrange yet. Click the window first.")
+        return _receipt(False, "I don't have a non-Vega window to arrange yet. Click the window first.", found=False)
     try:
         user32 = _user32()
         handle = wintypes.HWND(int(hwnd))
-        details = vega_context._window_details(user32, int(hwnd)) if user32.IsWindow(handle) else None
-        if not details:
+        if not user32.IsWindow(handle):
             return _receipt(False, "That window has closed, so I left it alone.")
+        details = vega_context._window_details(user32, int(hwnd))
+        if not details:
+            if matched_item is not None:
+                details = matched_item
+            else:
+                return _receipt(False, "That window has closed, so I left it alone.")
         if _is_vega_context(details):
             return _receipt(False, "I won't move Vega's own window.")
         label = _window_text(details)
         if action == "minimize":
             user32.ShowWindow(handle, _SW_MINIMIZE)
             done = bool(user32.IsIconic(handle))
+            if not done and os.environ.get("VEGA_CI_MODE") != "1":
+                time.sleep(0.08)
+                done = bool(user32.IsIconic(handle))
             text = f"Minimized {label}."
         elif action == "maximize":
+            if user32.IsIconic(handle):
+                user32.ShowWindow(handle, _SW_RESTORE)
             user32.ShowWindow(handle, _SW_MAXIMIZE)
             done = bool(user32.IsZoomed(handle))
+            if not done and os.environ.get("VEGA_CI_MODE") != "1":
+                time.sleep(0.08)
+                done = bool(user32.IsZoomed(handle))
             text = f"Maximized {label}."
+        elif action == "restore":
+            user32.ShowWindow(handle, _SW_RESTORE)
+            done = not bool(user32.IsIconic(handle))
+            if not done and os.environ.get("VEGA_CI_MODE") != "1":
+                time.sleep(0.08)
+                done = not bool(user32.IsIconic(handle))
+            text = f"Restored {label}."
         elif action in ("snap_left", "snap_right"):
             done = _snap(user32, handle, action == "snap_left")
             text = f"Snapped {label} to the {'left' if action == 'snap_left' else 'right'} half."
@@ -833,9 +935,9 @@ def arrange_window(action):
             return _receipt(False, f"Unknown window action: {action}")
         reassert_pill_topmost()
         if done:
-            return _receipt(True, text, hwnd=int(hwnd), verified=True)
+            return _receipt(True, text, hwnd=int(hwnd), verified=True, found=True, label=label)
         return _receipt(False, "I sent the window command, but Windows did not confirm the change.",
-                        hwnd=int(hwnd), verified=False)
+                        hwnd=int(hwnd), verified=False, found=True)
     except (OSError, ctypes.ArgumentError) as exc:
         return _receipt(False, f"I couldn't arrange that window: {exc}")
 
@@ -1062,22 +1164,52 @@ _LIST_WINDOWS = re.compile(
     r"(?:open|opened)\s+(?:apps?|windows?)\s+(?:enti|emiti|emi|chupinchu|cheppu)|"
     r"(?:em|emi|enti)\s+(?:apps?|windows?)\s+(?:open\s+)?(?:unnayi|unnai|undi|undhi)|"
     r"(?:windows?|apps?)\s+(?:enti|emiti|chupinchu))$")
+_WIN_LEAD = r"(?:(?:please|can\s+you|could\s+you|i\s+want\s+you\s+to|i\s+told\s+you\s+to|you\s+to|you)\s+)*"
+_WIN_TE_DO = r"(?:chey|cheyyi|cheyu|cheyandi|cheyyandi|chesey|cheseyi|pettu)"
 _FOCUS_PATTERNS = (
-    (re.compile(r"^switch\s+to\s+(?:the\s+)?" + _APP_STOP + r"(.+?)(?:\s+window)?$"), False),
-    (re.compile(r"^focus\s+(?:on\s+)?(?:the\s+)?" + _APP_STOP + r"(.+?)(?:\s+window)?$"), False),
-    (re.compile(r"^bring\s+(?:up\s+)?(?:the\s+)?(.+?)(?:\s+window)?\s+(?:to\s+(?:the\s+)?front|forward|up|on top)$"), True),
-    (re.compile(r"^(.+?)\s+(?:window\s+)?(?:ki|ku)\s+(?:switch|focus)(?:\s+(?:chey|cheyyi|cheyu|cheyandi))?$"), True),
+    (re.compile(r"^" + _WIN_LEAD + r"switch\s+to\s+(?:the\s+)?" + _APP_STOP + r"(.+?)(?:\s+window)?$"), False),
+    (re.compile(r"^" + _WIN_LEAD + r"focus\s+(?:on\s+)?(?:the\s+)?" + _APP_STOP + r"(.+?)(?:\s+window)?$"), False),
+    (re.compile(r"^" + _WIN_LEAD + r"bring\s+(?:up\s+)?(?:the\s+)?(.+?)(?:\s+window)?\s+(?:to\s+(?:the\s+)?front|forward|up|on top)$"), True),
+    (re.compile(r"^" + _WIN_LEAD + r"bring\s+up\s+(?:the\s+)?" + _APP_STOP + r"(.+?)(?:\s+window)?$"), False),
+    (re.compile(r"^(.+?)\s+(?:window\s+)?(?:ki|ku)\s+(?:switch|focus)(?:\s+" + _WIN_TE_DO + r")?$"), True),
+    (re.compile(r"^(.+?)\s+(?:window\s+)?(?:focus|switch)\s+" + _WIN_TE_DO + r"$"), True),
     (re.compile(r"^(.+?)\s+(?:window\s+)?(?:ki|ku)\s+(?:vellu|veltunna|maaru|marchu)$"), True),
 )
 _ARRANGE = (
-    (re.compile(r"^(?:please\s+)?minimi[sz]e(?:\s+(?:the|this|current|active|my))*(?:\s+window)?$|"
-                r"^(?:this\s+|the\s+)?window\s+minimi[sz]e(?:\s+(?:chey|cheyyi|cheyu))?$"), "minimize"),
-    (re.compile(r"^(?:please\s+)?maximi[sz]e(?:\s+(?:the|this|current|active|my))*(?:\s+window)?$|"
-                r"^(?:this\s+|the\s+)?window\s+maximi[sz]e(?:\s+(?:chey|cheyyi|cheyu))?$"), "maximize"),
-    (re.compile(r"^(?:please\s+)?(?:snap|dock)\s+(?:the\s+|this\s+)?(?:window\s+)?(?:to\s+(?:the\s+)?)?left(?:\s+side)?$|"
+    (re.compile(r"^" + _WIN_LEAD + r"(?:minimi[sz]e\s+(?:all(?:\s+(?:the\s+|my\s+|open\s+)?(?:windows?|apps?))?|everything)|"
+                r"show\s+(?:the\s+)?desktop|"
+                r"(?:anni|all)\s+(?:windows?|apps?)\s+minimi[sz]e(?:\s+" + _WIN_TE_DO + r")?)$"), "minimize_all"),
+    (re.compile(r"^" + _WIN_LEAD + r"minimi[sz]e(?:\s+(?:the|this|current|active|my))*(?:\s+window)?$|"
+                r"^(?:this\s+|the\s+)?window\s+minimi[sz]e(?:\s+" + _WIN_TE_DO + r")?$"), "minimize"),
+    (re.compile(r"^" + _WIN_LEAD + r"maximi[sz]e(?:\s+(?:the|this|current|active|my))*(?:\s+window)?$|"
+                r"^(?:this\s+|the\s+)?window\s+maximi[sz]e(?:\s+" + _WIN_TE_DO + r")?$"), "maximize"),
+    (re.compile(r"^" + _WIN_LEAD + r"(?:restore|unminimi[sz]e)(?:\s+(?:the|this|current|active|my))*(?:\s+window)?$|"
+                r"^(?:this\s+|the\s+)?window\s+(?:restore|unminimi[sz]e)(?:\s+" + _WIN_TE_DO + r")?$"), "restore"),
+    (re.compile(r"^" + _WIN_LEAD + r"(?:snap|dock)\s+(?:the\s+|this\s+)?(?:window\s+)?(?:to\s+(?:the\s+)?)?left(?:\s+side)?$|"
                 r"^(?:put|move)\s+(?:the\s+|this\s+)?window\s+(?:on|to)\s+(?:the\s+)?left$"), "snap_left"),
-    (re.compile(r"^(?:please\s+)?(?:snap|dock)\s+(?:the\s+|this\s+)?(?:window\s+)?(?:to\s+(?:the\s+)?)?right(?:\s+side)?$|"
+    (re.compile(r"^" + _WIN_LEAD + r"(?:snap|dock)\s+(?:the\s+|this\s+)?(?:window\s+)?(?:to\s+(?:the\s+)?)?right(?:\s+side)?$|"
                 r"^(?:put|move)\s+(?:the\s+|this\s+)?window\s+(?:on|to)\s+(?:the\s+)?right$"), "snap_right"),
+)
+_ARRANGE_PRONOUN = (
+    (re.compile(r"^" + _WIN_LEAD + r"minimi[sz]e\s+(?:it|that|this)(?:\s+window)?$"), "minimize"),
+    (re.compile(r"^" + _WIN_LEAD + r"maximi[sz]e\s+(?:it|that|this)(?:\s+window)?$"), "maximize"),
+    (re.compile(r"^" + _WIN_LEAD + r"(?:restore|unminimi[sz]e)\s+(?:it|that|this)(?:\s+window)?$"), "restore"),
+)
+_ARRANGE_NAMED = (
+    # Tenglish: "<app> minimize chey" / "<app> window maximize cheyyi"
+    (re.compile(r"^(.+?)\s+(?:window\s+)?minimi[sz]e\s+" + _WIN_TE_DO + r"$"), "minimize", True),
+    (re.compile(r"^(.+?)\s+(?:window\s+)?maximi[sz]e\s+" + _WIN_TE_DO + r"$"), "maximize", True),
+    (re.compile(r"^(.+?)\s+(?:window\s+)?(?:restore|unminimi[sz]e)\s+" + _WIN_TE_DO + r"$"), "restore", True),
+    # English explicit "window" suffix: "minimize gemini window"
+    (re.compile(r"^" + _WIN_LEAD + r"minimi[sz]e\s+(?:the\s+|my\s+)?" + _APP_STOP + r"(.+?)\s+window$"), "minimize", True),
+    (re.compile(r"^" + _WIN_LEAD + r"maximi[sz]e\s+(?:the\s+|my\s+)?" + _APP_STOP + r"(.+?)\s+window$"), "maximize", True),
+    (re.compile(r"^" + _WIN_LEAD + r"(?:restore|unminimi[sz]e)\s+(?:the\s+|my\s+)?" + _APP_STOP + r"(.+?)\s+window$"), "restore", True),
+    # English named app: "minimize gemini", "maximize brave", "restore vs code", "snap brave left"
+    (re.compile(r"^" + _WIN_LEAD + r"minimi[sz]e\s+(?:the\s+|my\s+)?" + _APP_STOP + r"(.+?)$"), "minimize", False),
+    (re.compile(r"^" + _WIN_LEAD + r"maximi[sz]e\s+(?:the\s+|my\s+)?" + _APP_STOP + r"(.+?)$"), "maximize", False),
+    (re.compile(r"^" + _WIN_LEAD + r"(?:restore|unminimi[sz]e)\s+(?:the\s+|my\s+)?" + _APP_STOP + r"(.+?)$"), "restore", False),
+    (re.compile(r"^" + _WIN_LEAD + r"(?:snap|dock)\s+(?:the\s+|my\s+)?" + _APP_STOP + r"(.+?)\s+(?:to\s+(?:the\s+)?)?left(?:\s+side)?$"), "snap_left", False),
+    (re.compile(r"^" + _WIN_LEAD + r"(?:snap|dock)\s+(?:the\s+|my\s+)?" + _APP_STOP + r"(.+?)\s+(?:to\s+(?:the\s+)?)?right(?:\s+side)?$"), "snap_right", False),
 )
 _CLIP_READ = re.compile(
     r"^(?:(?:read|show|check|paste|tell me)\s+(?:what(?:'s|\s+is)\s+(?:in|on)\s+)?(?:(?:the|my)\s+)?clipboard(?:\s+(?:content|contents|text))?|"
@@ -1099,7 +1231,7 @@ _CHAIN_SPLIT = re.compile(
 
 
 def parse_window_command(text):
-    """('list', None) / ('focus', app) / ('arrange', action) or None."""
+    """('list', None) / ('focus', app, explicit) / ('arrange', action) / ('arrange_target', action, target, explicit) or None."""
     t = re.sub(r"\s+", " ", str(text or "").strip().lower())
     t = re.sub(r"[?!.,]+$", "", t).strip()
     if not t:
@@ -1109,6 +1241,16 @@ def parse_window_command(text):
     for pattern, action in _ARRANGE:
         if pattern.match(t):
             return ("arrange", action)
+    for pattern, action in _ARRANGE_PRONOUN:
+        if pattern.match(t):
+            return ("arrange_target", action, "__it__", True)
+    for pattern, action, explicit in _ARRANGE_NAMED:
+        match = pattern.match(t)
+        if match:
+            raw_target = match.group(1).strip()
+            target = _normalize_window_query(raw_target)
+            if target and len(target.split()) <= 4 and not re.search(r"\b(?:and|then|for|from|of|in|into|with|to|by)\b", target):
+                return ("arrange_target", action, raw_target, explicit)
     for pattern, explicit in _FOCUS_PATTERNS:
         match = pattern.match(t)
         if match:
@@ -1131,10 +1273,23 @@ def parse_clipboard_command(text, raw=None):
     return None
 
 
+def _is_known_parsed_window(window):
+    if not window:
+        return False
+    kind = window[0]
+    if kind in ("list", "arrange"):
+        return True
+    if kind == "focus":
+        return bool(window[2] or is_known_window_target(window[1]))
+    if kind == "arrange_target":
+        return bool(window[2] == "__it__" or window[3] or is_known_window_target(window[2]))
+    return False
+
+
 def is_system_phrase(text, raw=None):
     """True for the Phase 5 phrases that Vega must route locally (never to chat)."""
     window = parse_window_command(text)
-    if window and (window[0] != "focus" or window[2] or window_alias_key(window[1])):
+    if _is_known_parsed_window(window):
         return True
     if parse_clipboard_command(text, raw) or parse_brightness(text):
         return True
@@ -1161,7 +1316,7 @@ def classify_step(segment):
     if parse_brightness(t):
         return "brightness"
     window = parse_window_command(t)
-    if window:
+    if _is_known_parsed_window(window):
         return "window"
     if parse_clipboard_command(t) and parse_clipboard_command(t)[0] == "read":
         return "clipboard"
@@ -1220,8 +1375,9 @@ class SystemControlMixin:
         from vega_core import reply
         window = parse_window_command(t)
         if window:
-            known = window[0] != "focus" or window[2] or window_alias_key(window[1])
-            if not known and not self._has_open_window(window[1]):
+            known = _is_known_parsed_window(window)
+            target_probe = window[1] if window[0] == "focus" else (window[2] if window[0] == "arrange_target" else None)
+            if not known and not (target_probe and self._has_open_window(target_probe)):
                 return None
             locked = self._locked_gate(t)
             if locked is not None:
@@ -1266,11 +1422,35 @@ class SystemControlMixin:
                          f"You have {len(windows)} windows open. They're on screen.",
                          executed=True, source_label="VEGA", model="VEGA")
         if kind == "focus":
+            self._remember_window_target(window[1])
             receipt = switch_to_window(window[1])
+        elif kind == "arrange_target":
+            action, target = window[1], window[2]
+            if target == "__it__":
+                recent = self._recent_window_target()
+                receipt = arrange_window(action, query=recent) if recent else arrange_window(action)
+                if not receipt["ok"] and receipt.get("found") is False and not recent:
+                    verb = {"minimize": "minimize", "maximize": "maximize", "restore": "restore"}.get(action, action)
+                    msg = f"Which window should I {verb}?"
+                    return reply(msg, msg, executed=False, source_label="VEGA", model="VEGA")
+            else:
+                self._remember_window_target(target)
+                receipt = arrange_window(action, query=target)
         else:
             receipt = arrange_window(window[1])
         return reply(receipt["message"], receipt["message"], executed=bool(receipt["ok"]),
                      source_label="VEGA", model="VEGA")
+
+    def _remember_window_target(self, target):
+        clean = _normalize_window_query(target)
+        if clean and clean not in ("it", "that", "this", "all", "everything", "window"):
+            self._last_window_target = (str(target).strip(), time.time())
+
+    def _recent_window_target(self, max_age=300):
+        saved = getattr(self, "_last_window_target", None)
+        if isinstance(saved, tuple) and len(saved) >= 2 and (time.time() - saved[1]) <= max_age:
+            return saved[0]
+        return None
 
     # ---------------- multi-step chains (English + Tenglish, up to MAX_CHAIN_STEPS)
     def run_command_chain(self, t, raw, source, on_token=None):

@@ -1290,6 +1290,211 @@ class PillTwoStateOverlayTests(PillRouteTests):
         can_auto_collapse = js.split("function canAutoCollapse()", 1)[1].split("}", 1)[0]
         self.assertNotIn("document.activeElement !== commandInput", can_auto_collapse)
 
+    def test_rounded_region_quiet_skips_dwm_strip_and_leaves_browser_region_untouched(self):
+        from ctypes import wintypes
+        from types import ModuleType
+
+        none_style = object()
+        form_border_style = mock.MagicMock()
+        setattr(form_border_style, "None", none_style)
+        forms_mod = ModuleType("System.Windows.Forms")
+        forms_mod.FormBorderStyle = form_border_style
+        windows_mod = ModuleType("System.Windows")
+        windows_mod.Forms = forms_mod
+        system_mod = ModuleType("System")
+        system_mod.Windows = windows_mod
+        native = mock.MagicMock()
+        native.Handle.ToInt64.return_value = 0x123456789
+        native._scale = 1.0
+        native.FormBorderStyle = none_style
+        browser = mock.MagicMock()
+        browser.Region = None
+        native.webview = browser
+
+        user32 = mock.MagicMock()
+        user32.IsWindow.return_value = True
+        user32.GetDpiForWindow.return_value = 96
+
+        def _fake_rect(_handle, rect_ptr):
+            rect = ctypes.cast(rect_ptr, ctypes.POINTER(wintypes.RECT)).contents
+            rect.left, rect.top, rect.right, rect.bottom = 100, 200, 640, 296
+            return 1
+
+        user32.GetWindowRect.side_effect = _fake_rect
+        user32.SetWindowRgn.return_value = 1
+        dwmapi = mock.MagicMock()
+        gdi32 = mock.MagicMock()
+        gdi32.CreateRoundRectRgn.return_value = 0xABCD
+
+        def _fake_windll(name, use_last_error=False):
+            return {"user32": user32, "dwmapi": dwmapi, "gdi32": gdi32}[name]
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "System": system_mod,
+                "System.Windows": windows_mod,
+                "System.Windows.Forms": forms_mod,
+            },
+        ), \
+             mock.patch.object(self.webview, "IS_WINDOWS", True), \
+             mock.patch.object(self.webview, "IS_HEADLESS", False), \
+             mock.patch.dict(os.environ, {"VEGA_CI_MODE": ""}), \
+             mock.patch("ctypes.WinDLL", side_effect=_fake_windll, create=True):
+            applied = self.webview._pill_apply_rounded_region(
+                native, width=540, height=96, mode="bar", quiet=True,
+            )
+
+            self.assertTrue(applied)
+            dwmapi.DwmSetWindowAttribute.assert_not_called()
+            user32.SetWindowRgn.assert_called_once()
+            self.assertIsNone(browser.Region)
+
+    def test_resize_native_uses_eased_quiet_steps_and_respects_snap_conditions(self):
+        from ctypes import wintypes
+        from types import ModuleType
+
+        def run_resize(animate, ci_mode):
+            none_style = object()
+            form_border_style = mock.MagicMock()
+            setattr(form_border_style, "None", none_style)
+            forms_mod = ModuleType("System.Windows.Forms")
+            forms_mod.FormBorderStyle = form_border_style
+            windows_mod = ModuleType("System.Windows")
+            windows_mod.Forms = forms_mod
+            system_mod = ModuleType("System")
+            system_mod.Windows = windows_mod
+            system_mod.Action = lambda callback: callback
+
+            native = mock.MagicMock()
+            native.Handle.ToInt64.return_value = 0x123456789
+            native._scale = 1.0
+            native.InvokeRequired = True
+            native.Invoke.side_effect = lambda action: action()
+            native.FormBorderStyle = none_style
+            browser = mock.MagicMock()
+            browser.Region = None
+            native.webview = browser
+            window = mock.MagicMock()
+            window.native = native
+            self.webview.pill_state["visible"] = True
+
+            current_rect = {"left": 688, "top": 810, "right": 804, "bottom": 926}
+            user32 = mock.MagicMock()
+            user32.IsWindow.return_value = True
+            user32.GetDpiForWindow.return_value = 96
+
+            def _fake_rect(_handle, rect_ptr):
+                rect = ctypes.cast(rect_ptr, ctypes.POINTER(wintypes.RECT)).contents
+                rect.left = current_rect["left"]
+                rect.top = current_rect["top"]
+                rect.right = current_rect["right"]
+                rect.bottom = current_rect["bottom"]
+                return 1
+
+            def _fake_set_window_pos(_handle, _insert_after, left, top, width, height, _flags):
+                current_rect.update({
+                    "left": left, "top": top,
+                    "right": left + width, "bottom": top + height,
+                })
+                return 1
+
+            user32.GetWindowRect.side_effect = _fake_rect
+            user32.SetWindowPos.side_effect = _fake_set_window_pos
+            user32.SetWindowRgn.return_value = 1
+            dwmapi = mock.MagicMock()
+            gdi32 = mock.MagicMock()
+            gdi32.CreateRoundRectRgn.return_value = 0xBEEF
+
+            def _fake_windll(name, use_last_error=False):
+                return {"user32": user32, "dwmapi": dwmapi, "gdi32": gdi32}[name]
+
+            env = {"VEGA_CI_MODE": ci_mode} if ci_mode is not None else {}
+            with mock.patch.dict(sys.modules, {
+                "System": system_mod,
+                "System.Windows": windows_mod,
+                "System.Windows.Forms": forms_mod,
+            }), \
+                 mock.patch.object(self.webview, "IS_WINDOWS", True), \
+                 mock.patch.object(self.webview, "IS_HEADLESS", False), \
+                 mock.patch.dict(os.environ, env), \
+                 mock.patch("ctypes.WinDLL", side_effect=_fake_windll, create=True), \
+                 mock.patch.object(
+                     self.webview, "_pill_apply_rounded_region",
+                     wraps=self.webview._pill_apply_rounded_region,
+                 ) as region_fn, \
+                 mock.patch.object(self.webview.time, "sleep") as sleep:
+                if ci_mode is None:
+                    os.environ.pop("VEGA_CI_MODE", None)
+                self.webview._pill_resize_native(
+                    window, (688, 810, 540, 96), mode="bar", animate=animate,
+                )
+            return user32, dwmapi, browser, region_fn, sleep
+
+        user32, dwmapi, browser, region_fn, sleep = run_resize(True, None)
+        position_calls = user32.SetWindowPos.call_args_list
+        self.assertEqual(len(position_calls), 11)
+        first_geometry = position_calls[0].args[2:6]
+        first_eased = 1.0 - (1.0 - 0.1) ** 3
+        self.assertEqual(first_geometry, (
+            688, 810,
+            round(116 + (540 - 116) * first_eased),
+            round(116 + (96 - 116) * first_eased),
+        ))
+        self.assertEqual(position_calls[-1].args[2:6], (688, 810, 540, 96))
+        self.assertTrue(all((call.args[6] & 0x0020) == 0 for call in position_calls[:-1]))
+        self.assertNotEqual(position_calls[-1].args[6] & 0x0020, 0)
+        self.assertEqual(sleep.call_count, 10)
+        self.assertTrue(all(call.args == (0.013,) for call in sleep.call_args_list))
+        self.assertEqual(len(region_fn.call_args_list), 11)
+        self.assertTrue(all(call.kwargs.get("quiet") is True for call in region_fn.call_args_list))
+        self.assertTrue(all(call.kwargs.get("mode") == "bar" for call in region_fn.call_args_list))
+        dwmapi.DwmSetWindowAttribute.assert_not_called()
+        self.assertIsNone(browser.Region)
+
+        for animate, ci_mode in ((False, None), (True, "1")):
+            with self.subTest(animate=animate, ci_mode=ci_mode):
+                user32, _dwmapi, _browser, _region_fn, sleep = run_resize(animate, ci_mode)
+                self.assertEqual(user32.SetWindowPos.call_count, 1)
+                self.assertEqual(user32.SetWindowPos.call_args.args[2:6], (688, 810, 540, 96))
+                sleep.assert_not_called()
+
+    def test_pill_polish_icons_no_tooltip_and_cache_bust(self):
+        html = read_web("pill.html")
+        pill_tag = re.search(r'<main\b[^>]*id="pill"[^>]*>', html).group(0)
+        orb_tag = re.search(r'<div\b[^>]*id="pill-orb"[^>]*>', html).group(0)
+        self.assertNotIn("title=", pill_tag)
+        self.assertNotIn("title=", orb_tag)
+        self.assertNotIn("Click to expand", html)
+
+        collapse_block = re.search(
+            r'<button\b[^>]*id="pill-collapse-btn"[^>]*>.*?</button>', html, re.DOTALL
+        ).group(0)
+        self.assertIn('<line x1="5" y1="12" x2="19" y2="12"></line>', collapse_block)
+
+        expand_block = re.search(
+            r'<button\b[^>]*id="pill-expand-btn"[^>]*>.*?</button>', html, re.DOTALL
+        ).group(0)
+        self.assertIn(
+            '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>',
+            expand_block,
+        )
+        self.assertIn('<polyline points="15 3 21 3 21 9"></polyline>', expand_block)
+        self.assertIn('<line x1="10" y1="14" x2="21" y2="3"></line>', expand_block)
+
+        self.assertIn('/pill.css?v=2026-12-20-v28', html)
+        self.assertIn('/pill.js?v=2026-12-20-v28', html)
+        css = read_web("pill.css")
+        self.assertIn('.pill[data-mode="bar"].is-closing .pill-center', css)
+        self.assertNotIn('.pill[data-mode="bar"].is-opening::before', css)
+        for selector in ('.pill[data-mode="bar"]::before', '.pill[data-mode="orb"]::before'):
+            rim = re.search(re.escape(selector) + r'\s*\{([^}]+)\}', css).group(1)
+            self.assertIn('inset: 0;', rim)
+            self.assertIn('border: 1.5px solid rgba(255, 140, 56, 0.85);', rim)
+            self.assertIn('inset 0 0 14px rgba(255, 122, 42, 0.22)', rim)
+            self.assertIn('pointer-events: none;', rim)
+        self.assertIn('border-radius: 50%;', css.split('.pill[data-mode="orb"]::before', 1)[1].split('}', 1)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

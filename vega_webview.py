@@ -1970,7 +1970,7 @@ def _pill_strip_native_border(native, user32=None):
     return applied
 
 
-def _pill_apply_rounded_region(native, width=None, height=None, mode=None, corner_radius=None):
+def _pill_apply_rounded_region(native, width=None, height=None, mode=None, corner_radius=None, quiet=False):
     """Disable Windows 11 DWM square border and clip to a DPI-safe circle (orb) or oval capsule (bar)."""
     if not IS_WINDOWS or IS_HEADLESS or os.environ.get("VEGA_CI_MODE") == "1" or native is None:
         return False
@@ -1978,7 +1978,17 @@ def _pill_apply_rounded_region(native, width=None, height=None, mode=None, corne
     from ctypes import wintypes
 
     user32 = _pill_user32()
-    _pill_strip_native_border(native, user32=user32)
+    strip_border = not quiet
+    if quiet:
+        try:
+            from System.Windows.Forms import FormBorderStyle
+            strip_border = (
+                getattr(native, "FormBorderStyle", None) != getattr(FormBorderStyle, "None")
+            )
+        except Exception:
+            strip_border = True
+    if strip_border:
+        _pill_strip_native_border(native, user32=user32)
     handle = wintypes.HWND(_pill_valid_handle(native, user32))
 
     # Determine DPI scale safely (for fallback dimensions and square-orb detection only).
@@ -2032,6 +2042,7 @@ def _pill_apply_rounded_region(native, width=None, height=None, mode=None, corne
     user32.SetWindowRgn.restype = ctypes.c_int
 
     handle = wintypes.HWND(_pill_valid_handle(native, user32))
+    ellipse = None
     if is_orb:
         gdi32.CreateEllipticRgn.argtypes = (
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -2066,7 +2077,13 @@ def _pill_attach_clip_hooks(native):
 
     def _on_resize(*_args):
         try:
-            _pill_apply_rounded_region(native, mode=pill_state.get("mode", "orb"))
+            _pill_apply_rounded_region(native, mode=pill_state.get("mode", "orb"), quiet=True)
+        except Exception:
+            pass
+
+    def _on_handle_created(*_args):
+        try:
+            _pill_apply_rounded_region(native, mode=pill_state.get("mode", "orb"), quiet=False)
         except Exception:
             pass
 
@@ -2075,7 +2092,7 @@ def _pill_attach_clip_hooks(native):
     except Exception:
         pass
     try:
-        native.HandleCreated += _on_resize
+        native.HandleCreated += _on_handle_created
     except Exception:
         pass
     pill_state["clip_hooked_native"] = native
@@ -2185,7 +2202,7 @@ def _pill_drag_native(window):
 
 
 def _pill_resize_native(window, target_geometry, mode="bar", animate=True, seq=None):
-    """Smoothly resize and reposition the native pill window between orb and bar modes."""
+    """Resize and reposition the native pill window between orb and bar modes."""
     x, y, width, height = target_geometry
     native = getattr(window, "native", None)
     if not IS_WINDOWS or native is None:
@@ -2196,12 +2213,12 @@ def _pill_resize_native(window, target_geometry, mode="bar", animate=True, seq=N
         _invoke_pill_ui(window, apply_generic)
         return
 
-    import ctypes
-    from ctypes import wintypes
-
     hwnd = _pill_window_handle(window)
     if hwnd is None:
         raise RuntimeError("The pill's native Windows handle is unavailable.")
+    import ctypes
+    from ctypes import wintypes
+
     state = {"scale": 1.0, "sx": x, "sy": y, "sw": width, "sh": height}
 
     def prepare_on_ui_thread():
@@ -2234,9 +2251,12 @@ def _pill_resize_native(window, target_geometry, mode="bar", animate=True, seq=N
     scale = state["scale"]
     sx, sy, sw, sh = state["sx"], state["sy"], state["sw"], state["sh"]
 
+    if seq is not None and pill_state.get("mode_seq") != seq:
+        return
+
     if animate and os.environ.get("VEGA_CI_MODE") != "1" and (sx, sy, sw, sh) != (x, y, width, height):
-        steps = 8
-        for step in range(1, steps):
+        steps = 10
+        for step in range(1, steps + 1):
             if seq is not None and pill_state.get("mode_seq") != seq:
                 return
             t = step / steps
@@ -2247,28 +2267,36 @@ def _pill_resize_native(window, target_geometry, mode="bar", animate=True, seq=N
             ch = max(1, round(sh + (height - sh) * eased))
 
             def apply_step(cx=cx, cy=cy, cw=cw, ch=ch):
+                if seq is not None and pill_state.get("mode_seq") != seq:
+                    return
                 _pill_set_window_pos(
                     hwnd, cx, cy, cw, ch, scale,
                     show=bool(pill_state.get("visible")), native=native, frame_changed=False,
                 )
                 try:
-                    _pill_apply_rounded_region(native, width=cw, height=ch, mode="bar")
+                    _pill_apply_rounded_region(
+                        native, width=cw, height=ch, mode="bar", quiet=True,
+                    )
                 except Exception:
                     pass
 
             _invoke_pill_ui(window, apply_step)
-            time.sleep(0.014)
+            if seq is not None and pill_state.get("mode_seq") != seq:
+                return
+            time.sleep(0.013)
 
     if seq is not None and pill_state.get("mode_seq") != seq:
         return
 
     def apply_final():
+        if seq is not None and pill_state.get("mode_seq") != seq:
+            return
         _pill_set_window_pos(
             hwnd, x, y, width, height, scale,
             show=bool(pill_state.get("visible")), native=native, frame_changed=True,
         )
         try:
-            _pill_apply_rounded_region(native, width=width, height=height, mode=mode)
+            _pill_apply_rounded_region(native, width=width, height=height, mode=mode, quiet=True)
         except Exception:
             pass
         for method_name, args in (("PerformLayout", ()), ("Invalidate", (True,)), ("Update", ())):
@@ -2385,16 +2413,23 @@ def _pill_browser_control(native):
         if controls is None:
             return
         try:
-            for index in range(int(controls.Count)):
+            raw_count = getattr(controls, "Count", None)
+            if not isinstance(raw_count, int) or isinstance(raw_count, bool) or raw_count <= 0:
+                return
+            for index in range(raw_count):
                 yield controls[index]
         except Exception:
             return
 
     pending = list(candidates)
+    seen = {id(native)}
     while pending:
         control = pending.pop(0)
-        if control is None or control is native:
+        if control is None or id(control) in seen:
             continue
+        seen.add(id(control))
+        if len(seen) > 64:
+            break
         name = type(control).__name__.lower()
         if ("webview" in name or "browser" in name) and callable(getattr(control, "Focus", None)):
             return control
@@ -2590,7 +2625,7 @@ def create_pill_window():
             raise RuntimeError("pywebview did not create the pill window.")
         pill_state["window"] = window
 
-        def _apply_native_shape(w=None, h=None):
+        def _apply_native_shape(w=None, h=None, quiet=False):
             if not IS_WINDOWS or IS_HEADLESS or os.environ.get("VEGA_CI_MODE") == "1":
                 return
             native = getattr(window, "native", None)
@@ -2601,6 +2636,7 @@ def create_pill_window():
                     window,
                     lambda: _pill_apply_rounded_region(
                         native, width=w, height=h, mode=pill_state.get("mode", "orb"),
+                        quiet=quiet,
                     ),
                 )
             except Exception:
@@ -2617,7 +2653,7 @@ def create_pill_window():
             log_error(f"pill load-event registration failed: {type(e).__name__}: {e}")
         try:
             def _on_pill_resized(w=None, h=None, *_args):
-                _apply_native_shape(w, h)
+                _apply_native_shape(w, h, quiet=True)
             window.events.resized += _on_pill_resized
         except Exception as e:
             log_error(f"pill resize-event registration failed: {type(e).__name__}: {e}")

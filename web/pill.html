@@ -6,7 +6,7 @@
   <title>Vega Pill</title>
   <link rel="icon" type="image/svg+xml" href="/vega_infinity.svg">
   <link rel="icon" type="image/x-icon" href="/vega_infinity.ico">
-  <link rel="stylesheet" href="/pill.css?v=2026-12-20-v23">
+  <link rel="stylesheet" href="/pill.css?v=2026-12-20-v28">
 </head>
 <body class="pill-body" data-state="ready" data-mode="orb">
   <!-- Always-on-top frameless floating pill: two-state desktop companion (orb <-> command bar).
@@ -15,7 +15,7 @@
     <div class="pill-border-shimmer" aria-hidden="true"></div>
 
     <!-- LEFT: dedicated native drag handle and big living companion orb -->
-    <div id="pill-orb" class="pill-orb" title="Click to expand · Double-click to talk · Drag to move · Right-click for menu">
+    <div id="pill-orb" class="pill-orb">
       <svg class="orb-mark companion-orb" viewBox="0 0 64 64" aria-hidden="true">
         <defs>
           <radialGradient id="companion-aura-grad" cx="50%" cy="50%" r="50%">
@@ -91,18 +91,14 @@
       </button>
       <button id="pill-collapse-btn" class="pill-btn" type="button" title="Collapse to orb (Esc)" aria-label="Collapse to orb">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="4 14 10 14 10 20"></polyline>
-          <polyline points="20 10 14 10 14 4"></polyline>
-          <line x1="14" y1="10" x2="21" y2="3"></line>
-          <line x1="3" y1="21" x2="10" y2="14"></line>
+          <line x1="5" y1="12" x2="19" y2="12"></line>
         </svg>
       </button>
       <button id="pill-expand-btn" class="pill-btn" type="button" title="Open the full Vega dashboard" aria-label="Open Vega dashboard">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
           <polyline points="15 3 21 3 21 9"></polyline>
-          <polyline points="9 21 3 21 3 15"></polyline>
-          <line x1="21" y1="3" x2="14" y2="10"></line>
-          <line x1="3" y1="21" x2="10" y2="14"></line>
+          <line x1="10" y1="14" x2="21" y2="3"></line>
         </svg>
       </button>
       <button id="pill-hide-btn" class="pill-btn pill-close" type="button" title="Hide the pill (Ctrl+Alt+K brings it back)" aria-label="Hide pill">
@@ -149,6 +145,6 @@
       </button>
     </div>
   </main>
-  <script src="/pill.js?v=2026-12-20-v22"></script>
+  <script src="/pill.js?v=2026-12-20-v28"></script>
 </body>
 </html>

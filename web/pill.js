@@ -59,6 +59,9 @@
   var autoCollapseTimer = null;
   var morphTimer = null;
   var singleClickTimer = null;
+  var modeRequestSeq = 0;
+  var openRevealTimer = null;
+  var closeModeTimer = null;
   var lastNativeFocusRequest = 0;
   var dragState = null;
   var isDragging = false;
@@ -197,15 +200,49 @@
     }, AUTO_COLLAPSE_MS);
   }
 
-  function setModeUI(nextMode) {
+  function clearOpenTransition() {
+    if (openRevealTimer) {
+      window.clearTimeout(openRevealTimer);
+      openRevealTimer = null;
+    }
+    pill.classList.remove("is-opening");
+  }
+
+  function scheduleOpenReveal(reqSeq) {
+    if (openRevealTimer) window.clearTimeout(openRevealTimer);
+    openRevealTimer = window.setTimeout(function () {
+      openRevealTimer = null;
+      if (reqSeq !== modeRequestSeq || mode !== "bar") return;
+      pill.classList.remove("is-opening");
+    }, 50);
+  }
+
+  function setModeUI(nextMode, options) {
+    var opts = options || {};
     var resolved = nextMode === "bar" ? "bar" : "orb";
+    var opening = resolved === "bar" && !!opts.opening;
     var changed = resolved !== mode;
     mode = resolved;
     closeContextMenu();
+    if (opening) {
+      if (morphTimer) {
+        window.clearTimeout(morphTimer);
+        morphTimer = null;
+      }
+      pill.classList.remove("is-closing");
+      pill.classList.remove("is-morphing");
+      pill.classList.add("is-opening");
+    } else if (resolved === "orb") {
+      clearOpenTransition();
+      pill.classList.remove("is-closing");
+    } else {
+      clearOpenTransition();
+      pill.classList.remove("is-closing");
+    }
     document.documentElement.setAttribute("data-mode", mode);
     document.body.setAttribute("data-mode", mode);
     pill.setAttribute("data-mode", mode);
-    if (changed) {
+    if (changed && !opening) {
       pill.classList.remove("is-morphing");
       void pill.offsetWidth;
       pill.classList.add("is-morphing");
@@ -227,7 +264,11 @@
     var skipApi = !!opts.skipApi;
     var wasOrb = mode !== "bar";
     clearAutoCollapseTimer();
-    setModeUI("bar");
+    if (closeModeTimer) {
+      window.clearTimeout(closeModeTimer);
+      closeModeTimer = null;
+    }
+    var reqSeq = ++modeRequestSeq;
 
     function afterExpanded() {
       if (startMic) {
@@ -240,30 +281,68 @@
     }
 
     if (skipApi) {
+      if (wasOrb) {
+        setModeUI("bar", { opening: true });
+        scheduleOpenReveal(reqSeq);
+      } else {
+        setModeUI("bar");
+      }
       if (wasOrb || focusInput || startMic) afterExpanded();
       return;
     }
 
+    if (wasOrb) {
+      setModeUI("bar", { opening: true });
+    }
+    var reducedMotion = !!(window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches);
     api("/api/pill/mode", {
-      body: JSON.stringify({ mode: "bar", focus: focusInput && !startMic, animate: true })
+      body: JSON.stringify({
+        mode: "bar",
+        focus: focusInput && !startMic,
+        animate: !reducedMotion
+      })
     }).then(function () {
+      if (reqSeq !== modeRequestSeq) return;
+      if (mode !== "bar") setModeUI("bar");
       afterExpanded();
     }).catch(function () {
+      if (reqSeq !== modeRequestSeq) return;
+      if (mode !== "bar") setModeUI("bar");
       afterExpanded();
     });
+    if (wasOrb) scheduleOpenReveal(reqSeq);
   }
 
   function collapseToOrb(options) {
     var opts = options || {};
     var skipApi = !!opts.skipApi;
+    var reqSeq = ++modeRequestSeq;
     clearAutoCollapseTimer();
     closeContextMenu();
     if (document.activeElement === commandInput) commandInput.blur();
-    setModeUI("orb");
-    if (skipApi) return;
-    api("/api/pill/mode", {
-      body: JSON.stringify({ mode: "orb", animate: true })
-    }).catch(function () {});
+    clearOpenTransition();
+    pill.classList.add("is-closing");
+    if (closeModeTimer) window.clearTimeout(closeModeTimer);
+    if (skipApi) {
+      setModeUI("orb");
+      return;
+    }
+    var reducedMotion = !!(window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    closeModeTimer = window.setTimeout(function () {
+      closeModeTimer = null;
+      if (reqSeq !== modeRequestSeq) return;
+      api("/api/pill/mode", {
+        body: JSON.stringify({ mode: "orb", animate: !reducedMotion })
+      }).then(function () {
+        if (reqSeq !== modeRequestSeq) return;
+        setModeUI("orb");
+      }).catch(function () {
+        if (reqSeq !== modeRequestSeq) return;
+        pill.classList.remove("is-closing");
+      });
+    }, reducedMotion ? 0 : 60);
   }
 
   function applyState(next, ticker, options) {

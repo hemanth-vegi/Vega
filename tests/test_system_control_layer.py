@@ -339,6 +339,86 @@ class TestWindowManagementAndPillTopMost(unittest.TestCase):
         self.assertFalse(receipt["ok"])
         u.ShowWindow.assert_not_called()
 
+    def test_minimize_named_window_gemini_and_tenglish_and_pronoun_followup(self):
+        brain = _make_brain()
+        gemini_win = {"hwnd": 601, "title": "Gemini - Brave", "process_name": "brave.exe", "process_id": 77777}
+        u = self._fake_user32(foreground_hwnd=601, iconic=True)
+        topmost = mock.Mock(return_value=True)
+        prev_cb = vega_system._PILL_TOPMOST_CALLBACK
+        vega_system.set_pill_topmost_callback(topmost)
+        try:
+            with mock.patch.object(vega_system, "IS_WINDOWS", True), \
+                 mock.patch.object(vega_system, "_user32", return_value=u), \
+                 mock.patch.object(vega_system, "list_open_windows", return_value=[gemini_win]), \
+                 mock.patch.object(vega_context, "_window_details", return_value=gemini_win):
+                for phrase in ("Minimize Gemini", "gemini minimize chey", "You to minimize it"):
+                    out = brain.handle(phrase, source="laptop")
+                    self.assertTrue(out.get("executed"), phrase)
+                    self.assertIn("Minimized", out["text"], phrase)
+                    self.assertIn("Gemini", out["text"], phrase)
+                    self.assertEqual(u.ShowWindow.call_args.args[1], 6)
+            self.assertEqual(topmost.call_count, 3)
+        finally:
+            vega_system.set_pill_topmost_callback(prev_cb)
+
+    def test_maximize_restore_and_minimize_all_windows(self):
+        brain = _make_brain()
+        brave_win = {"hwnd": 701, "title": "Docs - Brave", "process_name": "brave.exe", "process_id": 7010}
+        code_win = {"hwnd": 702, "title": "main.py - Visual Studio Code", "process_name": "Code.exe", "process_id": 7020}
+
+        # Maximize Brave
+        u_max = self._fake_user32(foreground_hwnd=701, iconic=False, zoomed=True)
+        with mock.patch.object(vega_system, "IS_WINDOWS", True), \
+             mock.patch.object(vega_system, "_user32", return_value=u_max), \
+             mock.patch.object(vega_system, "list_open_windows", return_value=[brave_win, code_win]), \
+             mock.patch.object(vega_context, "_window_details", return_value=brave_win):
+            out_max = brain.handle("maximize brave", source="laptop")
+        self.assertTrue(out_max.get("executed"))
+        self.assertIn("Maximized", out_max["text"])
+        self.assertEqual(u_max.ShowWindow.call_args.args[1], 3)
+
+        # Restore VS Code
+        u_res = self._fake_user32(foreground_hwnd=702, iconic=False, zoomed=False)
+        with mock.patch.object(vega_system, "IS_WINDOWS", True), \
+             mock.patch.object(vega_system, "_user32", return_value=u_res), \
+             mock.patch.object(vega_system, "list_open_windows", return_value=[brave_win, code_win]), \
+             mock.patch.object(vega_context, "_window_details", return_value=code_win):
+            out_res = brain.handle("restore vs code", source="laptop")
+        self.assertTrue(out_res.get("executed"))
+        self.assertIn("Restored", out_res["text"])
+        self.assertEqual(u_res.ShowWindow.call_args.args[1], 9)
+
+        # Minimize all
+        iconic_state = {701: False, 702: False}
+        u_all = self._fake_user32(foreground_hwnd=701)
+        u_all.IsIconic.side_effect = lambda h: iconic_state.get(h.value, False)
+        def fake_show(h, cmd):
+            if cmd == 6:
+                iconic_state[h.value] = True
+            return True
+        u_all.ShowWindow.side_effect = fake_show
+        details_map = {701: brave_win, 702: code_win}
+        with mock.patch.object(vega_system, "IS_WINDOWS", True), \
+             mock.patch.object(vega_system, "_user32", return_value=u_all), \
+             mock.patch.object(vega_system, "list_open_windows", return_value=[brave_win, code_win]), \
+             mock.patch.object(vega_context, "_window_details", side_effect=lambda _u, hwnd: details_map.get(hwnd)):
+            out_all = brain.handle("minimize all", source="laptop")
+        self.assertTrue(out_all.get("executed"))
+        self.assertIn("Minimized 2 windows", out_all["text"])
+
+    def test_pronoun_minimize_asks_clarification_when_no_target_window(self):
+        brain = _make_brain()
+        with mock.patch.object(vega_system, "IS_WINDOWS", True), \
+             mock.patch.object(vega_context, "get_fresh_active_window", return_value=None):
+            out = brain.handle("You to minimize it", source="laptop")
+        self.assertFalse(out.get("executed"))
+        self.assertIn("Which window should I minimize?", out["text"])
+
+    def test_non_window_minimize_phrases_do_not_hijack_chat(self):
+        for phrase in ("minimize latency", "maximize profit for my startup", "restore database backup"):
+            self.assertFalse(vega_system.is_system_phrase(phrase), phrase)
+            self.assertFalse(vega_control.is_system_command(phrase), phrase)
+
 
 class TestSafeFileSearchAndOpen(unittest.TestCase):
     def test_file_search_denylist_depth_limit_and_tenglish(self):

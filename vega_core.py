@@ -1037,6 +1037,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         self.active_doc = None   # (name, text)
         self.pending_reminder = None
         self.pending_learn_skill = None
+        self._last_window_target = None
         self.stop_flag = threading.Event()
         self.available_tools = {
             name: getattr(self, name)
@@ -1657,7 +1658,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                 vocab.add(c["name"])
             vocab.update(self.my_words().values())
             # Add common command words
-            vocab.update({"open", "close", "play", "call", "search", "remind", "reminder",
+            vocab.update({"open", "close", "minimize", "maximize", "restore", "unminimize", "focus",
+                          "play", "call", "search", "remind", "reminder",
                           "weather", "news", "volume", "brightness", "screenshot", "mute",
                           "unmute", "pause", "battery", "lock", "shut", "restart", "sleep",
                           "whatsapp", "youtube", "instagram", "spotify", "netflix", "brave",
@@ -1798,7 +1800,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         words = ["Hey Vega", "open Vega IDE", "open Antigravity", "open Brave", "Google Chrome", "WhatsApp", "Instagram", "YouTube", "Spotify",
                  "Coursera", "PowerShell", "Terminal", "VS Code", "Gmail", "Gemini", "VirtualBox", "Rocky Linux", "OpenShift", "Kubernetes",
                  "Docker", "AWS", "Python", "Groq", "OpenRouter", "Linux", "Lab Log", "open Lab Log", "today's Lab Log", "close all tabs",
-                 "close them all", "remind me", "close", "restart", "shutdown", "mute", "unmute",
+                 "close them all", "remind me", "close", "minimize", "maximize", "restore", "minimize all",
+                 "restart", "shutdown", "mute", "unmute",
                  "volume", "brightness", "screenshot", "weather", "notes", "study plan", "interview", "explain", "code", "to-do list",
                  "open chey", "open chesi", "play chey", "oka Telugu song", "em song idhi", "pampandi",
                  "ela unnav", "em chestunnav", "volume penchu", "volume tagginchu", "song pause chey", "screen lo em undi", "oka help kavali", "cheppu"]
@@ -1808,7 +1811,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         words += list(self.my_words())[:20]
         return ", ".join(dict.fromkeys(words)) + "."
 
-    ACTION_WORDS = re.compile(r"\b(cheyyi|cheyu|cheppu|pettu|chupinchu|teruvu|open|launch|start|run|play|call|ring|message|text|remind|reminder|alarm|wake|set|add|put|"
+    ACTION_WORDS = re.compile(r"\b(cheyyi|cheyu|cheppu|pettu|chupinchu|teruvu|open|launch|start|run|minimi[sz]e|maximi[sz]e|restore|unminimi[sz]e|focus|play|call|ring|message|text|remind|reminder|alarm|wake|set|add|put|"
                               r"mark|tick|search|google|look up|show|check|turn|lock|stop|shut|close|weather|news|music|song|"
                               r"video|whatsapp|youtube|instagram|app|task|progress|todo|to-?do|diary|internships?|volume|sound|mute|"
                               r"bright|brightness|wifi|wi-fi|bluetooth|screenshot|shut ?down|restart|sleep|file|folder|find|"
@@ -4903,6 +4906,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             if not IS_WINDOWS:
                 return reply("Opening apps only works on Windows.")
             if launch_resolved_app(resolved):
+                self._remember_window_target(resolved["name"])
                 return reply(f"Opening {resolved['name']}.")
         if clean_name in ("vega ide", "vegaide"):
             return reply("I couldn't find Vega IDE on this laptop.", unknown=False)
@@ -4911,6 +4915,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         b_key = self.browser_key(clean_name) or self.browser_key(raw_name)
         if b_key and self.open_in_browser(b_key):
             nice = "Brave" if b_key == "brave" else b_key.title()
+            self._remember_window_target(nice)
             return reply(f"Opening {nice}.")
 
         # 3. Configured apps and sites
@@ -4922,12 +4927,14 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                 target = close[0]
         if target in sites:
             webbrowser.open(sites[target])
+            self._remember_window_target(target)
             return reply(f"Opening {target}.")
         if target in apps:
             if not IS_WINDOWS:
                 return reply("Opening apps only works on Windows.")
             app_target = apps[target]
             if self.launch_app_target(target, app_target):
+                self._remember_window_target(target)
                 return reply(f"Opening {target}.")
 
         # 4. Direct web domain
