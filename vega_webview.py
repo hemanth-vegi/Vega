@@ -267,6 +267,7 @@ _LOCK_ALLOWED_API = {
     "/api/voice/sleep", "/api/voice/sleep/",
     "/api/pill/show", "/api/pill/hide", "/api/pill/toggle", "/api/pill/state", "/api/pill/quick",
     "/api/pill/diagnostic", "/api/pill/focus", "/api/pill/drag", "/api/pill/reset_pos",
+    "/api/pill/mode",
     "/api/window/show_main",
     "/api/career/github/sync", "/api/career/github/sync/",
     "/api/career/github/repos", "/api/career/github/repos/",
@@ -765,6 +766,12 @@ def on_wake(audio=None):
     status("Yes? I'm listening…", "listening")
     broadcast_event("wake_word_detected", {})
     broadcast_event("wake", {})
+    if pill_state.get("visible") and pill_state.get("mode", "orb") != "bar" and pill_supported():
+        threading.Thread(
+            target=lambda: pill_set_mode("bar", focus=False, animate=True, broadcast=True),
+            daemon=True,
+            name="PillWakeExpand",
+        ).start()
 
     def timeout():
         if not S["busy"]:
@@ -1265,8 +1272,12 @@ def hotkey_screen_ask():
 def hotkey_pill_focus():
     """Ctrl + Alt + K: show and focus the floating pill so #pill-input is ready for typing."""
     if pill_supported():
-        if not pill_state.get("visible"):
+        was_visible = bool(pill_state.get("visible"))
+        if not was_visible:
+            pill_state["mode"] = "bar"
             pill_show()
+        elif pill_state.get("mode", "orb") != "bar":
+            pill_set_mode("bar", focus=False, animate=True, broadcast=False)
         window = pill_state.get("window")
         if window is not None:
             try:
@@ -1489,9 +1500,23 @@ def index():
 
 
 # ---------------------------------------------------------------- the floating pill
-PILL_DEFAULT_W = 460
-PILL_DEFAULT_H = 64
-PILL_CORNER_RADIUS = 20        # logical px, matches CSS border-radius: 20px
+PILL_ORB_W = 116
+PILL_ORB_H = 116
+PILL_BAR_W = 540
+PILL_BAR_H = 96
+PILL_MIN_W = min(PILL_ORB_W, PILL_BAR_W)
+PILL_MIN_H = min(PILL_ORB_H, PILL_BAR_H)
+PILL_DEFAULT_W = PILL_ORB_W
+PILL_DEFAULT_H = PILL_ORB_H
+PILL_ORB_CORNER_RADIUS = PILL_ORB_H // 2   # 58 logical px -> full circle for 116x116 orb mode
+PILL_BAR_CORNER_RADIUS = PILL_BAR_H // 2   # 48 logical px -> full oval capsule (9999px in CSS)
+PILL_CORNER_RADIUS = PILL_BAR_CORNER_RADIUS
+DWMWA_NCRENDERING_POLICY = 2
+DWMNCRP_DISABLED = 1
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWCP_DONOTROUND = 1
+DWMWA_BORDER_COLOR = 34
+DWMWA_COLOR_NONE = 0xFFFFFFFE
 PILL_TASKBAR_GAP = 8           # kept free between the pill and the taskbar
 PILL_FALLBACK_TASKBAR_H = 48   # assumed taskbar height when the real one cannot be read
 PILL_FALLBACK_SCREEN = (1920, 1080)
@@ -1499,9 +1524,13 @@ PILL_URL = f"http://{BIND_HOST}:{PORT}/pill"
 VEGA_ICON_PATH = os.path.join(WEB_DIR, "vega_infinity.ico")
 VEGA_ICON_PNG_PATH = os.path.join(WEB_DIR, "vega_infinity.png")
 
-pill_state = {"window": None, "gui_thread": None, "gui_ready": threading.Event(),
-              "visible": False, "error": "", "position": None, "native_icon": None,
-              "clip_hooked_native": None}
+pill_state = {
+    "window": None, "gui_thread": None, "gui_ready": threading.Event(),
+    "visible": False, "error": "", "position": None, "mode": "orb",
+    "orb_anchor": None, "mode_seq": 0,
+    "native_icon": None, "clip_hooked_native": None,
+}
+_pill_resize_lock = threading.Lock()
 
 
 def pill_supported():
@@ -1628,9 +1657,38 @@ def clamp_pill_position(x, y, width=PILL_DEFAULT_W, height=PILL_DEFAULT_H,
     return x, y
 
 
-def pill_current_geometry():
-    """Return the remembered drag location, clamped for the current desktop size."""
-    x, y, width, height = pill_geometry()
+def pill_mode_dimensions(mode=None):
+    """Return logical (width, height) for the requested pill mode ('orb' or 'bar')."""
+    resolved = mode if mode in ("orb", "bar") else pill_state.get("mode", "orb")
+    if resolved == "orb":
+        return PILL_ORB_W, PILL_ORB_H
+    return PILL_BAR_W, PILL_BAR_H
+
+
+def pill_anchored_geometry(current_pos, from_mode, to_mode, screen_w=None, screen_h=None,
+                           work_area=None, orb_anchor=None):
+    """Compute clamped (x, y, w, h) when morphing between orb and bar modes."""
+    from_w, from_h = pill_mode_dimensions(from_mode)
+    to_w, to_h = pill_mode_dimensions(to_mode)
+    if current_pos is None:
+        return pill_geometry(width=to_w, height=to_h, screen_w=screen_w,
+                             screen_h=screen_h, work_area=work_area)
+    if from_mode == "bar" and to_mode == "orb" and orb_anchor is not None:
+        raw_x, raw_y = int(orb_anchor[0]), int(orb_anchor[1])
+    else:
+        raw_x = round(int(current_pos[0]) + (from_w - to_w) / 2)
+        raw_y = round(int(current_pos[1]) + (from_h - to_h) / 2)
+    clamped_x, clamped_y = clamp_pill_position(
+        raw_x, raw_y, width=to_w, height=to_h,
+        screen_w=screen_w, screen_h=screen_h, work_area=work_area,
+    )
+    return clamped_x, clamped_y, to_w, to_h
+
+
+def pill_current_geometry(mode=None):
+    """Return the remembered drag location, clamped for the current desktop size and mode."""
+    w, h = pill_mode_dimensions(mode)
+    x, y, width, height = pill_geometry(width=w, height=h)
     position = pill_state.get("position")
     if position is None:
         return x, y, width, height
@@ -1660,6 +1718,20 @@ def _pill_gui_loop():
 
 def _pill_gui_ready():
     """Runs inside pywebview once its GUI is initialized: release anyone waiting to touch the window."""
+    if IS_WINDOWS and not IS_HEADLESS and os.environ.get("VEGA_CI_MODE") != "1":
+        window = pill_state.get("window")
+        native = getattr(window, "native", None) if window is not None else None
+        if native is not None:
+            try:
+                _invoke_pill_ui(
+                    window,
+                    lambda: (
+                        _pill_attach_clip_hooks(native),
+                        _pill_apply_rounded_region(native, mode=pill_state.get("mode", "orb")),
+                    ),
+                )
+            except Exception:
+                pass
     pill_state["gui_ready"].set()
 
 
@@ -1853,34 +1925,61 @@ def _pill_set_window_icon(native, hwnd=None):
         user32.SendMessageW(handle, WM_SETICON, icon_size, icon_handle)
 
 
-def _pill_apply_rounded_region(native, width=None, height=None):
-    """Apply Windows 11 rounded corners and an exact GDI rounded-rect window region."""
+def _pill_strip_native_border(native, user32=None):
+    """Strip WinForms frame border and disable Windows 11 DWM rounded-square border/chrome."""
     if not IS_WINDOWS or IS_HEADLESS or os.environ.get("VEGA_CI_MODE") == "1" or native is None:
         return False
     import ctypes
     from ctypes import wintypes
 
-    user32 = _pill_user32()
+    # Strip native WinForms border first (before reading HWND in case it recreates the handle).
+    try:
+        from System.Windows.Forms import FormBorderStyle
+        none_style = getattr(FormBorderStyle, "None")
+        if getattr(native, "FormBorderStyle", None) != none_style:
+            native.FormBorderStyle = none_style
+    except Exception:
+        pass
+
+    user32 = user32 or _pill_user32()
     handle = wintypes.HWND(_pill_valid_handle(native, user32))
 
-    # Windows 11 DWM rounded corner preference (best-effort; degrades cleanly on Win10).
+    applied = False
     try:
         dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
         dwmapi.DwmSetWindowAttribute.argtypes = (
             wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
         )
         dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
-        DWMWA_WINDOW_CORNER_PREFERENCE = 33
-        DWMWCP_ROUND = 2
-        preference = ctypes.c_int(DWMWCP_ROUND)
-        dwmapi.DwmSetWindowAttribute(
-            handle, DWMWA_WINDOW_CORNER_PREFERENCE,
-            ctypes.byref(preference), ctypes.sizeof(preference),
-        )
+        for attr, value in (
+            (DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.c_int(DWMWCP_DONOTROUND)),
+            (DWMWA_BORDER_COLOR, wintypes.DWORD(DWMWA_COLOR_NONE)),
+            (DWMWA_NCRENDERING_POLICY, ctypes.c_int(DWMNCRP_DISABLED)),
+        ):
+            try:
+                dwmapi.DwmSetWindowAttribute(
+                    handle, attr, ctypes.byref(value), ctypes.sizeof(value),
+                )
+                applied = True
+            except Exception:
+                pass
     except Exception:
         pass
+    return applied
 
-    # Determine DPI scale safely so ellipse diameter matches CSS border-radius: 20px.
+
+def _pill_apply_rounded_region(native, width=None, height=None, mode=None, corner_radius=None):
+    """Disable Windows 11 DWM square border and clip to a DPI-safe circle (orb) or oval capsule (bar)."""
+    if not IS_WINDOWS or IS_HEADLESS or os.environ.get("VEGA_CI_MODE") == "1" or native is None:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = _pill_user32()
+    _pill_strip_native_border(native, user32=user32)
+    handle = wintypes.HWND(_pill_valid_handle(native, user32))
+
+    # Determine DPI scale safely (for fallback dimensions and square-orb detection only).
     scale = 1.0
     try:
         user32.GetDpiForWindow.argtypes = (wintypes.HWND,)
@@ -1897,28 +1996,33 @@ def _pill_apply_rounded_region(native, width=None, height=None):
         except (TypeError, ValueError):
             scale = 1.0
 
-    # Determine physical window dimensions.
-    w, h = 0, 0
+    # Determine physical window dimensions directly from GetWindowRect (DPI-safe on 125%/150% scaling).
+    phys_w, phys_h = 0, 0
     try:
         rect = wintypes.RECT()
         user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
         user32.GetWindowRect.restype = wintypes.BOOL
         if user32.GetWindowRect(handle, ctypes.byref(rect)) and rect.right > rect.left and rect.bottom > rect.top:
-            w = int(rect.right - rect.left)
-            h = int(rect.bottom - rect.top)
+            phys_w = int(rect.right - rect.left)
+            phys_h = int(rect.bottom - rect.top)
     except Exception:
         pass
-    if w <= 0 or h <= 0:
-        w = max(1, round((width or PILL_DEFAULT_W) * scale))
-        h = max(1, round((height or PILL_DEFAULT_H) * scale))
+    if phys_w <= 0 or phys_h <= 0:
+        fallback_w, fallback_h = pill_mode_dimensions(mode)
+        phys_w = max(1, round((width or fallback_w) * scale))
+        phys_h = max(1, round((height or fallback_h) * scale))
 
-    r = max(2, min(round(PILL_CORNER_RADIUS * 2 * scale), w, h))
+    is_orb = (
+        mode == "orb"
+        or (
+            mode is None
+            and corner_radius is None
+            and abs(phys_w - phys_h) <= 2
+            and phys_w <= round((PILL_ORB_W + 4) * scale)
+        )
+    )
 
     gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-    gdi32.CreateRoundRectRgn.argtypes = (
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    )
-    gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
     gdi32.DeleteObject.argtypes = (wintypes.HGDIOBJ,)
     gdi32.DeleteObject.restype = wintypes.BOOL
 
@@ -1926,7 +2030,22 @@ def _pill_apply_rounded_region(native, width=None, height=None):
     user32.SetWindowRgn.restype = ctypes.c_int
 
     handle = wintypes.HWND(_pill_valid_handle(native, user32))
-    hrgn = gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r)
+    if is_orb:
+        gdi32.CreateEllipticRgn.argtypes = (
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        )
+        gdi32.CreateEllipticRgn.restype = wintypes.HRGN
+        hrgn = gdi32.CreateEllipticRgn(0, 0, phys_w + 1, phys_h + 1)
+    else:
+        gdi32.CreateRoundRectRgn.argtypes = (
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        )
+        gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
+        if corner_radius is not None:
+            ellipse = max(2, min(round(float(corner_radius) * 2 * scale), phys_w, phys_h))
+        else:
+            ellipse = min(phys_w, phys_h)
+        hrgn = gdi32.CreateRoundRectRgn(0, 0, phys_w + 1, phys_h + 1, ellipse, ellipse)
     if not hrgn:
         return False
     applied = user32.SetWindowRgn(handle, hrgn, True)
@@ -1945,7 +2064,7 @@ def _pill_attach_clip_hooks(native):
 
     def _on_resize(*_args):
         try:
-            _pill_apply_rounded_region(native)
+            _pill_apply_rounded_region(native, mode=pill_state.get("mode", "orb"))
         except Exception:
             pass
 
@@ -1972,7 +2091,8 @@ def _invoke_pill_ui(window, callback):
         callback()
 
 
-def _pill_set_window_pos(hwnd, x, y, width, height, scale, show=True, native=None):
+def _pill_set_window_pos(hwnd, x, y, width, height, scale, show=True, native=None,
+                         frame_changed=False):
     import ctypes
     from ctypes import wintypes
 
@@ -1984,8 +2104,13 @@ def _pill_set_window_pos(hwnd, x, y, width, height, scale, show=True, native=Non
     user32.SetWindowPos.restype = wintypes.BOOL
     HWND_TOPMOST = wintypes.HWND(-1)
     SWP_NOACTIVATE = 0x0010
+    SWP_FRAMECHANGED = 0x0020
     SWP_SHOWWINDOW = 0x0040
-    flags = SWP_NOACTIVATE | (SWP_SHOWWINDOW if show else 0)
+    flags = (
+        SWP_NOACTIVATE
+        | (SWP_SHOWWINDOW if show else 0)
+        | (SWP_FRAMECHANGED if frame_changed else 0)
+    )
     handle = wintypes.HWND(_pill_valid_handle(native, user32) if native is not None else hwnd)
     if native is None and not user32.IsWindow(handle):
         raise RuntimeError("The pill's native Windows handle is no longer valid.")
@@ -2045,11 +2170,114 @@ def _pill_drag_native(window):
         )  # WM_NCLBUTTONDOWN / HTCAPTION
 
     _invoke_pill_ui(window, begin_drag)
-    _, _, width, height = pill_geometry()
+    target_w, target_h = pill_mode_dimensions(pill_state.get("mode", "orb"))
+    _, _, width, height = pill_geometry(width=target_w, height=target_h)
     hwnd = _pill_valid_handle(native, user32)
     position = _pill_window_position(hwnd, width, height, native=native)
     pill_state["position"] = position
+    if pill_state.get("mode", "orb") == "orb":
+        pill_state["orb_anchor"] = position
+    else:
+        pill_state["orb_anchor"] = None
     return position
+
+
+def _pill_resize_native(window, target_geometry, mode="bar", animate=True, seq=None):
+    """Smoothly resize and reposition the native pill window between orb and bar modes."""
+    x, y, width, height = target_geometry
+    native = getattr(window, "native", None)
+    if not IS_WINDOWS or native is None:
+        def apply_generic():
+            if callable(getattr(window, "resize", None)):
+                window.resize(width, height)
+            window.move(x, y)
+        _invoke_pill_ui(window, apply_generic)
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    hwnd = _pill_window_handle(window)
+    if hwnd is None:
+        raise RuntimeError("The pill's native Windows handle is unavailable.")
+    state = {"scale": 1.0, "sx": x, "sy": y, "sw": width, "sh": height}
+
+    def prepare_on_ui_thread():
+        raw_scale = getattr(native, "_scale", 0) or primary_dpi_scale()
+        try:
+            scale_val = max(1.0, float(raw_scale))
+        except (TypeError, ValueError):
+            scale_val = max(1.0, float(primary_dpi_scale()))
+        state["scale"] = scale_val
+        try:
+            from System.Drawing import Size
+            native.MinimumSize = Size(round(PILL_MIN_W * scale_val), round(PILL_MIN_H * scale_val))
+        except Exception:
+            pass
+        try:
+            user32 = _pill_user32()
+            rect = wintypes.RECT()
+            user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+            user32.GetWindowRect.restype = wintypes.BOOL
+            handle = wintypes.HWND(_pill_valid_handle(native, user32))
+            if user32.GetWindowRect(handle, ctypes.byref(rect)) and rect.right > rect.left and rect.bottom > rect.top:
+                state["sx"] = round(rect.left / scale_val)
+                state["sy"] = round(rect.top / scale_val)
+                state["sw"] = round((rect.right - rect.left) / scale_val)
+                state["sh"] = round((rect.bottom - rect.top) / scale_val)
+        except Exception:
+            pass
+
+    _invoke_pill_ui(window, prepare_on_ui_thread)
+    scale = state["scale"]
+    sx, sy, sw, sh = state["sx"], state["sy"], state["sw"], state["sh"]
+
+    if animate and os.environ.get("VEGA_CI_MODE") != "1" and (sx, sy, sw, sh) != (x, y, width, height):
+        steps = 8
+        for step in range(1, steps):
+            if seq is not None and pill_state.get("mode_seq") != seq:
+                return
+            t = step / steps
+            eased = 1.0 - (1.0 - t) ** 3
+            cx = round(sx + (x - sx) * eased)
+            cy = round(sy + (y - sy) * eased)
+            cw = max(1, round(sw + (width - sw) * eased))
+            ch = max(1, round(sh + (height - sh) * eased))
+
+            def apply_step(cx=cx, cy=cy, cw=cw, ch=ch):
+                _pill_set_window_pos(
+                    hwnd, cx, cy, cw, ch, scale,
+                    show=bool(pill_state.get("visible")), native=native, frame_changed=False,
+                )
+                try:
+                    _pill_apply_rounded_region(native, width=cw, height=ch, mode="bar")
+                except Exception:
+                    pass
+
+            _invoke_pill_ui(window, apply_step)
+            time.sleep(0.014)
+
+    if seq is not None and pill_state.get("mode_seq") != seq:
+        return
+
+    def apply_final():
+        _pill_set_window_pos(
+            hwnd, x, y, width, height, scale,
+            show=bool(pill_state.get("visible")), native=native, frame_changed=True,
+        )
+        try:
+            _pill_apply_rounded_region(native, width=width, height=height, mode=mode)
+        except Exception:
+            pass
+        for method_name, args in (("PerformLayout", ()), ("Invalidate", (True,)), ("Update", ())):
+            try:
+                method = getattr(native, method_name, None)
+                if callable(method):
+                    method(*args)
+            except Exception:
+                pass
+
+    _invoke_pill_ui(window, apply_final)
 
 
 def _pill_move_native(window, geometry, animate=False):
@@ -2083,7 +2311,9 @@ def _pill_move_native(window, geometry, animate=False):
             try:
                 _invoke_pill_ui(
                     window,
-                    lambda: _pill_apply_rounded_region(native, width=width, height=height),
+                    lambda: _pill_apply_rounded_region(
+                        native, width=width, height=height, mode=pill_state.get("mode", "orb"),
+                    ),
                 )
             except Exception:
                 pass
@@ -2091,8 +2321,9 @@ def _pill_move_native(window, geometry, animate=False):
         _invoke_pill_ui(window, lambda: window.move(x, y))
 
 
-def _pill_show_native(window, geometry):
+def _pill_show_native(window, geometry, mode=None):
     x, y, width, height = geometry
+    resolved_mode = mode if mode in ("orb", "bar") else pill_state.get("mode", "orb")
     shown_handle = []
 
     def show_on_ui_thread():
@@ -2106,17 +2337,28 @@ def _pill_show_native(window, geometry):
         _pill_set_window_icon(native)
         window.on_top = True
         native.TopMost = True
+        try:
+            pre_hwnd = _pill_native_handle(native)
+            if IS_WINDOWS and pre_hwnd is not None:
+                _pill_set_window_pos(
+                    pre_hwnd, x, y, width, height, float(native._scale),
+                    show=False, native=native, frame_changed=True,
+                )
+                _pill_apply_rounded_region(native, width=width, height=height, mode=resolved_mode)
+        except Exception:
+            pass
         native.Show()
         hwnd = _pill_native_handle(native)
         if IS_WINDOWS and hwnd is None:
             raise RuntimeError("The pill's native Windows handle is unavailable.")
         _pill_set_window_pos(
-            hwnd, x, y, width, height, float(native._scale), native=native,
+            hwnd, x, y, width, height, float(native._scale),
+            show=True, native=native, frame_changed=True,
         )
         _pill_assert_topmost(native)
         try:
             _pill_attach_clip_hooks(native)
-            _pill_apply_rounded_region(native, width=width, height=height)
+            _pill_apply_rounded_region(native, width=width, height=height, mode=resolved_mode)
         except Exception as exc:
             log_error(f"pill rounded clip: {type(exc).__name__}: {exc}")
         shown_handle.append(_pill_native_handle(native))
@@ -2281,7 +2523,8 @@ def _pill_wait_until_visible(hwnd, timeout=0.5, native=None):
 
 
 def _log_pill_diagnostics(operation):
-    geometry = pill_geometry()
+    w, h = pill_mode_dimensions()
+    geometry = pill_geometry(width=w, height=h)
     window = pill_state.get("window")
     native = getattr(window, "native", None) if window is not None else None
     hwnd = _pill_window_handle(window)
@@ -2331,34 +2574,48 @@ def create_pill_window():
         return True
     try:
         import webview
-        x, y, width, height = pill_geometry()
+        pill_state["mode"] = "orb"
+        x, y, width, height = pill_geometry(width=PILL_ORB_W, height=PILL_ORB_H)
         webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
         window = webview.create_window(
             "Vega Pill", PILL_URL, width=width, height=height, x=x, y=y,
-            hidden=True, resizable=False, frameless=True, easy_drag=False, on_top=True,
-            background_color="#111216", focus=True,
+            min_size=(PILL_MIN_W, PILL_MIN_H),
+            hidden=True, resizable=False, frameless=True, easy_drag=False,
+            shadow=False, on_top=True,
+            background_color="#0f0b0d", focus=True,
         )
         if window is None:
             raise RuntimeError("pywebview did not create the pill window.")
         pill_state["window"] = window
+
+        def _apply_native_shape(w=None, h=None):
+            if not IS_WINDOWS or IS_HEADLESS or os.environ.get("VEGA_CI_MODE") == "1":
+                return
+            native = getattr(window, "native", None)
+            if native is None:
+                return
+            try:
+                _invoke_pill_ui(
+                    window,
+                    lambda: _pill_apply_rounded_region(
+                        native, width=w, height=h, mode=pill_state.get("mode", "orb"),
+                    ),
+                )
+            except Exception:
+                pass
+
+        if getattr(window, "native", None) is not None:
+            _apply_native_shape(width, height)
         try:
-            window.events.loaded += lambda *_args: log_debug("pill /pill WebView loaded")
+            def _on_pill_loaded(*_args):
+                log_debug("pill /pill WebView loaded")
+                _apply_native_shape()
+            window.events.loaded += _on_pill_loaded
         except Exception as e:
             log_error(f"pill load-event registration failed: {type(e).__name__}: {e}")
         try:
             def _on_pill_resized(w=None, h=None, *_args):
-                if not IS_WINDOWS or IS_HEADLESS or os.environ.get("VEGA_CI_MODE") == "1":
-                    return
-                native = getattr(window, "native", None)
-                if native is None:
-                    return
-                try:
-                    _invoke_pill_ui(
-                        window,
-                        lambda: _pill_apply_rounded_region(native, width=w, height=h),
-                    )
-                except Exception:
-                    pass
+                _apply_native_shape(w, h)
             window.events.resized += _on_pill_resized
         except Exception as e:
             log_error(f"pill resize-event registration failed: {type(e).__name__}: {e}")
@@ -2369,6 +2626,54 @@ def create_pill_window():
         pill_state["visible"] = False
         log_error(f"pill create: {type(e).__name__}: {e}")
         return False
+
+
+def pill_set_mode(mode, focus=False, animate=True, broadcast=True):
+    """Switch the floating pill between compact 'orb' mode (116x116) and expanded 'bar' mode (540x96)."""
+    if mode not in ("orb", "bar"):
+        raise ValueError(f"Invalid pill mode: {mode!r}")
+    window = pill_state.get("window")
+    with _pill_resize_lock:
+        prev_mode = pill_state.get("mode", "orb")
+        pill_state["mode_seq"] = int(pill_state.get("mode_seq", 0)) + 1
+        seq = pill_state["mode_seq"]
+        current_pos = pill_state.get("position")
+        if window is not None and pill_state.get("visible") and IS_WINDOWS:
+            native = getattr(window, "native", None)
+            if native is not None:
+                try:
+                    prev_w, prev_h = pill_mode_dimensions(prev_mode)
+                    hwnd = _pill_native_handle(native)
+                    if hwnd is not None:
+                        current_pos = _pill_window_position(hwnd, prev_w, prev_h, native=native)
+                except Exception:
+                    pass
+        if prev_mode == "orb" and mode == "bar" and current_pos is not None:
+            pill_state["orb_anchor"] = current_pos
+        target_geometry = pill_anchored_geometry(
+            current_pos, prev_mode, mode, orb_anchor=pill_state.get("orb_anchor"),
+        )
+        pill_state["mode"] = mode
+        if current_pos is not None:
+            pill_state["position"] = (target_geometry[0], target_geometry[1])
+        if mode == "orb" and pill_state.get("orb_anchor") is not None:
+            pill_state["orb_anchor"] = (target_geometry[0], target_geometry[1])
+
+    if window is not None and pill_state.get("visible") and pill_supported():
+        try:
+            if not pill_state["gui_ready"].wait(3):
+                raise RuntimeError("pywebview GUI did not become ready.")
+            _pill_resize_native(window, target_geometry, mode=mode, animate=animate, seq=seq)
+            if focus and mode == "bar":
+                _pill_focus_native(window)
+            _pill_reassert_topmost(window)
+        except Exception as exc:
+            pill_state["error"] = str(exc)
+            log_error(f"pill set_mode({mode}): {type(exc).__name__}: {exc}")
+
+    if broadcast:
+        broadcast_event("pill_mode", {"mode": mode, "focus_input": bool(focus and mode == "bar")})
+    return target_geometry
 
 
 def pill_show():
@@ -2385,15 +2690,16 @@ def pill_show():
     try:
         if not pill_state["gui_ready"].wait(3):
             raise RuntimeError("pywebview GUI did not become ready.")
-        geometry = pill_current_geometry()
-        hwnd = _pill_show_native(window, geometry)
+        mode = pill_state.get("mode", "orb")
+        geometry = pill_current_geometry(mode=mode)
+        hwnd = _pill_show_native(window, geometry, mode=mode)
         if IS_WINDOWS and not _pill_wait_until_visible(
             hwnd, native=getattr(window, "native", None),
         ):
             raise RuntimeError("The pill window was shown but Windows did not report it visible.")
         pill_state["visible"] = True
         pill_state["error"] = ""
-        broadcast_event("pill_state", {"visible": True})
+        broadcast_event("pill_state", {"visible": True, "mode": mode})
         return True
     except Exception as e:
         pill_state["error"] = str(e)
@@ -2412,11 +2718,12 @@ def pill_hide():
             native = getattr(window, "native", None)
             _invoke_pill_ui(window, native.Hide if native is not None else window.hide)
         pill_state["visible"] = False
+        pill_state["mode"] = "orb"
     except Exception as e:
         pill_state["error"] = str(e)
         log_error(f"pill hide: {type(e).__name__}: {e}")
         return False
-    broadcast_event("pill_state", {"visible": False})
+    broadcast_event("pill_state", {"visible": False, "mode": pill_state.get("mode", "orb")})
     return True
 
 
@@ -2436,7 +2743,8 @@ def pill_bring_to_front():
     try:
         if not pill_state["gui_ready"].wait(3):
             raise RuntimeError("pywebview GUI did not become ready.")
-        hwnd = _pill_show_native(window, pill_current_geometry())
+        mode = pill_state.get("mode", "orb")
+        hwnd = _pill_show_native(window, pill_current_geometry(mode=mode), mode=mode)
         if IS_WINDOWS and not _pill_wait_until_visible(
             hwnd, native=getattr(window, "native", None),
         ):
@@ -2513,16 +2821,21 @@ def pill_page():
 @route("/api/pill/show", method="POST")
 def pill_show_endpoint():
     try:
+        req = body()
+        requested_mode = str(req.get("mode") or "").strip().lower()
+        pill_state["mode"] = "bar" if requested_mode == "bar" else "orb"
         shown = pill_show()
         if shown:
             _pill_reassert_topmost(pill_state.get("window"))
-        if shown and body().get("collapse_main", True):
+        if shown and req.get("collapse_main", True):
             minimize_main_window()
         if not shown:
             error = pill_state.get("error") or "Floating pill is unavailable in this environment."
             return as_json({"ok": False, "error": error, "opened": False, "pill_visible": False,
+                            "mode": pill_state.get("mode", "orb"),
                             "supported": pill_supported(), "ci_mode": os.environ.get("VEGA_CI_MODE") == "1"})
         return as_json({"ok": True, "opened": True, "pill_visible": True,
+                        "mode": pill_state.get("mode", "orb"),
                         "supported": pill_supported(), "ci_mode": os.environ.get("VEGA_CI_MODE") == "1"})
     finally:
         _log_pill_diagnostics("show")
@@ -2559,8 +2872,30 @@ def pill_toggle_endpoint():
 
 @route("/api/pill/state", method="GET")
 def pill_state_endpoint():
+    mode = pill_state.get("mode", "orb")
+    width, height = pill_mode_dimensions(mode)
     return as_json({"ok": True, "pill_visible": bool(pill_state["visible"]), "supported": pill_supported(),
-                    "width": PILL_DEFAULT_W, "height": PILL_DEFAULT_H})
+                    "mode": mode, "width": width, "height": height,
+                    "orb_width": PILL_ORB_W, "orb_height": PILL_ORB_H,
+                    "bar_width": PILL_BAR_W, "bar_height": PILL_BAR_H})
+
+
+@route("/api/pill/mode", method="POST")
+def pill_mode_endpoint():
+    req = body()
+    mode = str(req.get("mode") or "").strip().lower()
+    if mode not in ("orb", "bar"):
+        return as_json({"ok": False, "error": "Invalid pill mode; expected 'orb' or 'bar'."})
+    focus = bool(req.get("focus", False))
+    animate = bool(req.get("animate", True))
+    geometry = pill_set_mode(mode, focus=focus, animate=animate, broadcast=False)
+    return as_json({
+        "ok": True, "mode": mode,
+        "x": geometry[0], "y": geometry[1], "width": geometry[2], "height": geometry[3],
+        "pill_visible": bool(pill_state.get("visible")),
+        "supported": pill_supported(),
+        "ci_mode": os.environ.get("VEGA_CI_MODE") == "1",
+    })
 
 
 @route("/api/pill/focus", method="POST")
@@ -2608,7 +2943,9 @@ def pill_drag_endpoint():
 def pill_reset_pos_endpoint():
     """Clear the remembered drag location and return the pill to its default dock."""
     pill_state["position"] = None
-    geometry = pill_geometry()
+    pill_state["orb_anchor"] = None
+    w, h = pill_mode_dimensions(pill_state.get("mode", "orb"))
+    geometry = pill_geometry(width=w, height=h)
     window = pill_state.get("window")
     if window is None or not pill_supported():
         return as_json({"ok": True, "x": geometry[0], "y": geometry[1],

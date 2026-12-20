@@ -1,4 +1,4 @@
-/* Vega floating pill — live state sync.
+/* Vega floating pill — two-state living companion orb <-> command bar.
    Talks ONLY to Vega's loopback server through the same guarded endpoints the
    main dashboard uses (SSE /api/events, /api/mic/*, /api/voice/stop, /api/stop,
    /api/pill/*, /api/window/show_main). It never starts a wake listener and
@@ -21,6 +21,7 @@
     "/api/pill/show",
     "/api/pill/toggle",
     "/api/pill/state",
+    "/api/pill/mode",
     "/api/pill/quick",
     "/api/pill/diagnostic",
     "/api/pill/focus",
@@ -30,9 +31,13 @@
   ];
 
   var READY_TEXT = "Ready — say “Hey Vega”";
-  var POLL_INTERVAL_MS = 20000;   // fallback poll while the SSE stream is down
-  var TICKER_MAX = 90;            // keep reply snippets concise
-  var DONE_BLOOM_MS = 1050;       // brief warm bloom before settling to idle
+  var POLL_INTERVAL_MS = 20000;      // fallback poll while the SSE stream is down
+  var TICKER_MAX = 90;               // keep reply snippets concise
+  var DONE_BLOOM_MS = 1050;          // brief happy squint / bloom before settling to idle
+  var DRAG_THRESHOLD_PX = 5;         // < 5px movement counts as a click, not a drag
+  var DBLCLICK_WINDOW_MS = 230;      // distinguish single-click expand vs double-click mic
+  var AUTO_COLLAPSE_MS = 10000;      // collapse back to orb after 10s idle when input is empty
+  var DRAG_SUPPRESS_CLICK_MS = 250;  // never falsely expand on mouseup right after a native drag
 
   var pill = document.getElementById("pill");
   var pillWave = document.getElementById("pill-wave");
@@ -40,15 +45,29 @@
   var tickerText = document.getElementById("pill-ticker-text");
   var commandInput = document.getElementById("pill-input");
   var micBtn = document.getElementById("pill-mic-btn");
+  var collapseBtn = document.getElementById("pill-collapse-btn");
   var expandBtn = document.getElementById("pill-expand-btn");
   var hideBtn = document.getElementById("pill-hide-btn");
+  var contextMenu = document.getElementById("pill-context-menu");
 
   var state = "ready";
+  var mode = "orb";
   var micBusy = false;
   var appLocked = false;
   var pollTimer = null;
   var doneTimer = null;
+  var autoCollapseTimer = null;
+  var morphTimer = null;
+  var singleClickTimer = null;
   var lastNativeFocusRequest = 0;
+  var dragState = null;
+  var isDragging = false;
+  var lastDragEndAt = 0;
+  var eyeLookRaf = 0;
+  var pendingEyeCoords = null;
+  var supportsPopover = Boolean(
+    contextMenu && Object.prototype.hasOwnProperty.call(HTMLElement.prototype, "popover")
+  );
 
   function reportPillError(message) {
     fetch("/api/pill/diagnostic", {
@@ -71,10 +90,6 @@
     originalConsoleError.apply(console, arguments);
     reportPillError(Array.prototype.join.call(arguments, " "));
   };
-
-  function el(id) {
-    return document.getElementById(id);
-  }
 
   function api(path, options) {
     if (!/^\/api\//.test(path) || ALLOWED_ENDPOINTS.indexOf(path) === -1) {
@@ -116,6 +131,141 @@
     }
   }
 
+  function clearAutoCollapseTimer() {
+    if (autoCollapseTimer) {
+      window.clearTimeout(autoCollapseTimer);
+      autoCollapseTimer = null;
+    }
+  }
+
+  function isContextMenuOpen() {
+    if (!contextMenu) return false;
+    if (supportsPopover) {
+      try {
+        return contextMenu.matches(":popover-open");
+      } catch (err) {
+        return contextMenu.classList.contains("is-open");
+      }
+    }
+    return contextMenu.classList.contains("is-open");
+  }
+
+  function openContextMenu() {
+    if (!contextMenu) return;
+    clearAutoCollapseTimer();
+    if (supportsPopover && typeof contextMenu.showPopover === "function") {
+      try {
+        if (!isContextMenuOpen()) contextMenu.showPopover();
+      } catch (err) {
+        contextMenu.classList.add("is-open");
+      }
+    } else {
+      contextMenu.classList.add("is-open");
+    }
+    var firstItem = contextMenu.querySelector(".pill-menu-item");
+    if (firstItem && typeof firstItem.focus === "function") {
+      firstItem.focus();
+    }
+  }
+
+  function closeContextMenu() {
+    if (!contextMenu) return;
+    if (supportsPopover && typeof contextMenu.hidePopover === "function") {
+      try {
+        if (isContextMenuOpen()) contextMenu.hidePopover();
+      } catch (err) {
+        contextMenu.classList.remove("is-open");
+      }
+    }
+    contextMenu.classList.remove("is-open");
+  }
+
+  function canAutoCollapse() {
+    return mode === "bar" &&
+      (state === "ready" || state === "locked") &&
+      (commandInput.value || "").trim() === "" &&
+      !isContextMenuOpen() &&
+      !isDragging;
+  }
+
+  function scheduleAutoCollapse() {
+    clearAutoCollapseTimer();
+    if (!canAutoCollapse()) return;
+    autoCollapseTimer = window.setTimeout(function () {
+      autoCollapseTimer = null;
+      if (canAutoCollapse()) collapseToOrb();
+    }, AUTO_COLLAPSE_MS);
+  }
+
+  function setModeUI(nextMode) {
+    var resolved = nextMode === "bar" ? "bar" : "orb";
+    var changed = resolved !== mode;
+    mode = resolved;
+    closeContextMenu();
+    document.documentElement.setAttribute("data-mode", mode);
+    document.body.setAttribute("data-mode", mode);
+    pill.setAttribute("data-mode", mode);
+    if (changed) {
+      pill.classList.remove("is-morphing");
+      void pill.offsetWidth;
+      pill.classList.add("is-morphing");
+      if (morphTimer) window.clearTimeout(morphTimer);
+      morphTimer = window.setTimeout(function () {
+        morphTimer = null;
+        pill.classList.remove("is-morphing");
+      }, 220);
+    }
+    if (mode === "orb") {
+      clearAutoCollapseTimer();
+    }
+  }
+
+  function expandToBar(options) {
+    var opts = options || {};
+    var focusInput = !!opts.focusInput;
+    var startMic = !!opts.startMic;
+    var skipApi = !!opts.skipApi;
+    var wasOrb = mode !== "bar";
+    clearAutoCollapseTimer();
+    setModeUI("bar");
+
+    function afterExpanded() {
+      if (startMic) {
+        startMicCapture();
+      } else if (focusInput) {
+        activatePillInput();
+      } else {
+        scheduleAutoCollapse();
+      }
+    }
+
+    if (skipApi) {
+      if (wasOrb || focusInput || startMic) afterExpanded();
+      return;
+    }
+
+    api("/api/pill/mode", {
+      body: JSON.stringify({ mode: "bar", focus: focusInput && !startMic, animate: true })
+    }).then(function () {
+      afterExpanded();
+    }).catch(function () {
+      afterExpanded();
+    });
+  }
+
+  function collapseToOrb(options) {
+    var opts = options || {};
+    var skipApi = !!opts.skipApi;
+    clearAutoCollapseTimer();
+    closeContextMenu();
+    if (document.activeElement === commandInput) commandInput.blur();
+    setModeUI("orb");
+    if (skipApi) return;
+    api("/api/pill/mode", {
+      body: JSON.stringify({ mode: "orb", animate: true })
+    }).catch(function () {});
+  }
+
   function applyState(next, ticker, options) {
     if (ticker) setTicker(ticker);
     var skipDoneBloom = !!(options && options.skipDoneBloom);
@@ -126,6 +276,7 @@
 
     if (finishingWork) {
       clearDoneTimer();
+      clearAutoCollapseTimer();
       state = "done";
       pill.setAttribute("data-state", "done");
       micBtn.classList.remove("recording");
@@ -137,6 +288,7 @@
           state = "ready";
           pill.setAttribute("data-state", "ready");
           syncPillWave(state);
+          scheduleAutoCollapse();
         }
       }, DONE_BLOOM_MS);
       return;
@@ -152,6 +304,8 @@
         : "Talk (Ctrl+Alt+V) — tap while Vega speaks to interrupt her";
     }
     syncPillWave(state);
+    if (state === "ready" || state === "locked") scheduleAutoCollapse();
+    else clearAutoCollapseTimer();
   }
 
   function animateEntrance() {
@@ -233,6 +387,7 @@
     if (micBusy || appLocked) return;
     micBusy = true;
     micBtn.classList.add("busy");
+    if (mode !== "bar") expandToBar({ focusInput: false, skipApi: false });
     applyState("listening", "Listening… speak now (I stop when you stop)");
     api("/api/mic/start").then(function (res) {
       micBusy = false;
@@ -288,9 +443,24 @@
   // ---------------------------------------------------------------- SSE sync
   function handleEvent(type, data) {
     if (type === "pill_state") {
-      if (data.visible) animateEntrance();
+      if (data && (data.mode === "orb" || data.mode === "bar")) {
+        setModeUI(data.mode);
+      }
+      if (data && data.visible) {
+        animateEntrance();
+        if (mode === "bar") scheduleAutoCollapse();
+      }
+    } else if (type === "pill_mode") {
+      if (data && (data.mode === "orb" || data.mode === "bar")) {
+        setModeUI(data.mode);
+        if (data.mode === "bar") {
+          if (data.focus_input) commandInput.focus();
+          scheduleAutoCollapse();
+        }
+      }
     } else if (type === "pill_focus") {
-      commandInput.focus();
+      if (mode !== "bar") expandToBar({ focusInput: true, skipApi: true });
+      else activatePillInput();
     } else if (type === "connected") {
       appLocked = !!data.locked;
       if (data.locked) applyState("locked", "Locked — say “Hey Vega” to unlock");
@@ -298,8 +468,10 @@
     } else if (type === "status") {
       applyStatusBadge(data.badge, data.text);
     } else if (type === "wake" || type === "wake_word_detected") {
+      if (mode !== "bar") expandToBar({ focusInput: false });
       applyState("listening", "Yes? I'm listening…");
     } else if (type === "voice_input") {
+      if (mode !== "bar") expandToBar({ focusInput: false });
       setTicker("You: " + (data.text || ""));
       if (!appLocked) applyState("thinking");
     } else if (type === "voice_response") {
@@ -321,6 +493,7 @@
       applyState("ready", READY_TEXT);
     } else if (type === "jarvis_task") {
       if (!appLocked && data && data.status === "running") {
+        if (mode !== "bar") expandToBar({ focusInput: false });
         applyState("executing", data.step || "Running command…");
       } else if (data && data.status === "completed" && state === "executing") {
         applyState("ready", data.summary || READY_TEXT);
@@ -342,8 +515,131 @@
     };
   }
 
-  // ---------------------------------------------------------------- buttons
+  // ---------------------------------------------------------------- cursor-look gesture (rAF throttled)
+  function applyEyeLook() {
+    eyeLookRaf = 0;
+    if (!pendingEyeCoords || isDragging) return;
+    var rect = orb.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    var nx = (pendingEyeCoords.x - (rect.left + rect.width / 2)) / (rect.width / 2);
+    var ny = (pendingEyeCoords.y - (rect.top + rect.height / 2)) / (rect.height / 2);
+    var mag = Math.hypot(nx, ny);
+    if (mag > 1) {
+      nx /= mag;
+      ny /= mag;
+    }
+    orb.style.setProperty("--eye-x", (nx * 3.8).toFixed(2) + "px");
+    orb.style.setProperty("--eye-y", (ny * 2.6).toFixed(2) + "px");
+  }
+
+  orb.addEventListener("mousemove", function (event) {
+    if (isDragging) return;
+    pendingEyeCoords = { x: event.clientX, y: event.clientY };
+    if (!eyeLookRaf) eyeLookRaf = window.requestAnimationFrame(applyEyeLook);
+  });
+
+  orb.addEventListener("mouseleave", function () {
+    if (eyeLookRaf) {
+      window.cancelAnimationFrame(eyeLookRaf);
+      eyeLookRaf = 0;
+    }
+    pendingEyeCoords = null;
+    orb.style.setProperty("--eye-x", "0px");
+    orb.style.setProperty("--eye-y", "0px");
+  });
+
+  // ---------------------------------------------------------------- click vs drag & double-click
+  function beginDragCandidate(event, fromOrb) {
+    if (event.button !== 0) return;
+    if (contextMenu && contextMenu.contains(event.target)) return;
+    if (isContextMenuOpen()) closeContextMenu();
+    event.preventDefault();
+    dragState = {
+      startX: event.screenX,
+      startY: event.screenY,
+      triggered: false,
+      shiftKey: !!event.shiftKey,
+      fromOrb: !!fromOrb
+    };
+  }
+
+  orb.addEventListener("mousedown", function (event) {
+    beginDragCandidate(event, true);
+  });
+
+  tickerText.addEventListener("mousedown", function (event) {
+    beginDragCandidate(event, false);
+  });
+
+  window.addEventListener("mousemove", function (event) {
+    if (!dragState || dragState.triggered) return;
+    var dx = event.screenX - dragState.startX;
+    var dy = event.screenY - dragState.startY;
+    if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+
+    dragState.triggered = true;
+    isDragging = true;
+    clearAutoCollapseTimer();
+    if (singleClickTimer) {
+      window.clearTimeout(singleClickTimer);
+      singleClickTimer = null;
+    }
+    var tilt = Math.max(-16, Math.min(16, dx * 1.0));
+    pill.style.setProperty("--drag-tilt", tilt.toFixed(1) + "deg");
+    pill.classList.add("is-dragging");
+
+    api("/api/pill/drag").then(function (result) {
+      if (!result || !result.ok) throw new Error(result && result.error || "The pill could not be moved.");
+    }).catch(function (err) {
+      showRequestError("Pill drag failed", err);
+    }).finally(function () {
+      isDragging = false;
+      lastDragEndAt = Date.now();
+      dragState = null;
+      pill.classList.remove("is-dragging");
+      pill.style.setProperty("--drag-tilt", "0deg");
+      scheduleAutoCollapse();
+    });
+  });
+
+  window.addEventListener("mouseup", function () {
+    if (!dragState) return;
+    var wasTriggered = dragState.triggered;
+    var fromOrb = dragState.fromOrb;
+    var shiftKey = dragState.shiftKey;
+    dragState = null;
+    if (wasTriggered || (Date.now() - lastDragEndAt < DRAG_SUPPRESS_CLICK_MS)) return;
+    if (!fromOrb) return;
+
+    if (singleClickTimer) {
+      window.clearTimeout(singleClickTimer);
+      singleClickTimer = null;
+      if (shiftKey) {
+        api("/api/window/show_main").catch(function () {});
+      } else {
+        expandToBar({ focusInput: false, startMic: true });
+      }
+      return;
+    }
+
+    singleClickTimer = window.setTimeout(function () {
+      singleClickTimer = null;
+      if (mode === "orb") {
+        expandToBar({ focusInput: true });
+      } else {
+        activatePillInput();
+      }
+    }, DBLCLICK_WINDOW_MS);
+  });
+
+  // ---------------------------------------------------------------- buttons & context menu
   micBtn.addEventListener("click", onMicClick);
+
+  if (collapseBtn) {
+    collapseBtn.addEventListener("click", function () {
+      collapseToOrb();
+    });
+  }
 
   expandBtn.addEventListener("click", function () {
     api("/api/window/show_main").catch(function () {});
@@ -353,37 +649,90 @@
     api("/api/pill/hide").catch(function () {});
   });
 
-  orb.addEventListener("mousedown", function (event) {
-    if (event.button !== 0) return;
+  pill.addEventListener("contextmenu", function (event) {
     event.preventDefault();
-    api("/api/pill/drag").then(function (result) {
-      if (!result || !result.ok) throw new Error(result && result.error || "The pill could not be moved.");
-    }).catch(function (err) {
-      showRequestError("Pill drag failed", err);
-    });
+    openContextMenu();
   });
 
-  orb.addEventListener("dblclick", function (event) {
-    event.preventDefault();
-    api("/api/pill/reset_pos").then(function (result) {
-      if (!result || !result.ok) throw new Error(result && result.error || "The pill could not be centered.");
-      setTicker("Pill centered");
-    }).catch(function (err) {
-      showRequestError("Pill reset failed", err);
+  if (contextMenu) {
+    contextMenu.addEventListener("click", function (event) {
+      var btn = event.target.closest("[data-action]");
+      if (!btn) return;
+      var action = btn.getAttribute("data-action");
+      closeContextMenu();
+      if (action === "open-main") {
+        api("/api/window/show_main").catch(function () {});
+      } else if (action === "reset-pos") {
+        api("/api/pill/reset_pos").then(function (result) {
+          if (!result || !result.ok) throw new Error(result && result.error || "The pill could not be centered.");
+          setTicker("Pill centered");
+        }).catch(function (err) {
+          showRequestError("Pill reset failed", err);
+        });
+      } else if (action === "hide") {
+        api("/api/pill/hide").catch(function () {});
+      }
     });
+    contextMenu.addEventListener("toggle", function () {
+      if (!isContextMenuOpen()) scheduleAutoCollapse();
+    });
+  }
+
+  window.addEventListener("click", function (event) {
+    if (!supportsPopover && isContextMenuOpen() && contextMenu && !contextMenu.contains(event.target)) {
+      closeContextMenu();
+      scheduleAutoCollapse();
+    }
+  });
+
+  pill.addEventListener("mouseenter", function () {
+    scheduleAutoCollapse();
+  });
+
+  pill.addEventListener("mouseleave", function () {
+    scheduleAutoCollapse();
+  });
+
+  window.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape") return;
+    if (isContextMenuOpen()) {
+      closeContextMenu();
+      scheduleAutoCollapse();
+    } else if (mode === "bar") {
+      collapseToOrb();
+    }
   });
 
   commandInput.addEventListener("keydown", function (e) {
     if (e.key === "Enter" && !e.isComposing) onCommandSubmit();
-    if (e.key === "Escape") commandInput.blur();
+    if (e.key === "Escape") {
+      commandInput.blur();
+      collapseToOrb();
+      return;
+    }
+    if (e.key !== "Enter") {
+      if ((commandInput.value || "").trim() === "") scheduleAutoCollapse();
+      else clearAutoCollapseTimer();
+    }
   });
+  commandInput.addEventListener("focus", scheduleAutoCollapse);
+  commandInput.addEventListener("input", function () {
+    if ((commandInput.value || "").trim() !== "") clearAutoCollapseTimer();
+    else scheduleAutoCollapse();
+  });
+  commandInput.addEventListener("blur", scheduleAutoCollapse);
+
   function activatePillInput() {
+    if (mode !== "bar") return;
     var now = Date.now();
+    scheduleAutoCollapse();
     commandInput.focus();
     if (now - lastNativeFocusRequest < 120) return;
     lastNativeFocusRequest = now;
     api("/api/pill/focus").then(function () {
+      if (mode !== "bar") return;
       commandInput.focus();
+      scheduleAutoCollapse();
     }).catch(function (err) {
       showRequestError("Input focus failed", err);
     });
@@ -391,11 +740,21 @@
   commandInput.addEventListener("pointerdown", activatePillInput);
   commandInput.addEventListener("mousedown", activatePillInput);
   commandInput.addEventListener("click", function () {
+    if (mode !== "bar") return;
     commandInput.focus();
+    scheduleAutoCollapse();
   });
 
+  // ---------------------------------------------------------------- init
   pill.setAttribute("data-state", state);
+  setModeUI(mode);
   syncPillWave(state);
   animateEntrance();
+  api("/api/pill/state", { method: "GET" }).then(function (info) {
+    if (info && (info.mode === "orb" || info.mode === "bar")) {
+      setModeUI(info.mode);
+      if (info.mode === "bar") scheduleAutoCollapse();
+    }
+  }).catch(function () {});
   connectEventStream();
 })();

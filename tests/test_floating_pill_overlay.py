@@ -508,17 +508,28 @@ class PillNativeHandleTests(unittest.TestCase):
     def test_pill_apply_rounded_region_sets_dwm_and_gdi_clip_with_64bit_argtypes(self):
         from ctypes import wintypes
 
+        class FakeFormBorderStyle:
+            pass
+
+        setattr(FakeFormBorderStyle, "None", 0)
+        forms_mod = mock.MagicMock(FormBorderStyle=FakeFormBorderStyle)
+        win_mod = mock.MagicMock(Forms=forms_mod)
+        sys_mod = mock.MagicMock(Windows=win_mod)
+
         native = mock.MagicMock()
         native.Handle.ToInt64.return_value = 0x123456789
         native._scale = 1.0
+        native.FormBorderStyle = 1  # non-None before stripping
 
         user32 = mock.MagicMock()
         user32.IsWindow.return_value = True
         user32.GetDpiForWindow.return_value = 96
 
+        rect_bounds = {"value": (10, 20, 470, 84)}
+
         def _fake_get_rect(_handle, rect_ptr):
             rect = ctypes.cast(rect_ptr, ctypes.POINTER(wintypes.RECT)).contents
-            rect.left, rect.top, rect.right, rect.bottom = 10, 20, 470, 84
+            rect.left, rect.top, rect.right, rect.bottom = rect_bounds["value"]
             return 1
 
         user32.GetWindowRect.side_effect = _fake_get_rect
@@ -530,35 +541,64 @@ class PillNativeHandleTests(unittest.TestCase):
         gdi32 = mock.MagicMock()
         fake_hrgn = 0xABCDEF
         gdi32.CreateRoundRectRgn.return_value = fake_hrgn
+        gdi32.CreateEllipticRgn.return_value = 0xDEAD
 
         def _fake_windll(name, use_last_error=False):
             return {"user32": user32, "dwmapi": dwmapi, "gdi32": gdi32}[name]
 
-        with mock.patch.object(self.webview, "IS_WINDOWS", True), \
+        with mock.patch.dict(
+            sys.modules,
+            {"System": sys_mod, "System.Windows": win_mod, "System.Windows.Forms": forms_mod},
+        ), \
+             mock.patch.object(self.webview, "IS_WINDOWS", True), \
              mock.patch.object(self.webview, "IS_HEADLESS", False), \
              mock.patch.dict(os.environ, {"VEGA_CI_MODE": ""}), \
              mock.patch("ctypes.WinDLL", side_effect=_fake_windll, create=True):
             applied = self.webview._pill_apply_rounded_region(native, width=460, height=64)
 
-        self.assertTrue(applied)
-        self.assertEqual(dwmapi.DwmSetWindowAttribute.argtypes[0], wintypes.HWND)
-        self.assertEqual(dwmapi.DwmSetWindowAttribute.call_count, 1)
-        dwm_args = dwmapi.DwmSetWindowAttribute.call_args.args
-        self.assertEqual(dwm_args[0].value, 0x123456789)
-        self.assertEqual(dwm_args[1], 33)  # DWMWA_WINDOW_CORNER_PREFERENCE
-        # Read DWMWCP_ROUND (2) from byref(c_int(2))
-        pref_ptr = ctypes.cast(dwm_args[2], ctypes.POINTER(ctypes.c_int))
-        self.assertEqual(pref_ptr.contents.value, 2)
+            self.assertTrue(applied)
+            self.assertEqual(native.FormBorderStyle, 0)
+            self.assertEqual(dwmapi.DwmSetWindowAttribute.argtypes[0], wintypes.HWND)
+            self.assertEqual(dwmapi.DwmSetWindowAttribute.call_count, 3)
+            dwm_values = {}
+            for call in dwmapi.DwmSetWindowAttribute.call_args_list:
+                self.assertEqual(call.args[0].value, 0x123456789)
+                attr = call.args[1]
+                ptr_type = ctypes.c_uint32 if attr == 34 else ctypes.c_int
+                dwm_values[attr] = ctypes.cast(call.args[2], ctypes.POINTER(ptr_type)).contents.value
+            self.assertEqual(
+                dwm_values,
+                {
+                    33: 1,           # DWMWA_WINDOW_CORNER_PREFERENCE -> DWMWCP_DONOTROUND
+                    34: 0xFFFFFFFE,  # DWMWA_BORDER_COLOR -> DWMWA_COLOR_NONE
+                    2: 1,            # DWMWA_NCRENDERING_POLICY -> DWMNCRP_DISABLED
+                },
+            )
 
-        self.assertEqual(gdi32.CreateRoundRectRgn.restype, wintypes.HRGN)
-        self.assertEqual(gdi32.CreateRoundRectRgn.call_args.args, (0, 0, 461, 65, 40, 40))
+            self.assertEqual(gdi32.CreateRoundRectRgn.restype, wintypes.HRGN)
+            self.assertEqual(gdi32.CreateRoundRectRgn.call_args.args, (0, 0, 461, 65, 64, 64))
 
-        self.assertEqual(user32.SetWindowRgn.argtypes, (wintypes.HWND, wintypes.HRGN, wintypes.BOOL))
-        rgn_args = user32.SetWindowRgn.call_args.args
-        self.assertEqual(rgn_args[0].value, 0x123456789)
-        self.assertEqual(rgn_args[1], fake_hrgn)
-        self.assertIs(rgn_args[2], True)
-        gdi32.DeleteObject.assert_not_called()
+            self.assertEqual(user32.SetWindowRgn.argtypes, (wintypes.HWND, wintypes.HRGN, wintypes.BOOL))
+            rgn_args = user32.SetWindowRgn.call_args.args
+            self.assertEqual(rgn_args[0].value, 0x123456789)
+            self.assertEqual(rgn_args[1], fake_hrgn)
+            self.assertIs(rgn_args[2], True)
+            gdi32.DeleteObject.assert_not_called()
+
+            # DPI-scaled 150% physical rect clipping: Bar mode uses phys_h capsule, Orb uses CreateEllipticRgn
+            user32.GetDpiForWindow.return_value = 144
+            rect_bounds["value"] = (100, 200, 910, 344)  # 810x144 physical (540x96 @ 150%)
+            self.assertTrue(
+                self.webview._pill_apply_rounded_region(native, width=540, height=96, mode="bar")
+            )
+            self.assertEqual(gdi32.CreateRoundRectRgn.call_args.args, (0, 0, 811, 145, 144, 144))
+
+            rect_bounds["value"] = (100, 200, 274, 374)  # 174x174 physical (116x116 @ 150%)
+            self.assertTrue(
+                self.webview._pill_apply_rounded_region(native, width=116, height=116, mode="orb")
+            )
+            self.assertEqual(gdi32.CreateEllipticRgn.restype, wintypes.HRGN)
+            self.assertEqual(gdi32.CreateEllipticRgn.call_args.args, (0, 0, 175, 175))
 
     def test_pill_apply_rounded_region_skips_in_ci_and_non_windows(self):
         native = mock.MagicMock()
@@ -580,9 +620,13 @@ class PillNativeHandleTests(unittest.TestCase):
         app_js = read_web("app.js")
         career_js = read_web("career.js")
 
-        self.assertIn("--pill-radius: 20px;", pill_css)
+        self.assertIn("--pill-radius: 9999px;", pill_css)
         self.assertIn("border-radius: var(--pill-radius);", pill_css)
-        self.assertIn("border-radius: 20px;", pill_css)
+        self.assertIn("border-radius: 9999px;", pill_css)
+        self.assertIn("background: transparent;", pill_css)
+        self.assertIn("border-radius: 50%;", pill_css)
+        self.assertNotIn("--pill-radius: 20px;", pill_css)
+        self.assertNotIn("border-radius: 20px;", pill_css)
         for doc in (pill_css, style_css):
             self.assertIn(".vega-wave", doc)
             self.assertIn("drop-shadow(0 0 8px rgba(244, 63, 94, 0.5))", doc)
@@ -895,8 +939,8 @@ class PillMicWiringTests(unittest.TestCase):
     def test_pill_endpoints_are_reachable_when_locked(self):
         from vega_webview import _LOCK_ALLOWED_API
         for endpoint in ("/api/pill/show", "/api/pill/hide", "/api/pill/toggle",
-                         "/api/pill/state", "/api/pill/quick", "/api/pill/diagnostic",
-                         "/api/pill/drag", "/api/pill/reset_pos",
+                         "/api/pill/state", "/api/pill/mode", "/api/pill/quick",
+                         "/api/pill/diagnostic", "/api/pill/drag", "/api/pill/reset_pos",
                          "/api/window/show_main"):
             self.assertIn(endpoint, _LOCK_ALLOWED_API, f"{endpoint} missing from the lock-screen allow-list")
 
@@ -906,6 +950,345 @@ class PillMicWiringTests(unittest.TestCase):
         self.assertIn('fetch("/api/pill/show"', handler)
         self.assertIn("!result.ok", handler)
         self.assertIn("console.error(\"Mini Pill failed to open:", handler)
+
+
+class PillTwoStateOverlayTests(PillRouteTests):
+    """Two-state companion orb <-> command bar sizing, anchoring, clipping, API, and assets."""
+
+    def test_two_state_dimensions_and_min_size_contract(self):
+        self.assertEqual((self.webview.PILL_ORB_W, self.webview.PILL_ORB_H), (116, 116))
+        self.assertEqual((self.webview.PILL_BAR_W, self.webview.PILL_BAR_H), (540, 96))
+        self.assertEqual((self.webview.PILL_DEFAULT_W, self.webview.PILL_DEFAULT_H), (116, 116))
+        self.assertEqual(self.webview.PILL_BAR_CORNER_RADIUS, 48)
+        self.assertEqual(self.webview.PILL_BAR_CORNER_RADIUS, self.webview.PILL_BAR_H // 2)
+        self.assertEqual(self.webview.PILL_CORNER_RADIUS, 48)
+        self.assertEqual(self.webview.PILL_ORB_CORNER_RADIUS, 58)
+
+        import webview
+        fake_window = mock.MagicMock()
+        fake_window.native = None
+        sentinel = object()
+        prior = webview.settings.get("DRAG_REGION_DIRECT_TARGET_ONLY", sentinel)
+        try:
+            with mock.patch.object(self.webview, "pill_supported", return_value=True), \
+                 mock.patch.object(self.webview, "IS_WINDOWS", False), \
+                 mock.patch.object(self.webview, "pill_geometry", return_value=(100, 200, 116, 116)), \
+                 mock.patch.object(webview, "create_window", return_value=fake_window) as create_window:
+                self.assertTrue(self.webview.create_pill_window())
+                _, kwargs = create_window.call_args
+                self.assertEqual(kwargs["min_size"], (116, 96))
+                self.assertEqual((kwargs["width"], kwargs["height"]), (116, 116))
+                self.assertFalse(kwargs["shadow"])
+        finally:
+            if prior is sentinel:
+                webview.settings.pop("DRAG_REGION_DIRECT_TARGET_ONLY", None)
+            else:
+                webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = prior
+
+    def test_anchored_geometry_centers_and_clamps_inside_work_area(self):
+        area = (0, 0, 1920, 1032)
+        # Middle orb -> bar centers horizontally and vertically
+        x, y, w, h = self.webview.pill_anchored_geometry(
+            (900, 800), "orb", "bar", screen_w=1920, screen_h=1080, work_area=area,
+        )
+        self.assertEqual((w, h), (540, 96))
+        self.assertEqual((x, y), (688, 810))
+
+        # Left edge orb -> bar clamps to left edge
+        x_l, y_l, w_l, h_l = self.webview.pill_anchored_geometry(
+            (10, 500), "orb", "bar", screen_w=1920, screen_h=1080, work_area=area,
+        )
+        self.assertEqual((x_l, y_l, w_l, h_l), (0, 510, 540, 96))
+
+        # Right edge orb -> bar clamps to right edge
+        x_r, y_r, w_r, h_r = self.webview.pill_anchored_geometry(
+            (1800, 500), "orb", "bar", screen_w=1920, screen_h=1080, work_area=area,
+        )
+        self.assertEqual((x_r, y_r, w_r, h_r), (1380, 510, 540, 96))
+
+        # Undragged bar -> orb restores original orb_anchor
+        x_back, y_back, w_back, h_back = self.webview.pill_anchored_geometry(
+            (1380, 510), "bar", "orb", screen_w=1920, screen_h=1080, work_area=area,
+            orb_anchor=(1800, 500),
+        )
+        self.assertEqual((x_back, y_back, w_back, h_back), (1800, 500, 116, 116))
+
+        # Dragged bar (orb_anchor cleared) -> orb centers on new bar location
+        x_drag, y_drag, w_drag, h_drag = self.webview.pill_anchored_geometry(
+            (400, 300), "bar", "orb", screen_w=1920, screen_h=1080, work_area=area,
+            orb_anchor=None,
+        )
+        self.assertEqual((x_drag, y_drag, w_drag, h_drag), (612, 290, 116, 116))
+
+        # DPI-scaled offset work area clamping
+        offset_area = (40, 20, 1280, 720)
+        x_o, y_o, w_o, h_o = self.webview.pill_anchored_geometry(
+            (1180, 620), "orb", "bar", screen_w=1280, screen_h=720, work_area=offset_area,
+        )
+        self.assertGreaterEqual(x_o, offset_area[0])
+        self.assertGreaterEqual(y_o, offset_area[1])
+        self.assertLessEqual(x_o + w_o, offset_area[2])
+        self.assertLessEqual(y_o + h_o, offset_area[3])
+
+    def test_orb_mode_applies_circular_gdi_region(self):
+        from ctypes import wintypes
+
+        native = mock.MagicMock()
+        native.Handle.ToInt64.return_value = 0x123456789
+        native._scale = 1.0
+        user32 = mock.MagicMock()
+        user32.IsWindow.return_value = True
+        user32.GetDpiForWindow.return_value = 96
+
+        def _fake_rect(_handle, rect_ptr):
+            rect = ctypes.cast(rect_ptr, ctypes.POINTER(wintypes.RECT)).contents
+            rect.left, rect.top, rect.right, rect.bottom = 100, 200, 216, 316
+            return 1
+
+        user32.GetWindowRect.side_effect = _fake_rect
+        user32.SetWindowRgn.return_value = 1
+        dwmapi = mock.MagicMock()
+        dwmapi.DwmSetWindowAttribute.return_value = 0
+        gdi32 = mock.MagicMock()
+        gdi32.CreateEllipticRgn.return_value = 0xBEEF
+
+        def _fake_windll(name, use_last_error=False):
+            return {"user32": user32, "dwmapi": dwmapi, "gdi32": gdi32}[name]
+
+        with mock.patch.object(self.webview, "IS_WINDOWS", True), \
+             mock.patch.object(self.webview, "IS_HEADLESS", False), \
+             mock.patch.dict(os.environ, {"VEGA_CI_MODE": ""}), \
+             mock.patch("ctypes.WinDLL", side_effect=_fake_windll, create=True):
+            applied = self.webview._pill_apply_rounded_region(native, width=116, height=116, mode="orb")
+
+        self.assertTrue(applied)
+        self.assertEqual(gdi32.CreateEllipticRgn.restype, wintypes.HRGN)
+        self.assertEqual(gdi32.CreateEllipticRgn.call_args.args, (0, 0, 117, 117))
+        gdi32.CreateRoundRectRgn.assert_not_called()
+        dwm_values = {}
+        for call in dwmapi.DwmSetWindowAttribute.call_args_list:
+            attr = call.args[1]
+            ptr_type = ctypes.c_uint32 if attr == 34 else ctypes.c_int
+            dwm_values[attr] = ctypes.cast(call.args[2], ctypes.POINTER(ptr_type)).contents.value
+        self.assertEqual(dwm_values, {33: 1, 34: 0xFFFFFFFE, 2: 1})
+
+    def test_pill_mode_endpoint_validates_and_is_ci_safe(self):
+        self.webview.pill_state["mode"] = "orb"
+        with mock.patch.dict(os.environ, {"VEGA_CI_MODE": "1"}):
+            status, _headers, body = self.call(
+                "/api/pill/mode", method="POST", body_bytes=b'{"mode": "bar"}',
+            )
+            data = json.loads(body.decode("utf-8"))
+            self.assertTrue(status.startswith("200"))
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["mode"], "bar")
+            self.assertEqual((data["width"], data["height"]), (540, 96))
+            self.assertTrue(data["ci_mode"])
+
+            status_bad, _headers, body_bad = self.call(
+                "/api/pill/mode", method="POST", body_bytes=b'{"mode": "huge"}',
+            )
+            self.assertTrue(status_bad.startswith("200"))
+            self.assertFalse(json.loads(body_bad.decode("utf-8"))["ok"])
+
+            status_st, _headers, body_st = self.call("/api/pill/state")
+            state = json.loads(body_st.decode("utf-8"))
+            self.assertTrue(status_st.startswith("200"))
+            self.assertEqual(state["mode"], "bar")
+            self.assertEqual((state["orb_width"], state["orb_height"]), (116, 116))
+            self.assertEqual((state["bar_width"], state["bar_height"]), (540, 96))
+
+    def test_pill_mode_resizes_visible_window_and_reasserts_topmost(self):
+        window = mock.MagicMock()
+        self.webview.pill_state.update({
+            "window": window, "visible": True, "mode": "orb",
+            "position": (900, 800), "orb_anchor": None,
+        })
+        self.webview.pill_state["gui_ready"].set()
+        with mock.patch.object(self.webview, "pill_supported", return_value=True), \
+             mock.patch.object(self.webview, "IS_WINDOWS", False), \
+             mock.patch.object(self.webview, "pill_anchored_geometry",
+                               return_value=(688, 810, 540, 96)), \
+             mock.patch.object(self.webview, "_pill_resize_native") as resize_fn, \
+             mock.patch.object(self.webview, "_pill_reassert_topmost") as topmost_fn:
+            status, _headers, body = self.call(
+                "/api/pill/mode", method="POST", body_bytes=b'{"mode": "bar", "animate": false}',
+            )
+        self.assertTrue(status.startswith("200"))
+        data = json.loads(body.decode("utf-8"))
+        self.assertTrue(data["ok"])
+        self.assertEqual(self.webview.pill_state["mode"], "bar")
+        self.assertEqual(self.webview.pill_state["orb_anchor"], (900, 800))
+        resize_fn.assert_called_once()
+        self.assertEqual(resize_fn.call_args.args[1], (688, 810, 540, 96))
+        topmost_fn.assert_called_once_with(window)
+
+        # Collapse back to orb restores anchored 116x116 geometry
+        with mock.patch.object(self.webview, "pill_supported", return_value=True), \
+             mock.patch.object(self.webview, "IS_WINDOWS", False), \
+             mock.patch.object(self.webview, "pill_anchored_geometry",
+                               return_value=(900, 800, 116, 116)), \
+             mock.patch.object(self.webview, "_pill_resize_native") as resize_back, \
+             mock.patch.object(self.webview, "_pill_reassert_topmost") as topmost_back:
+            status_back, _headers, body_back = self.call(
+                "/api/pill/mode", method="POST", body_bytes=b'{"mode": "orb", "animate": false}',
+            )
+        self.assertTrue(status_back.startswith("200"))
+        self.assertTrue(json.loads(body_back.decode("utf-8"))["ok"])
+        self.assertEqual(self.webview.pill_state["mode"], "orb")
+        resize_back.assert_called_once()
+        self.assertEqual(resize_back.call_args.args[1], (900, 800, 116, 116))
+        self.assertEqual(resize_back.call_args.kwargs["mode"], "orb")
+        topmost_back.assert_called_once_with(window)
+
+    def test_resize_native_shrinks_bar_to_orb_on_ui_thread_with_framechanged_and_circle(self):
+        from ctypes import wintypes
+
+        native = mock.MagicMock()
+        native.Handle.ToInt64.return_value = 0x123456789
+        native._scale = 1.0
+        native.InvokeRequired = True
+        native.Invoke.side_effect = lambda action: action()
+        window = mock.MagicMock()
+        window.native = native
+        self.webview.pill_state["visible"] = True
+
+        user32 = mock.MagicMock()
+        user32.IsWindow.return_value = True
+        user32.GetDpiForWindow.return_value = 96
+
+        def _fake_rect(_handle, rect_ptr):
+            rect = ctypes.cast(rect_ptr, ctypes.POINTER(wintypes.RECT)).contents
+            rect.left, rect.top, rect.right, rect.bottom = 900, 800, 1016, 916
+            return 1
+
+        user32.GetWindowRect.side_effect = _fake_rect
+        user32.SetWindowPos.return_value = 1
+        user32.SetWindowRgn.return_value = 1
+        dwmapi = mock.MagicMock()
+        dwmapi.DwmSetWindowAttribute.return_value = 0
+        gdi32 = mock.MagicMock()
+        gdi32.CreateEllipticRgn.return_value = 0xCAFE
+        system_module = mock.Mock(Action=lambda callback: callback)
+
+        def _fake_windll(name, use_last_error=False):
+            return {"user32": user32, "dwmapi": dwmapi, "gdi32": gdi32}[name]
+
+        with mock.patch.dict(sys.modules, {"System": system_module}), \
+             mock.patch.object(self.webview, "IS_WINDOWS", True), \
+             mock.patch.object(self.webview, "IS_HEADLESS", False), \
+             mock.patch.dict(os.environ, {"VEGA_CI_MODE": ""}), \
+             mock.patch("ctypes.WinDLL", side_effect=_fake_windll, create=True):
+            self.webview._pill_resize_native(window, (900, 800, 116, 116), mode="orb", animate=False)
+
+        self.assertGreaterEqual(native.Invoke.call_count, 2)
+        pos_args = user32.SetWindowPos.call_args.args
+        self.assertEqual(pos_args[2:6], (900, 800, 116, 116))
+        self.assertTrue(pos_args[6] & 0x0020)  # SWP_FRAMECHANGED
+        self.assertEqual(gdi32.CreateEllipticRgn.call_args.args, (0, 0, 117, 117))
+        gdi32.CreateRoundRectRgn.assert_not_called()
+        self.assertGreaterEqual(dwmapi.DwmSetWindowAttribute.call_count, 3)
+        native.PerformLayout.assert_called_once_with()
+        native.Invalidate.assert_called_once_with(True)
+        native.Update.assert_called_once_with()
+
+    def test_pill_show_defaults_to_orb_and_hotkey_expands_visible_orb(self):
+        window = mock.MagicMock()
+        self.webview.pill_state.update({"window": window, "visible": False, "mode": "bar"})
+        self.webview.pill_state["gui_ready"].set()
+        with mock.patch.object(self.webview, "pill_show", return_value=True), \
+             mock.patch.object(self.webview, "_pill_reassert_topmost"), \
+             mock.patch.object(self.webview, "minimize_main_window"), \
+             mock.patch.object(self.webview, "_log_pill_diagnostics"):
+            status, _headers, body = self.call(
+                "/api/pill/show", method="POST", body_bytes=b'{"collapse_main": false}',
+            )
+        self.assertTrue(status.startswith("200"))
+        self.assertEqual(json.loads(body.decode("utf-8"))["mode"], "orb")
+        self.assertEqual(self.webview.pill_state["mode"], "orb")
+
+        # Explicit mode="bar" opens in Bar Mode
+        with mock.patch.object(self.webview, "pill_show", return_value=True), \
+             mock.patch.object(self.webview, "_pill_reassert_topmost"), \
+             mock.patch.object(self.webview, "minimize_main_window"), \
+             mock.patch.object(self.webview, "_log_pill_diagnostics"):
+            status_bar, _headers, body_bar = self.call(
+                "/api/pill/show", method="POST",
+                body_bytes=b'{"mode": "bar", "collapse_main": false}',
+            )
+        self.assertTrue(status_bar.startswith("200"))
+        self.assertEqual(json.loads(body_bar.decode("utf-8"))["mode"], "bar")
+        self.assertEqual(self.webview.pill_state["mode"], "bar")
+
+        # Visible orb expanded by Ctrl+Alt+K
+        self.webview.pill_state.update({"window": window, "visible": True, "mode": "orb"})
+        with mock.patch.object(self.webview, "pill_supported", return_value=True), \
+             mock.patch.object(self.webview, "pill_set_mode") as set_mode_fn, \
+             mock.patch.object(self.webview, "_pill_focus_native") as focus_fn, \
+             mock.patch.object(self.webview, "_pill_reassert_topmost") as topmost_fn, \
+             mock.patch.object(self.webview, "broadcast_event") as broadcast_fn:
+            ok = self.webview.hotkey_pill_focus()
+        self.assertTrue(ok)
+        set_mode_fn.assert_called_once_with("bar", focus=False, animate=True, broadcast=False)
+        focus_fn.assert_called_once_with(window)
+        topmost_fn.assert_called_once_with(window)
+        broadcast_fn.assert_called_once_with("pill_focus", {"focus_input": True})
+
+    def test_frontend_two_state_companion_contracts(self):
+        html = read_web("pill.html")
+        css = read_web("pill.css")
+        js = read_web("pill.js")
+
+        for token in (
+            'data-mode="orb"',
+            'id="pill-collapse-btn"',
+            'id="pill-context-menu"',
+            'popover="auto"',
+            'companion-tilt-group',
+            'companion-eyes-glance',
+            'companion-eyes-look',
+            'companion-brows',
+            'companion-brow',
+            'companion-eyes-happy',
+            'viewBox="0 0 64 64"',
+        ):
+            self.assertIn(token, html, f"pill.html missing {token}")
+        # 3-bar micro-waveform inside .orb-bars
+        orb_bars = re.search(r'<span class="orb-bars"[^>]*>(.*?)</span>', html).group(1)
+        self.assertEqual(orb_bars.count("<i></i>"), 3)
+
+        for token in (
+            "180ms",
+            "cubic-bezier(0.2, 0, 0, 1)",
+            'data-mode="orb"',
+            'data-mode="bar"',
+            "companion-glance",
+            "companion-done-nod",
+            "companion-brow-left",
+            "companion-brow-right",
+            "--eye-x",
+            "--drag-tilt",
+            "84px",
+            "60px",
+        ):
+            self.assertIn(token, css, f"pill.css missing {token}")
+
+        for token in (
+            "DRAG_THRESHOLD_PX = 5",
+            "AUTO_COLLAPSE_MS = 10000",
+            '"/api/pill/mode"',
+            "expandToBar",
+            "collapseToOrb",
+            "openContextMenu",
+            "--eye-x",
+            "--drag-tilt",
+            "is-dragging",
+            'if (mode !== "bar") return;',
+        ):
+            self.assertIn(token, js, f"pill.js missing {token}")
+
+        can_auto_collapse = js.split("function canAutoCollapse()", 1)[1].split("}", 1)[0]
+        self.assertNotIn("document.activeElement !== commandInput", can_auto_collapse)
 
 
 if __name__ == "__main__":
