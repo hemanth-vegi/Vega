@@ -99,6 +99,329 @@ def has_forbidden_script(text: str) -> bool:
 # Actual Telugu script range (a te-IN neural voice synthesizes nothing for pure Latin text)
 TELUGU_SCRIPT_RE = re.compile(r"[\u0C00-\u0C7F]")
 
+# High-confidence conversational Tenglish phrases & markers (deliberately excludes "telugu"
+# so English requests like "play a Telugu song" stay classified as "english").
+_TENGLISH_PHRASES = (
+    "ela unnav", "ela unnaru", "em chestunnav", "em chestunnaru", "em chestunna",
+    "em ledhu", "em ledu", "em song", "em help", "em sangathi", "enti sangathulu",
+    "oka help", "oka doubt", "oka idea", "open chey", "open cheyyi", "open chesi",
+    "play chey", "play cheyyi", "pause chey", "pause cheyyi", "volume penchu",
+    "volume tagginchu", "volume thagginchu", "screen lo", "bore koduthundi",
+    "bore kodutundi", "dinner ayinda", "lunch ayinda", "ki pettesa", "ki pettu",
+    "ki marchanu", "ki vella", "ki switch chey", "bagunnava", "baagunnava",
+    "sound off chey", "sound on chey", "song pause", "song play", "idi explain",
+    "ee error enti", "nen em", "naaku help", "naku help", "cheppu vega",
+)
+
+_TENGLISH_STRONG_MARKERS = frozenset({
+    "ela", "enti", "emiti", "cheppu", "chepu", "cheppandi", "chey", "cheyyi", "cheyu",
+    "chesi", "chesa", "chesesa", "chestunna", "chestunnav", "cheyali", "undi", "undhi",
+    "vundi", "ledhu", "ledu", "kavali", "kaavali", "vaddu", "vadhu", "naku", "naaku",
+    "neeku", "nuvvu", "nenu", "meeru", "chudu", "chusko", "chuddam", "avunu", "avnu",
+    "kadha", "kada", "ikkada", "akkada", "ippudu", "tarvata", "manchi", "sare",
+    "ayindi", "aindi", "ayinda", "ayipoyindi", "aipoyindi", "vellu", "veldam",
+    "pettu", "pettesa", "teey", "teeyi", "teesko", "penchu", "pencha", "tagginchu",
+    "thagginchu", "taggincha", "aapu", "aapey", "moosey", "marchu", "paata", "pata",
+    "idhi", "enduku", "ekkada", "eppudu", "entha", "evaru", "telusu", "teledu",
+    "ardham", "baga", "bagundi", "baagundi", "inka", "repu", "ninna", "ivala",
+    "vinu", "matladu", "koduthundi", "kodutundi", "pampandi", "pampu", "gurthu",
+    "andhulo", "konchem", "tappa", "vetuku", "teruvu", "gurinchi", "thinnava",
+    "tinnava", "sangathulu",
+})
+
+_TENGLISH_CONTEXT_MARKERS = frozenset({
+    "em", "lo", "ki", "ra", "oka", "idi", "ee", "naa", "tho", "ku",
+})
+_TENGLISH_CONTEXT_ANCHORS = frozenset({"em", "oka", "idi", "ee", "naa"})
+
+_TELUGU_APP_MAP = (
+    (r"యూట్యూబ్", "youtube"),
+    (r"బ్రేవ్", "brave"),
+    (r"క్రోమ్", "chrome"),
+    (r"వాట్సాప్", "whatsapp"),
+    (r"జీమెయిల్", "gmail"),
+    (r"స్పాటిఫై", "spotify"),
+    (r"నోట్\u200c?ప్యాడ్", "notepad"),
+    (r"విఎస్\s*కోడ్", "vs code"),
+)
+
+_TELUGU_SCRIPT_COMMAND_RULES = (
+    # Volume set / up / down / mute / unmute
+    (re.compile(r"(?:వాల్యూమ్|సౌండ్|శబ్దం)[^0-9]{0,20}(\d{1,3})\s*(?:%|శాతం)?"), r"set volume to \1"),
+    (re.compile(r"(?:వాల్యూమ్|సౌండ్|శబ్దం).*(?:పెంచు|పెంచండి|ఎక్కువ|అప్)"), "volume up"),
+    (re.compile(r"(?:వాల్యూమ్|సౌండ్|శబ్దం).*(?:తగ్గించు|తగ్గించండి|తక్కువ|డౌన్)"), "volume down"),
+    (re.compile(r"(?:వాల్యూమ్|సౌండ్).*(?:మ్యూట్|ఆపు|ఆపెయ్|ఆఫ్|బంద్)|^మ్యూట్(?:\s+(?:చెయ్|చెయ్యి|చేయి))?$"), "mute"),
+    (re.compile(r"^అన్\s*మ్యూట్(?:\s+(?:చెయ్|చెయ్యి|చేయి))?$"), "unmute"),
+    # Brightness
+    (re.compile(r"(?:బ్రైట్\u200c?నెస్|లైట్).*(?:పెంచు|పెంచండి|ఎక్కువ)"), "brightness up"),
+    (re.compile(r"(?:బ్రైట్\u200c?నెస్|లైట్).*(?:తగ్గించు|తగ్గించండి|తక్కువ)"), "brightness down"),
+    # Media controls
+    (re.compile(r"(?:పాట|సాంగ్|మ్యూజిక్|వీడియో).*(?:ఆపు|ఆపెయ్|ఆపండి|పాజ్|స్టాప్)|^(?:పాజ్|ఆపు)\s*(?:చెయ్|చెయ్యి|చేయి)?$"), "song pause chey"),
+    (re.compile(r"(?:పాట|సాంగ్|మ్యూజిక్|వీడియో).*(?:ప్లే|రెజ్యూమ్|కంటిన్యూ)"), "song play chey"),
+    (re.compile(r"(?:నెక్స్ట్|తరువాతి|తర్వాతి)\s*(?:పాట|సాంగ్|ట్రాక్)|(?:పాట|సాంగ్)\s*(?:మార్చు|మార్చండి)"), "next song"),
+    (re.compile(r"(?:ప్రీవియస్|ముందు|గత)\s*(?:పాట|సాంగ్|ట్రాక్)"), "previous song"),
+    # Now playing / screen awareness / screenshot
+    (re.compile(r"(?:ఏం|ఏమి|ఇది\s+ఏం|ఈ)\s*(?:సాంగ్|పాట|మ్యూజిక్)(?:\s+(?:ఇది|ఏంటి|పేరు))?|(?:ఇది|ఈ)\s+(?:ఏం|ఏమి)\s*(?:సాంగ్|పాట)"), "em song idhi"),
+    (re.compile(r"(?:స్క్రీన్|తెర)\s*(?:లో|పై|మీద)\s*(?:ఏం|ఏమి|ఏముంది|ఏంటి)(?:\s*(?:ఉంది|ఉన్నది))?|(?:స్క్రీన్|తెర)\s*(?:చూడు|చూసి\s*చెప్పు)"), "screen lo em undi"),
+    (re.compile(r"స్క్రీన్\s*షాట్(?:\s*(?:తీయి|తీసుకో|కొట్టు|చెయ్|చెయ్యి|చేయి))?"), "take a screenshot"),
+)
+
+_BUILTIN_TENGLISH_PHONETIC: Dict[str, str] = {
+    "ela unnav": "ఎలా ఉన్నావ్",
+    "ela unnaru": "ఎలా ఉన్నారు",
+    "em chestunnav": "ఏం చేస్తున్నావ్",
+    "em chestunnaru": "ఏం చేస్తున్నారు",
+    "em chestunna": "ఏం చేస్తున్నా",
+    "em ledhu": "ఏం లేదు",
+    "em ledu": "ఏం లేదు",
+    "em help kavali": "ఏం help కావాలి",
+    "enti sangathulu": "ఏంటి సంగతులు",
+    "oka doubt undi": "ఒక doubt ఉంది",
+    "oka help kavali": "ఒక help కావాలి",
+    "oka idea cheppu": "ఒక idea చెప్పు",
+    "bore koduthundi": "bore కొడుతోంది",
+    "bore kodutundi": "bore కొడుతోంది",
+    "dinner ayinda": "dinner అయిందా",
+    "lunch ayinda": "lunch అయిందా",
+    "ki pettesa": "కి పెట్టేశా",
+    "ki pettu": "కి పెట్టు",
+    "ki marchanu": "కి మార్చాను",
+    "ki vella": "కి వెళ్ళా",
+    "cheppu": "చెప్పు",
+    "cheppandi": "చెప్పండి",
+    "chepu": "చెప్పు",
+    "kavali": "కావాలి",
+    "kaavali": "కావాలి",
+    "vaddu": "వద్దు",
+    "vadhu": "వద్దు",
+    "ayipoyindi": "అయిపోయింది",
+    "aipoyindi": "అయిపోయింది",
+    "ayindi": "అయింది",
+    "aindi": "అయింది",
+    "ayinda": "అయిందా",
+    "pettesa": "పెట్టేశా",
+    "pettu": "పెట్టు",
+    "chuddam": "చూద్దాం",
+    "chudu": "చూడు",
+    "chusko": "చూసుకో",
+    "sare": "సరే",
+    "avunu": "అవును",
+    "avnu": "అవును",
+    "undi": "ఉంది",
+    "undhi": "ఉంది",
+    "vundi": "ఉంది",
+    "ledhu": "లేదు",
+    "ledu": "లేదు",
+    "naku": "నాకు",
+    "naaku": "నాకు",
+    "neeku": "నీకు",
+    "nuvvu": "నువ్వు",
+    "nenu": "నేను",
+    "meeru": "మీరు",
+    "ippudu": "ఇప్పుడు",
+    "tarvata": "తర్వాత",
+    "ikkada": "ఇక్కడ",
+    "akkada": "అక్కడ",
+    "manchi": "మంచి",
+    "bagundi": "బాగుంది",
+    "baagundi": "బాగుంది",
+    "bagunnava": "బాగున్నావా",
+    "baagunnava": "బాగున్నావా",
+    "bagunna": "బాగున్నా",
+    "baagunna": "బాగున్నా",
+    "baga": "బాగా",
+    "pencha": "పెంచా",
+    "penchu": "పెంచు",
+    "taggincha": "తగ్గించా",
+    "tagginchu": "తగ్గించు",
+    "thagginchu": "తగ్గించు",
+    "chesa": "చేశా",
+    "chesesa": "చేసేశా",
+    "chey": "చెయ్",
+    "cheyyi": "చెయ్యి",
+    "cheyu": "చేయు",
+    "chesi": "చేసి",
+    "cheyali": "చేయాలి",
+    "aapu": "ఆపు",
+    "aapey": "ఆపెయ్",
+    "vellu": "వెళ్ళు",
+    "veldam": "వెళ్దాం",
+    "marchanu": "మార్చాను",
+    "marchu": "మార్చు",
+    "teey": "తీయి",
+    "teeyi": "తీయి",
+    "teesko": "తీసుకో",
+    "kadha": "కదా",
+    "kada": "కదా",
+    "telusu": "తెలుసు",
+    "teledu": "తెలియదు",
+    "ardham": "అర్థం",
+    "inka": "ఇంకా",
+    "repu": "రేపు",
+    "ninna": "నిన్న",
+    "ivala": "ఇవాళ",
+    "vinu": "విను",
+    "matladu": "మాట్లాడు",
+    "koduthundi": "కొడుతోంది",
+    "kodutundi": "కొడుతోంది",
+    "pampandi": "పంపండి",
+    "pampu": "పంపు",
+    "oka": "ఒక",
+    "ela": "ఎలా",
+    "enti": "ఏంటి",
+    "emiti": "ఏమిటి",
+    "enduku": "ఎందుకు",
+    "ekkada": "ఎక్కడ",
+    "eppudu": "ఎప్పుడు",
+    "entha": "ఎంత",
+    "evaru": "ఎవరు",
+    "adhi": "అది",
+    "idhi": "ఇది",
+    "idi": "ఇది",
+    "em": "ఏం",
+    "thinnava": "తిన్నావా",
+    "tinnava": "తిన్నావా",
+    "konchem": "కొంచెం",
+}
+
+_TENGLISH_PHONETIC_CACHE: Optional[Dict[str, str]] = None
+_TENGLISH_PHONETIC_RE: Optional[re.Pattern] = None
+
+
+def _load_tenglish_phonetic_map() -> Tuple[Dict[str, str], re.Pattern]:
+    """Load and compile the Tenglish -> Telugu Unicode phonetic lookup (merged with telugu_cache.json)."""
+    global _TENGLISH_PHONETIC_CACHE, _TENGLISH_PHONETIC_RE
+    if _TENGLISH_PHONETIC_CACHE is not None and _TENGLISH_PHONETIC_RE is not None:
+        return _TENGLISH_PHONETIC_CACHE, _TENGLISH_PHONETIC_RE
+    mapping = dict(_BUILTIN_TENGLISH_PHONETIC)
+    try:
+        import json
+        cache_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "telugu_cache.json")
+        if os.path.isfile(cache_path):
+            with open(cache_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            extra = raw.get("__tenglish_phonetic__") if isinstance(raw, dict) else None
+            if isinstance(extra, dict):
+                for k, v in extra.items():
+                    if isinstance(k, str) and isinstance(v, str) and k.strip() and TELUGU_SCRIPT_RE.search(v):
+                        mapping[k.strip().lower()] = v.strip()
+    except Exception:
+        pass
+    keys = sorted(mapping.keys(), key=len, reverse=True)
+    pattern = re.compile(r"\b(?:" + "|".join(re.escape(k) for k in keys) + r")\b", re.IGNORECASE)
+    _TENGLISH_PHONETIC_CACHE = mapping
+    _TENGLISH_PHONETIC_RE = pattern
+    return mapping, pattern
+
+
+def detect_conversation_language(text: str) -> str:
+    """Classify input text as 'telugu_script', 'tenglish', or 'english'."""
+    s = str(text or "").strip()
+    if not s:
+        return "english"
+    if TELUGU_SCRIPT_RE.search(s):
+        return "telugu_script"
+    low = re.sub(r"[^a-z0-9'\s]", " ", s.lower())
+    low = re.sub(r"\s+", " ", low).strip()
+    if not low:
+        return "english"
+    for phrase in _TENGLISH_PHRASES:
+        if re.search(r"(?:^|\s)" + re.escape(phrase) + r"(?:\s|$)", low):
+            return "tenglish"
+    words = set(low.split())
+    if words & _TENGLISH_STRONG_MARKERS:
+        return "tenglish"
+    ctx = words & _TENGLISH_CONTEXT_MARKERS
+    if len(ctx) >= 2 and (ctx & _TENGLISH_CONTEXT_ANCHORS):
+        return "tenglish"
+    return "english"
+
+
+def normalize_telugu_script_command(text: str) -> str:
+    """Map common Telugu Unicode spoken commands to Vega's deterministic command strings."""
+    s = str(text or "").strip()
+    if not s or not TELUGU_SCRIPT_RE.search(s):
+        return s
+    cleaned = re.sub(r"[?!.,।]+$", "", s).strip()
+    for pattern, repl in _TELUGU_SCRIPT_COMMAND_RULES:
+        m = pattern.search(cleaned)
+        if m:
+            return m.expand(repl) if "\\" in repl else repl
+    for te_name, en_name in _TELUGU_APP_MAP:
+        if re.search(te_name, cleaned) and re.search(r"(?:ఓపెన్|తెరువు|తెరవండి|open)", cleaned, re.IGNORECASE):
+            return f"open {en_name}"
+    return s
+
+
+def build_language_mirroring_instruction(text: str) -> str:
+    """Return a concise language-mirroring directive without any career/study leakage."""
+    lang = detect_conversation_language(text)
+    if lang == "telugu_script":
+        return (
+            "[LANGUAGE MIRRORING — TELUGU]\n"
+            "The user wrote or spoke in Telugu script. Reply naturally in conversational spoken Telugu "
+            "(short, friendly, everyday sentences). Keep technical/app terms like VS Code, Docker, Gmail, "
+            "Brave, Python, and volume in natural English script rather than stiff pure-Telugu translations."
+        )
+    if lang == "tenglish":
+        return (
+            "[LANGUAGE MIRRORING — TENGLISH]\n"
+            "The user wrote or spoke in Tenglish (Romanized Telugu + English). Reply in natural, friendly, "
+            "everyday spoken Tenglish using Latin letters (short sentences, casual peer tone like "
+            "'Cheppu, em help kavali?' or 'Done, volume 60% ki pettesa.'). Keep technical/app terms in English. "
+            "Never give stiff literal translations and never switch to English-only."
+        )
+    return (
+        "[LANGUAGE MIRRORING — ENGLISH]\n"
+        "Reply in natural, clear, conversational English."
+    )
+
+
+def prepare_tenglish_for_tts(text: str) -> str:
+    """Convert common Romanized Telugu words into Telugu Unicode strictly for TTS speech synthesis.
+
+    Chat display text is never mutated; English words and tech terms stay in Latin script.
+    """
+    s = str(text or "")
+    if not s or detect_conversation_language(s) != "tenglish":
+        return s
+    mapping, pattern = _load_tenglish_phonetic_map()
+    return pattern.sub(lambda m: mapping.get(m.group(0).lower(), m.group(0)), s)
+
+
+def resolve_tts_voice_and_text(
+    text: str,
+    voice_name: str = DEFAULT_VOICE_ID,
+    language_mode: str = "auto",
+) -> Tuple[str, str, str]:
+    """Select the Edge-TTS voice and TTS-only spoken text for a given utterance."""
+    mode = str(language_mode or "auto").strip().lower()
+    if mode not in ("auto", "english", "telugu"):
+        mode = "auto"
+
+    voice_id = str(voice_name or DEFAULT_VOICE_ID).strip()
+    for key, p in VOICE_PRESETS.items():
+        if voice_id == key or voice_id == p["id"]:
+            voice_id = p["id"]
+            break
+    if voice_id == "en-IN-NeerjaExpressiveNeural":
+        voice_id = DEFAULT_VOICE_ID
+    if voice_id == WINDOWS_SAPI_VOICE_ID:
+        return WINDOWS_SAPI_VOICE_ID, text, "en-IN"
+
+    english_voice = DEFAULT_VOICE_ID if voice_id.startswith("te-") else voice_id
+    telugu_voice = voice_id if voice_id.startswith("te-") else "te-IN-ShrutiNeural"
+
+    lang = detect_conversation_language(text)
+    if lang == "telugu_script":
+        return telugu_voice, text, "te-IN"
+    if lang == "tenglish" and mode in ("auto", "telugu"):
+        spoken = prepare_tenglish_for_tts(text)
+        if TELUGU_SCRIPT_RE.search(spoken):
+            return telugu_voice, spoken, "te-IN"
+    lang_tag = "en-GB" if "en-GB" in english_voice else "en-IN"
+    return english_voice, text, lang_tag
+
 
 # Multilingual Whisper Silence Hallucination Filter List
 WHISPER_SILENCE_HALLUCINATIONS = {
@@ -114,6 +437,23 @@ WHISPER_SILENCE_HALLUCINATIONS = {
     "thanks for watching!",
     "thanks for watching.",
     "thank you for watching",
+    "thanks for listening",
+    "thank you for listening",
+    "subscribe to my channel",
+    "subscribe to the channel",
+    "see you in the next video",
+    "see you in the next one",
+    "don't forget to like",
+    "don t forget to like",
+    "captions by",
+    "transcribed by",
+    "translated by",
+    "mbc news",
+    "thank you bye",
+    "thank you goodbye",
+    "bye bye",
+    "you're welcome",
+    "you re welcome",
     "subtitles by",
     "subtitles by the amara.org community",
     "subtitles by the amara.org community.",
@@ -148,10 +488,68 @@ WHISPER_SILENCE_HALLUCINATIONS = {
 }
 
 
+def is_repetition_hallucination(text: str) -> bool:
+    """Detect STT repetition loops (single-word repeats or 2–6 word phrases repeated 3+ times)."""
+    if not text or not str(text).strip():
+        return False
+    norm = re.sub(r"[^\w\s'\u0C00-\u0C7F]", " ", str(text).lower()).strip()
+    norm = re.sub(r"\s+", " ", norm)
+    tokens = norm.split()
+    if len(tokens) < 3:
+        return False
+
+    # 1. Single-word loop: all identical (3+ tokens) or 4+ consecutive identical tokens
+    if len(set(tokens)) == 1:
+        return True
+    run = 1
+    for i in range(1, len(tokens)):
+        if tokens[i] == tokens[i - 1]:
+            run += 1
+            if run >= 4:
+                return True
+        else:
+            run = 1
+
+    # 2. Multi-word phrase loop (2–6 word phrases repeated 3+ times)
+    total = len(tokens)
+    for n in range(2, 7):
+        if total < n * 3:
+            break
+        # Contiguous triple repetition
+        for i in range(0, total - 3 * n + 1):
+            phrase = tokens[i:i + n]
+            if tokens[i + n:i + 2 * n] == phrase and tokens[i + 2 * n:i + 3 * n] == phrase:
+                return True
+        # Non-overlapping repetition covering >= 60% of the utterance
+        seen = set()
+        for i in range(0, total - n + 1):
+            key = tuple(tokens[i:i + n])
+            if key in seen:
+                continue
+            seen.add(key)
+            count = 0
+            j = 0
+            while j <= total - n:
+                if tuple(tokens[j:j + n]) == key:
+                    count += 1
+                    j += n
+                else:
+                    j += 1
+            if count >= 3 and (count * n) >= 0.60 * total:
+                return True
+
+    # 3. Very low lexical diversity on long utterances
+    if total >= 8 and (len(set(tokens)) / total) <= 0.30:
+        return True
+
+    return False
+
+
 def is_silence_hallucination(text: str) -> bool:
     """
     Checks if a transcript is a known Whisper silence/hallucination phrase,
-    or contains forbidden non-Latin / non-Telugu scripts, or is pure punctuation/single-word noise.
+    or contains forbidden non-Latin / non-Telugu scripts, or is a repetition loop
+    or pure punctuation/single-word noise.
     """
     if not text or not text.strip():
         return True
@@ -160,14 +558,27 @@ def is_silence_hallucination(text: str) -> bool:
     if has_forbidden_script(text):
         return True
 
-    # Normalize text (remove punctuation, lowercase, collapse whitespace)
+    # 2. Repetition loop check (both Telugu and Latin)
+    if is_repetition_hallucination(text):
+        return True
+
+    has_telugu = bool(TELUGU_SCRIPT_RE.search(text))
+
+    # Normalize text (keep Telugu Unicode range + matras intact when present)
+    if has_telugu:
+        norm = re.sub(r"[^\w\s\u0C00-\u0C7F]", " ", text.lower()).strip()
+        norm = re.sub(r"\s+", " ", norm)
+        if not norm:
+            return True
+        return False
+
     norm = re.sub(r"[^\w\s]", " ", text.lower()).strip()
     norm = re.sub(r"\s+", " ", norm)
 
     if not norm or len(norm) < 2:
         return True
 
-    # 2. Check against known multilingual hallucinations
+    # 3. Check against known multilingual hallucinations
     if norm in WHISPER_SILENCE_HALLUCINATIONS:
         return True
 
@@ -175,6 +586,17 @@ def is_silence_hallucination(text: str) -> bool:
     substring_hallucinations = (
         "thanks for watching",
         "thank you for watching",
+        "thanks for listening",
+        "thank you for listening",
+        "subscribe to my channel",
+        "subscribe to the channel",
+        "see you in the next video",
+        "see you in the next one",
+        "don t forget to like",
+        "captions by",
+        "transcribed by",
+        "translated by",
+        "mbc news",
         "subtitles by",
         "amara org",
         "please subscribe",
@@ -185,12 +607,15 @@ def is_silence_hallucination(text: str) -> bool:
         if sub in norm:
             return True
 
-    # 3. Drop single-word non-command noise
+    # 3. Drop repeated single-token artifacts and single-word non-command noise
     words = norm.split()
+    if len(words) >= 4 and len(set(words)) == 1:
+        return True
     if len(words) == 1:
         allowed_single_words = {
             "yes", "no", "stop", "mute", "unmute", "pause", "resume",
-            "next", "back", "play", "news", "weather", "help", "status", "lock", "vega"
+            "next", "back", "play", "news", "weather", "help", "status", "lock", "vega",
+            "cheppu", "sare", "avunu", "vaddu", "ledhu", "ledu", "aapu", "chudu",
         }
         if words[0] not in allowed_single_words:
             return True
@@ -506,7 +931,12 @@ def _synthesize_windows_sapi(text: str) -> bytes:
             pass
 
 
-def synthesize_speech(text: str, voice_name: str = DEFAULT_VOICE_ID, persona_mode: str = "friend") -> Dict[str, Any]:
+def synthesize_speech(
+    text: str,
+    voice_name: str = DEFAULT_VOICE_ID,
+    persona_mode: str = "friend",
+    language_mode: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Synthesizes clean speech via edge-tts.
     Use Windows SAPI when explicitly selected or when the machine is offline. Browser speech
@@ -516,28 +946,13 @@ def synthesize_speech(text: str, voice_name: str = DEFAULT_VOICE_ID, persona_mod
     if not clean_text:
         return {"ok": False, "error": "Empty text for speech"}
 
-    # Resolve voice ID from preset or use directly
-    voice_id = voice_name
-    for key, p in VOICE_PRESETS.items():
-        if voice_name == key or voice_name == p["id"]:
-            voice_id = p["id"]
-            break
-
-    # Normalize any legacy expressive voice to verified stable neural voice
-    if voice_id == "en-IN-NeerjaExpressiveNeural":
-        voice_id = "en-IN-NeerjaNeural"
-
-    # A te-IN voice synthesizes nothing for pure Latin text (Edge-TTS answers "No audio was
-    # received"): an English reply keeps a valid Indian English voice instead of failing.
-    if str(voice_id).startswith("te-") and not TELUGU_SCRIPT_RE.search(clean_text):
+    resolved_mode = str(language_mode or "auto").strip().lower()
+    voice_id, spoken_text, lang_tag = resolve_tts_voice_and_text(
+        clean_text, voice_name=voice_name, language_mode=resolved_mode,
+    )
+    # Defense in depth: a te-* neural voice must never receive pure Latin text.
+    if str(voice_id).startswith("te-") and not TELUGU_SCRIPT_RE.search(spoken_text) and not TELUGU_SCRIPT_RE.search(clean_text):
         voice_id = DEFAULT_VOICE_ID
-
-    # Determine language tag for browser speech synthesis fallback
-    lang_tag = "en-IN"
-    if "te-IN" in voice_id:
-        lang_tag = "te-IN"
-    elif "en-GB" in voice_id:
-        lang_tag = "en-GB"
 
     # Hermetic CI Mode / Offline Check
     if os.environ.get("VEGA_CI_MODE") == "1":
@@ -548,6 +963,7 @@ def synthesize_speech(text: str, voice_name: str = DEFAULT_VOICE_ID, persona_mod
             "browser_fallback_allowed": True,
             "use_browser_tts": True,
             "text": clean_text,
+            "spoken_text": spoken_text,
             "voice": voice_id,
             "lang": lang_tag,
             "notice": "CI Mode hermetic speech fallback.",
@@ -603,7 +1019,7 @@ def synthesize_speech(text: str, voice_name: str = DEFAULT_VOICE_ID, persona_mod
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            audio_bytes = loop.run_until_complete(_synthesize_edge_tts_with_retry(clean_text, voice_id))
+            audio_bytes = loop.run_until_complete(_synthesize_edge_tts_with_retry(spoken_text, voice_id))
         finally:
             try:
                 loop.close()
@@ -619,6 +1035,7 @@ def synthesize_speech(text: str, voice_name: str = DEFAULT_VOICE_ID, persona_mod
                 "format": "audio/mp3",
                 "voice": voice_id,
                 "text": clean_text,
+                "spoken_text": spoken_text,
                 "use_browser_tts": False,
             }
         else:
@@ -687,6 +1104,7 @@ def transcribe_audio_groq(
     filename: str = "audio.webm",
     language: str = "auto",
     prompt: Optional[str] = None,
+    prefer_v3: bool = False,
 ) -> Dict[str, Any]:
     """
     Transcribes microphone audio via Groq Whisper (whisper-large-v3-turbo),
@@ -755,9 +1173,10 @@ def transcribe_audio_groq(
             "temperature": "0.0",
         }
         hint_prompt = str(
-            prompt or "Hey Vega. Brave, Chrome, YouTube, Gmail, VS Code, Vega IDE, WhatsApp, Lab Log, "
-                      "Kubernetes, Docker, Python. open chey, open chesi, play chey, oka Telugu song, "
-                      "em song idhi, pampandi."
+            prompt or "Hey Vega, ela unnav, em chestunnav, volume penchu, volume tagginchu, "
+                      "song pause chey, em song idhi, screen lo em undi, oka help kavali, cheppu. "
+                      "Brave, Chrome, YouTube, Gmail, VS Code, Vega IDE, WhatsApp, Lab Log, "
+                      "Kubernetes, Docker, Python. open chey, open chesi, play chey, oka Telugu song, pampandi."
         ).strip()
         if hint_prompt:
             data["prompt"] = hint_prompt[:440]
@@ -766,7 +1185,10 @@ def transcribe_audio_groq(
         elif lang_norm in ("en", "english", "en-in", "en-us"):
             data["language"] = "en"
 
-        models = ("whisper-large-v3-turbo", "whisper-large-v3")
+        if prefer_v3 or lang_norm in ("te", "telugu"):
+            models = ("whisper-large-v3", "whisper-large-v3-turbo")
+        else:
+            models = ("whisper-large-v3-turbo", "whisper-large-v3")
         timeout = httpx.Timeout(10.0, connect=4.0)
         last_error = "Groq Whisper did not return a response."
         retry_attempted = False
@@ -790,10 +1212,11 @@ def transcribe_audio_groq(
                     detected_language = str(result.get("language") or "").strip().lower()
                     language_base = detected_language.split("-", 1)[0]
                     is_supported_language = language_base in ("en", "te", "english", "telugu")
+                    has_telugu_script = bool(TELUGU_SCRIPT_RE.search(text))
                     short_text = len(text) <= 80 and len(text.split()) <= 8
                     has_european_diacritics = bool(re.search(r"[áéíóúðþöü]", text, re.IGNORECASE))
                     unsupported_detected_language = bool(detected_language) and not is_supported_language
-                    if lang_norm == "auto" and not retry_attempted and (
+                    if lang_norm == "auto" and not retry_attempted and not has_telugu_script and (
                         unsupported_detected_language or (short_text and has_european_diacritics)
                     ):
                         retry_attempted = True
@@ -811,6 +1234,22 @@ def transcribe_audio_groq(
                             continue
                         result = retry_resp.json()
                         text = (result.get("text") or "").strip()
+                    raw_segments = result.get("segments")
+                    if isinstance(raw_segments, list) and raw_segments:
+                        def _segment_is_suspect(seg: Any) -> bool:
+                            if not isinstance(seg, dict):
+                                return False
+                            nsp = float(seg.get("no_speech_prob", 0) or 0)
+                            alp = float(seg.get("avg_logprob", 0) or 0)
+                            cr = float(seg.get("compression_ratio", 0) or 0)
+                            return nsp > 0.60 or alp < -1.1 or cr > 2.4
+
+                        if all(_segment_is_suspect(seg) for seg in raw_segments):
+                            return {
+                                "ok": False,
+                                "hallucination_filtered": True,
+                                "error": "Low-confidence or looping STT segment filtered.",
+                            }
                     if is_silence_hallucination(text):
                         return {
                             "ok": False,

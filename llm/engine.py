@@ -1577,6 +1577,15 @@ def chat_get(
         except Exception:
             pass
 
+    # Mirror English / Tenglish / Telugu script naturally for direct engine calls
+    if text_prompt and "[LANGUAGE MIRRORING" not in (system_instruction or ""):
+        try:
+            from voice.friend_voice import build_language_mirroring_instruction
+            mirror = build_language_mirroring_instruction(text_prompt)
+            system_instruction = f"{system_instruction or ''}\n\n{mirror}".strip()
+        except Exception:
+            pass
+
     return generate_for_task(
         prompt=text_prompt,
         task_type=task_type,

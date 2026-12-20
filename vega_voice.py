@@ -146,6 +146,7 @@ class Mouth:
         # Telugu voice: translate the answer to Telugu (Google Translate) and speak it with
         # Microsoft's free neural Telugu voice. Needs internet; falls back to English if it fails.
         self.telugu = False
+        self.language_mode = "auto"
         self.telugu_voice = "te-IN-ShrutiNeural"
         self.english_voice = "en-IN-NeerjaNeural"
         self.use_local_sapi = False
@@ -208,7 +209,9 @@ class Mouth:
         try:
             import json
             with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "telugu_cache.json"), encoding="utf-8") as f:
-                cls._te_cache.update(json.load(f))
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                cls._te_cache.update({k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)})
         except Exception:
             pass
         cls._te_cache.setdefault("", "")
@@ -217,9 +220,20 @@ class Mouth:
     def _te_cache_save(cls):
         try:
             import json
-            items = list(cls._te_cache.items())[-400:]  # keep the newest 400 sentences
-            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "telugu_cache.json"), "w", encoding="utf-8") as f:
-                json.dump(dict(items), f, ensure_ascii=False)
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telugu_cache.json")
+            extra = {}
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        disk = json.load(f)
+                    if isinstance(disk, dict):
+                        extra = {k: v for k, v in disk.items() if not isinstance(v, str)}
+                except Exception:
+                    extra = {}
+            items = dict(list(cls._te_cache.items())[-400:])  # keep the newest 400 sentences
+            items.update(extra)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(items, f, ensure_ascii=False)
         except Exception:
             pass
 
@@ -371,6 +385,17 @@ class Mouth:
         Returns the Edge-TTS voice that actually spoke (None on the offline Windows fallback)."""
         original = text
         if not re.search(r"[\u0C00-\u0C7F]", text):
+            # Fast local TTS-only phonetic preprocessor for Romanized Tenglish replies (zero latency).
+            if self.language_mode != "english":
+                try:
+                    from voice.friend_voice import detect_conversation_language, prepare_tenglish_for_tts
+                    if detect_conversation_language(text) == "tenglish":
+                        phonetic = prepare_tenglish_for_tts(text)
+                        if re.search(r"[\u0C00-\u0C7F]", phonetic):
+                            text = phonetic
+                except Exception:
+                    pass
+        if not re.search(r"[\u0C00-\u0C7F]", text):
             if not self.telugu:  # Telugu output is not explicitly on: quietly use the English voice
                 return self._speak_english(text)
             try:  # explicit Telugu output: translate the reply to Telugu first
@@ -483,7 +508,14 @@ class Mouth:
             if IS_WINDOWS and self.use_local_sapi:
                 self._speak_windows(text)
                 return
-            if IS_WINDOWS and (self.telugu if lang is None else lang == "te"):
+            use_telugu = self.telugu if lang is None else (lang == "te")
+            if lang is None and not use_telugu and self.language_mode == "auto":
+                try:
+                    from voice.friend_voice import detect_conversation_language
+                    use_telugu = detect_conversation_language(text) in ("telugu_script", "tenglish")
+                except Exception:
+                    pass
+            if IS_WINDOWS and use_telugu:
                 telugu_script = bool(re.search(r"[\u0C00-\u0C7F]", text))
                 try:
                     used = self._speak_telugu(text)
@@ -694,9 +726,10 @@ class Ears:
                 for s in segs:
                     nsp = float(getattr(s, "no_speech_prob", 0) or 0)
                     alp = float(getattr(s, "avg_logprob", 0) or 0)
-                    if nsp > 0.60 or alp < -1.1:
+                    cr = float(getattr(s, "compression_ratio", 0) or 0)
+                    if nsp > 0.60 or alp < -1.1 or cr > 2.4:
                         log_problem(f"cmd: dropped hallucination \"{s.text.strip()[:50]}\" "
-                                    f"(no_speech={nsp:.2f}, logprob={alp:.2f})")
+                                    f"(no_speech={nsp:.2f}, logprob={alp:.2f}, compression={cr:.2f})")
                         continue
                     txt = s.text.strip()
                     try:
@@ -799,6 +832,13 @@ class Ears:
             return ""
         groq_text = self.transcribe_groq(audio, prompt=prompt, timeout=groq_timeout)
         if groq_text:
+            try:
+                from voice.friend_voice import is_silence_hallucination
+                if is_silence_hallucination(groq_text):
+                    log_problem(f"command: dropped groq hallucination/repetition “{groq_text[:50]}”")
+                    return ""
+            except Exception:
+                pass
             return groq_text
         self.last_backend = "local_whisper"
         name = self.main_model_name()
@@ -815,7 +855,17 @@ class Ears:
                 if use_fast:
                     segments, _ = self.model(self.wake_model_name).transcribe(
                         clean_audio, language="en", beam_size=5, vad_filter=True, initial_prompt=prompt or self.hint)
-                    out["text"] = " ".join(s.text.strip() for s in segments).strip()
+                    kept = []
+                    for s in segments:
+                        nsp = float(getattr(s, "no_speech_prob", 0) or 0)
+                        alp = float(getattr(s, "avg_logprob", 0) or 0)
+                        cr = float(getattr(s, "compression_ratio", 0) or 0)
+                        if nsp > 0.60 or alp < -1.1 or cr > 2.4:
+                            log_problem(f"cmd(fast): dropped hallucination \"{s.text.strip()[:50]}\" "
+                                        f"(no_speech={nsp:.2f}, logprob={alp:.2f}, compression={cr:.2f})")
+                            continue
+                        kept.append(s.text.strip())
+                    out["text"] = " ".join(kept).strip()
                     self.last_lang = "en"
                 else:
                     out["text"] = self._words(clean_audio, False, prompt)
@@ -951,6 +1001,8 @@ def drop_filler(text):
             return ""
     except Exception:
         pass
+    if re.search(r"[\u0C00-\u0C7F]", text or ""):
+        return text
     t = re.sub(r"[^a-z' ]", "", (text or "").lower()).strip()
     # Drop if it exactly matches a known hallucination
     if t in WHISPER_HALLUCINATIONS:
@@ -958,7 +1010,9 @@ def drop_filler(text):
     # Drop very short clips (1 word): almost never a real command, usually noise
     if len(t.split()) == 1 and t not in {"yes", "no", "stop", "mute", "unmute", "pause",
                                           "next", "back", "play", "news", "weather",
-                                          "screenshot", "battery", "lock", "diary", "vega"}:
+                                          "screenshot", "battery", "lock", "diary", "vega",
+                                          "cheppu", "sare", "avunu", "vaddu", "ledhu", "ledu",
+                                          "aapu", "chudu"}:
         return ""
     return text
 
@@ -1339,10 +1393,11 @@ class WakeListener(threading.Thread):
         if loud_secs < 0.35:  # click, tap, or tiny blip, not a spoken command (allow brief commands like 'open brave' or 'mute')
             return
 
-        # Check overall audio RMS energy - reject pure silence / ambient hum
+        # Check overall audio RMS energy and peak - reject pure silence / faint ambient hum
         try:
             overall_rms = float(np.sqrt(np.mean(audio ** 2)))
-            if overall_rms < 0.005:
+            peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+            if overall_rms < 0.012 or peak < 0.025:
                 return
         except Exception:
             pass
@@ -1412,17 +1467,18 @@ class WakeListener(threading.Thread):
         text = g if g else self._abortable_call(self.ears.transcribe_command, audio)
         if self.paused.is_set():  # manual mic took over: drop this turn, never hold the mic open
             return
+        has_telugu = bool(re.search(r"[\u0C00-\u0C7F]", text or ""))
         t = _norm(text)
-        if not t or t in self.JUNK:
+        if (not has_telugu and not t) or (t and t in self.JUNK):
             return
         # Also drop if it matches known Whisper hallucinations
-        if t in {_norm(h) for h in WHISPER_HALLUCINATIONS if h}:
+        if not has_telugu and t in {_norm(h) for h in WHISPER_HALLUCINATIONS if h}:
             log_problem(f"direct: dropped hallucination: '{t[:60]}'")
             return
         try:
-            from voice.friend_voice import is_silence_hallucination
-            if is_silence_hallucination(text):
-                log_problem(f"direct: dropped silence/script hallucination: '{text[:60]}'")
+            from voice.friend_voice import is_silence_hallucination, is_self_echo
+            if is_silence_hallucination(text) or is_self_echo(text):
+                log_problem(f"direct: dropped silence/repetition/echo: '{text[:60]}'")
                 return
         except Exception:
             pass
@@ -1456,6 +1512,13 @@ class WakeListener(threading.Thread):
                     beep("wake")
                 self.notify_wake(audio)
                 return
+            # Require basic agreement between the fast pre-check and full pass for non-wake open-window speech
+            if not has_telugu and not is_system_command(text) and t not in self.SINGLE_WORD_COMMANDS:
+                quick_content = {w for w in quick_words if w not in FILLERS and len(w) >= 3}
+                text_content = {w for w in t.split() if w not in FILLERS and len(w) >= 3}
+                if _sim(quick, t) < 0.45 and not (quick_content & text_content):
+                    log_problem(f"direct: dropped uncorrelated ambient transcript (quick='{quick[:40]}', full='{t[:40]}')")
+                    return
         if self.voice_score:
             try:
                 got = self.voice_score(audio)

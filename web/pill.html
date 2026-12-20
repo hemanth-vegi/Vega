@@ -12,20 +12,47 @@
   <!-- Always-on-top frameless floating pill: one horizontal bar docked above the taskbar.
        Everything here talks only to Vega's loopback server. -->
   <main id="pill" class="pill" data-state="ready" role="status" aria-label="Vega floating pill">
+    <div class="pill-border-shimmer" aria-hidden="true"></div>
 
     <!-- LEFT: dedicated native drag handle and live state indicator -->
     <div id="pill-orb" class="pill-orb" title="Drag to move; double-click to re-center">
-      <svg class="orb-mark" viewBox="0 0 512 512" aria-hidden="true">
+      <svg class="orb-mark companion-orb" viewBox="0 0 44 44" aria-hidden="true">
         <defs>
-          <linearGradient id="pill-infinity-gradient" x1="0" x2="1" y1="0" y2="0">
-            <stop offset="0" stop-color="#e11d48"></stop>
-            <stop offset="0.55" stop-color="#f43f5e"></stop>
-            <stop offset="1" stop-color="#fb7185"></stop>
+          <radialGradient id="companion-aura-grad" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#f07c5a" stop-opacity="0.72"></stop>
+            <stop offset="52%" stop-color="#e25d49" stop-opacity="0.34"></stop>
+            <stop offset="100%" stop-color="#e25d49" stop-opacity="0"></stop>
+          </radialGradient>
+          <linearGradient id="companion-shell-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#261b1f"></stop>
+            <stop offset="100%" stop-color="#120d10"></stop>
           </linearGradient>
+          <linearGradient id="companion-rim-grad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="rgba(255, 226, 214, 0.34)"></stop>
+            <stop offset="100%" stop-color="rgba(226, 93, 73, 0.42)"></stop>
+          </linearGradient>
+          <radialGradient id="companion-core-grad" cx="38%" cy="34%" r="68%">
+            <stop offset="0%" stop-color="#ffb28a"></stop>
+            <stop offset="40%" stop-color="#f07c5a"></stop>
+            <stop offset="76%" stop-color="#e25d49"></stop>
+            <stop offset="100%" stop-color="#96292f"></stop>
+          </radialGradient>
+          <radialGradient id="companion-sheen-grad" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="rgba(255, 246, 242, 0.52)"></stop>
+            <stop offset="100%" stop-color="rgba(255, 246, 242, 0)"></stop>
+          </radialGradient>
         </defs>
-        <path d="M78 256c44-82 104-122 164-37 7 10 11 22 14 37 3 15 7 27 14 37 60 85 120 45 164-37-44-82-104-122-164-37-7 10-11 22-14 37-3 15-7 27-14 37-60 85-120 45-164-37Z"
-              fill="none" stroke="url(#pill-infinity-gradient)" stroke-width="31"
-              stroke-linecap="round" stroke-linejoin="round"></path>
+        <g class="companion-float-group">
+          <circle class="companion-aura" cx="22" cy="22" r="18" fill="url(#companion-aura-grad)"></circle>
+          <circle class="companion-bloom" cx="22" cy="22" r="16" fill="none" stroke="#f07c5a" stroke-width="2"></circle>
+          <circle class="companion-shell" cx="22" cy="22" r="13.6" fill="url(#companion-shell-grad)" stroke="url(#companion-rim-grad)" stroke-width="1.2"></circle>
+          <circle class="companion-core" cx="22" cy="22" r="10.4" fill="url(#companion-core-grad)"></circle>
+          <ellipse class="companion-sheen" cx="18.4" cy="17" rx="4.2" ry="2.1" transform="rotate(-24 18.4 17)" fill="url(#companion-sheen-grad)"></ellipse>
+          <g class="companion-eyes">
+            <rect class="companion-eye companion-eye-left" x="16.3" y="19.5" width="3.1" height="4.8" rx="1.55" fill="#fff7f4"></rect>
+            <rect class="companion-eye companion-eye-right" x="24.6" y="19.5" width="3.1" height="4.8" rx="1.55" fill="#fff7f4"></rect>
+          </g>
+        </g>
       </svg>
       <span class="orb-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
     </div>

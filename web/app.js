@@ -238,6 +238,83 @@ document.addEventListener("DOMContentLoaded", () => {
   const speechModelSelect = document.getElementById("speech-model-select");
   const transcriptionStatus = document.getElementById("transcription-status");
   const startupToggle = document.getElementById("startup-toggle-check");
+  const appContainer = document.getElementById("app-container");
+  const chatMain = document.getElementById("chat-main");
+  const sidebarBrand = document.getElementById("sidebar-brand");
+  const sidebarCollapseBtn = document.getElementById("sidebar-collapse-btn");
+  const sidebarSearchToggleBtn = document.getElementById("sidebar-search-toggle-btn");
+  const sidebarSearchBox = document.getElementById("sidebar-search-box");
+  const sidebarMeetingNoteBtn = document.getElementById("sidebar-meeting-note-btn");
+  const sidebarMeetingBadge = document.getElementById("sidebar-meeting-badge");
+  const sidebarFlashcardsBtn = document.getElementById("sidebar-flashcards-btn");
+  const sidebarStatusLabel = document.getElementById("sidebar-status-label");
+  const composerPlusBtn = document.getElementById("composer-plus-btn");
+  const composerPlusPopover = document.getElementById("composer-plus-popover");
+  const composerDeepThinkBtn = document.getElementById("composer-deep-think-btn");
+  const composerCaptureScreenBtn = document.getElementById("composer-capture-screen-btn");
+  const composerActiveChips = document.getElementById("composer-active-chips");
+  const popoverOpenSettingsBtn = document.getElementById("popover-open-settings-btn");
+  let deepThinkActive = false;
+
+  function setTranscriptionStatus(text, active) {
+    if (!transcriptionStatus) return;
+    transcriptionStatus.textContent = text || "";
+    transcriptionStatus.classList.toggle("is-active", !!active && !!text);
+  }
+
+  function syncComposerTypingState() {
+    if (!inputContainer || !promptInput) return;
+    inputContainer.classList.toggle("is-typing", promptInput.value.trim().length > 0);
+  }
+
+  function renderComposerActiveChips() {
+    if (!composerActiveChips) return;
+    const chips = [];
+    if (deepThinkActive) {
+      chips.push({ id: "deep_think", label: "Deep Think", onRemove: () => {
+        deepThinkActive = false;
+        if (composerDeepThinkBtn) composerDeepThinkBtn.classList.remove("is-active");
+        renderComposerActiveChips();
+      }});
+    }
+    if (composerDeepThinkBtn) composerDeepThinkBtn.classList.toggle("is-active", deepThinkActive);
+    if (chips.length === 0) {
+      composerActiveChips.innerHTML = "";
+      composerActiveChips.classList.add("hidden");
+      return;
+    }
+    composerActiveChips.classList.remove("hidden");
+    composerActiveChips.innerHTML = "";
+    chips.forEach(c => {
+      const el = document.createElement("span");
+      el.className = "composer-mode-chip";
+      const lbl = document.createElement("span");
+      lbl.textContent = c.label;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.textContent = "×";
+      rm.title = `Disable ${c.label}`;
+      rm.setAttribute("aria-label", `Remove ${c.label}`);
+      rm.addEventListener("click", c.onRemove);
+      el.appendChild(lbl);
+      el.appendChild(rm);
+      composerActiveChips.appendChild(el);
+    });
+  }
+
+  function closeComposerPlusPopover() {
+    if (composerPlusPopover) composerPlusPopover.classList.add("hidden");
+    if (composerPlusBtn) composerPlusBtn.setAttribute("aria-expanded", "false");
+  }
+
+  function toggleSidebarCollapsed(forceState) {
+    if (!sidebar) return;
+    const willCollapse = typeof forceState === "boolean"
+      ? forceState
+      : !sidebar.classList.contains("collapsed");
+    sidebar.classList.toggle("collapsed", willCollapse);
+    if (appContainer) appContainer.classList.toggle("sidebar-collapsed", willCollapse);
+  }
 
   // Lock Screen Modal Elements & Functions (Hoisted for zero-race initialization)
   const lockScreenModal = document.getElementById("lock-screen-modal");
@@ -350,7 +427,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (modelBadgeText) modelBadgeText.textContent = "Online (Gemini)";
 
     const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
-    if (composerCaption) composerCaption.textContent = "Say “Hey Vega” · Talk: Ctrl+Alt+V · Open: Ctrl+Alt+Space";
+    if (composerCaption) composerCaption.textContent = "Say “Hey Vega” · Ctrl+Alt+K for quick pill";
     if (modelBadge) modelBadge.className = "badge online";
 
     const messages = document.getElementById("messages-list");
@@ -384,7 +461,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     updateStatusBadge(readyText, "ready");
     const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
-    if (composerCaption) composerCaption.textContent = "Say “Hey Vega” · Talk: Ctrl+Alt+V · Open: Ctrl+Alt+Space";
+    if (composerCaption) composerCaption.textContent = "Say “Hey Vega” · Ctrl+Alt+K for quick pill";
     refreshChatList();
     loadProjects();
     loadLabLog();
@@ -457,6 +534,7 @@ document.addEventListener("DOMContentLoaded", () => {
   promptInput.addEventListener("input", () => {
     promptInput.style.height = "auto";
     promptInput.style.height = Math.min(promptInput.scrollHeight, 160) + "px";
+    syncComposerTypingState();
   });
 
   // Keyboard shortcut: Enter to send, Shift+Enter for newline.
@@ -544,11 +622,11 @@ document.addEventListener("DOMContentLoaded", () => {
           }
         } else if (type === "wake" || type === "wake_word_detected") {
           updateStatusBadge("Yes? I'm listening…", "listening");
-          if (transcriptionStatus) transcriptionStatus.textContent = "Listening… speaking will auto-send your command.";
+          setTranscriptionStatus("Listening… speaking will auto-send your command.", true);
         } else if (type === "voice_input") {
           if (!data.chat_id || data.chat_id === activeChatId || !activeChatId) appendMessage("you", data.text);
           updateStatusBadge("Thinking…", "thinking");
-          if (transcriptionStatus) transcriptionStatus.textContent = "Hands-free voice active · auto-sending commands";
+          setTranscriptionStatus("Hands-free voice active · auto-sending commands", false);
         } else if (type === "voice_response") {
           if (!data.chat_id || data.chat_id === activeChatId || !activeChatId) appendMessage("assistant", data.text, data.source_label, data.model || null);
           if (data.model) updateBrainTelemetry(data.model);
@@ -632,11 +710,17 @@ document.addEventListener("DOMContentLoaded", () => {
   connectEventStream();
 
   function updateStatusBadge(text, badgeClass) {
+    const miniPill = document.getElementById("mini-pill-btn");
     if (appIsLocked) {
       currentBadgeState = "locked";
       syncComposerWave();
       if (statusBadgeText) statusBadgeText.textContent = "Locked";
-      if (statusBadge) statusBadge.className = "status-compact-pill locked";
+      if (statusBadge) statusBadge.className = "status-compact-pill locked sr-only";
+      if (sidebarStatusLabel) sidebarStatusLabel.textContent = "Locked";
+      if (miniPill) {
+        miniPill.dataset.voiceState = "locked";
+        miniPill.title = "Quick Pill (Ctrl+Alt+K) · Locked";
+      }
       const modelBadge = document.getElementById("model-badge");
       const modelBadgeText = document.getElementById("model-badge-text");
       if (modelBadgeText) modelBadgeText.textContent = "Locked";
@@ -646,7 +730,12 @@ document.addEventListener("DOMContentLoaded", () => {
     currentBadgeState = badgeClass || "ready";
     syncComposerWave();
     if (statusBadgeText) statusBadgeText.textContent = text;
-    if (statusBadge) statusBadge.className = `status-compact-pill ${badgeClass || "ready"}`;
+    if (statusBadge) statusBadge.className = `status-compact-pill ${badgeClass || "ready"} sr-only`;
+    if (sidebarStatusLabel) sidebarStatusLabel.textContent = text;
+    if (miniPill) {
+      miniPill.dataset.voiceState = currentBadgeState;
+      miniPill.title = `Quick Pill (Ctrl+Alt+K) · ${text}`;
+    }
   }
 
   // A small grey line in the chat (reminders, "phone connected", warnings). Not saved in the chat.
@@ -780,6 +869,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // New Chat
   newChatBtn.addEventListener("click", () => {
+    setAppMode("chat");
     fetch("/api/chat/new", { method: "POST" })
       .then(r => r.json())
       .then(chat => {
@@ -854,7 +944,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!isRecording) {
       startRecording();
     } else {
-      if (transcriptionStatus) transcriptionStatus.textContent = "Transcribing speech… auto-sending now.";
+      setTranscriptionStatus("Transcribing speech… auto-sending now.", true);
       fetch("/api/mic/stop", { method: "POST" });  // "I'm done talking"
     }
   }
@@ -869,7 +959,7 @@ document.addEventListener("DOMContentLoaded", () => {
     micBtn.classList.add("recording");
     micBtn.title = "Listening... speak now (click again when you're done)";
     updateStatusBadge("Listening… speak now", "listening");
-    if (transcriptionStatus) transcriptionStatus.textContent = "Listening… speak clearly, then pause to auto-send.";
+    setTranscriptionStatus("Listening… speak clearly, then pause to auto-send.", true);
 
     fetch("/api/mic/start", { method: "POST" })
       .then(r => r.json())
@@ -880,22 +970,20 @@ document.addEventListener("DOMContentLoaded", () => {
           promptInput.value = res.text;
           promptInput.dispatchEvent(new Event("input", { bubbles: true }));
           transcriptReviewActive = false;
-          if (transcriptionStatus) {
-            transcriptionStatus.textContent = "Transcribing complete · auto-sending command";
-          }
+          setTranscriptionStatus("Transcribing complete · auto-sending command", false);
           // [AUTO-SEND] Automatically submit/dispatch without waiting for manual Enter keypress
           handleSend(true);
         } else if (res && res.error) {
-          if (transcriptionStatus) transcriptionStatus.textContent = "Voice capture failed — click mic to retry.";
+          setTranscriptionStatus("Voice capture failed — click mic to retry.", true);
           appendNotice("Microphone problem: " + res.error + " (Click mic to retry.)", "warn");
         } else {
-          if (transcriptionStatus) transcriptionStatus.textContent = "No speech caught — click mic to try again.";
+          setTranscriptionStatus("No speech caught — click mic to try again.", true);
           appendNotice("I didn't hear anything. Press the mic and try again, a bit closer.");
         }
       })
       .catch(() => {
         stopRecording();
-        if (transcriptionStatus) transcriptionStatus.textContent = "Voice capture interrupted — click mic to retry.";
+        setTranscriptionStatus("Voice capture interrupted — click mic to retry.", true);
       });
   }
 
@@ -955,6 +1043,11 @@ document.addEventListener("DOMContentLoaded", () => {
     meetingNoteActive = false;
     if (meetingNoteBanner) meetingNoteBanner.classList.remove("recording");
     if (meetingNoteBtn) meetingNoteBtn.textContent = "Start AI Meeting Note";
+    if (sidebarMeetingNoteBtn) sidebarMeetingNoteBtn.classList.remove("is-recording");
+    if (sidebarMeetingBadge) {
+      sidebarMeetingBadge.classList.add("hidden");
+      sidebarMeetingBadge.textContent = "REC";
+    }
   }
 
   async function startMeetingNoteRecording() {
@@ -1011,12 +1104,20 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       if (meetingNoteBtn) meetingNoteBtn.textContent = "Stop AI Meeting Note";
       if (meetingNoteStatus) meetingNoteStatus.textContent = "Recording AI Meeting Note · 00:00";
+      if (sidebarMeetingNoteBtn) sidebarMeetingNoteBtn.classList.add("is-recording");
+      if (sidebarMeetingBadge) {
+        sidebarMeetingBadge.classList.remove("hidden");
+        sidebarMeetingBadge.textContent = "00:00";
+      }
 
       meetingTimerInterval = setInterval(() => {
         if (!meetingNoteActive) return;
         const elapsed = formatMeetingDuration(Date.now() - meetingStartTs);
         if (meetingNoteStatus) {
           meetingNoteStatus.textContent = `Recording AI Meeting Note · ${elapsed}`;
+        }
+        if (sidebarMeetingBadge) {
+          sidebarMeetingBadge.textContent = elapsed;
         }
       }, 1000);
     } catch (err) {
@@ -1125,9 +1226,11 @@ document.addEventListener("DOMContentLoaded", () => {
     attachmentPillsList.innerHTML = "";
     attachedItems.forEach((item, idx) => {
       const pill = document.createElement("div");
-      pill.className = "attachment-pill";
+      const isThumbImage = !!(item.isImage && item.dataUrl);
+      pill.className = `attachment-pill ${isThumbImage ? "is-image" : "is-file"}`;
+      pill.title = `${item.name} (${item.error || (item.loaded ? formatBytes(item.size) : "Reading…")})`;
 
-      if (item.isImage && item.dataUrl) {
+      if (isThumbImage) {
         const thumb = document.createElement("img");
         thumb.className = "attachment-thumb";
         thumb.src = item.dataUrl;
@@ -1138,29 +1241,32 @@ document.addEventListener("DOMContentLoaded", () => {
         icon.className = "file-icon";
         icon.textContent = item.isPdf ? "PDF" : (item.isImage ? "IMG" : "FILE");
         pill.appendChild(icon);
+
+        const info = document.createElement("div");
+        info.className = "pill-info";
+
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "pill-name";
+        nameSpan.textContent = item.name;
+        nameSpan.title = item.name;
+        info.appendChild(nameSpan);
+
+        const sizeSpan = document.createElement("span");
+        sizeSpan.className = "pill-size";
+        sizeSpan.textContent = item.error || (item.loaded ? formatBytes(item.size) : `Reading ${formatBytes(item.size)}…`);
+        info.appendChild(sizeSpan);
+
+        pill.appendChild(info);
       }
 
-      const info = document.createElement("div");
-      info.className = "pill-info";
-
-      const nameSpan = document.createElement("span");
-      nameSpan.className = "pill-name";
-      nameSpan.textContent = item.name;
-      nameSpan.title = item.name;
-      info.appendChild(nameSpan);
-
-      const sizeSpan = document.createElement("span");
-      sizeSpan.className = "pill-size";
-      sizeSpan.textContent = item.error || (item.loaded ? formatBytes(item.size) : `Reading ${formatBytes(item.size)}…`);
-      info.appendChild(sizeSpan);
-
-      pill.appendChild(info);
-
       const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
       rmBtn.className = "remove-pill-btn";
-      rmBtn.textContent = "✕";
+      rmBtn.textContent = "×";
       rmBtn.title = `Remove ${item.name}`;
-      rmBtn.addEventListener("click", () => {
+      rmBtn.setAttribute("aria-label", `Remove ${item.name}`);
+      rmBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
         attachedItems.splice(idx, 1);
         renderAttachmentPills();
       });
@@ -1170,7 +1276,10 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  attachBtn.addEventListener("click", () => fileInput.click());
+  attachBtn.addEventListener("click", () => {
+    closeComposerPlusPopover();
+    fileInput.click();
+  });
 
   fileInput.addEventListener("change", (e) => {
     if (e.target.files && e.target.files.length) {
@@ -1183,7 +1292,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const chatAttachPdfBtn = document.getElementById("chat-attach-pdf-btn");
   const chatPdfFileInput = document.getElementById("chat-pdf-file-input");
   if (chatAttachPdfBtn && chatPdfFileInput) {
-    chatAttachPdfBtn.addEventListener("click", () => chatPdfFileInput.click());
+    chatAttachPdfBtn.addEventListener("click", () => {
+      closeComposerPlusPopover();
+      chatPdfFileInput.click();
+    });
     chatPdfFileInput.addEventListener("change", async (e) => {
       const file = e.target.files && e.target.files[0];
       if (!file) return;
@@ -1512,19 +1624,32 @@ document.addEventListener("DOMContentLoaded", () => {
     if (status.active_cloud_provider) window.vegaActiveCloudProvider = status.active_cloud_provider;
     const configured = new Set(status.configured_providers || []);
     const states = status.provider_states || {};
+    const keysMap = status.keys || {};
+    const hasAnyCloudKey =
+      status.has_cloud_key === true ||
+      configured.size > 0 ||
+      Object.entries(keysMap).some(([k, v]) => k !== "telegram" && Boolean(v));
     const enabledProviders = new Set(status.brain_options);
     VEGA_MODELS = modelCatalog.filter(model =>
       !["cerebras", "mistral", "cohere", "cloudflare", "zai"].includes(model.provider) || enabledProviders.has(model.provider)
     ).map(model => {
-      const configuredKey = configured.has(model.provider);
-      const state = states[model.provider] || (configuredKey ? "configured" : "nokey");
-      const blocked = ["nokey", "invalid"].includes(state);
-      let hint = "";
-      if (state === "nokey") hint = " · no key";
-      else if (state === "invalid") hint = " · invalid key";
-      else if (state === "limit") hint = " · rate limited";
       const item = { ...model };
-      item.available = ["auto", "ollama", "local"].includes(item.provider) || !blocked;
+      let hint = "";
+      if (item.provider === "ollama" || item.provider === "local") {
+        item.available = true;
+      } else if (item.provider === "auto") {
+        item.available = true;
+        if (!hasAnyCloudKey) hint = " · no key";
+      } else {
+        const configuredKey = configured.has(item.provider) || Boolean(keysMap[item.provider]);
+        let state = states[item.provider] || (configuredKey ? "configured" : "nokey");
+        if (configuredKey && state === "nokey") state = "configured";
+        const blocked = ["nokey", "invalid"].includes(state);
+        if (state === "nokey") hint = " · no key";
+        else if (state === "invalid") hint = " · invalid key";
+        else if (state === "limit") hint = " · rate limited";
+        item.available = !blocked;
+      }
       item.label = model.label + hint;
       item.title = model.title + hint;
       if (hint) item.desc = model.desc + ` Provider status: ${hint.slice(3)}.`;
@@ -1706,7 +1831,44 @@ document.addEventListener("DOMContentLoaded", () => {
   renderChatModelDropdown();
 
   // Prompts Library Modal
-  promptsBtn.addEventListener("click", () => promptsModal.classList.remove("hidden"));
+  promptsBtn.addEventListener("click", () => {
+    closeComposerPlusPopover();
+    promptsModal.classList.remove("hidden");
+  });
+
+  // Composer + Popover & Quick Tools
+  if (composerPlusBtn && composerPlusPopover) {
+    composerPlusBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = composerPlusPopover.classList.contains("hidden");
+      composerPlusPopover.classList.toggle("hidden", !willOpen);
+      composerPlusBtn.setAttribute("aria-expanded", String(willOpen));
+    });
+    document.addEventListener("click", (e) => {
+      if (!composerPlusPopover.classList.contains("hidden")
+          && !composerPlusPopover.contains(e.target)
+          && !composerPlusBtn.contains(e.target)) {
+        closeComposerPlusPopover();
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeComposerPlusPopover();
+    });
+  }
+  if (composerDeepThinkBtn) {
+    composerDeepThinkBtn.addEventListener("click", () => {
+      deepThinkActive = !deepThinkActive;
+      renderComposerActiveChips();
+      closeComposerPlusPopover();
+      if (promptInput) promptInput.focus();
+    });
+  }
+  if (composerCaptureScreenBtn) {
+    composerCaptureScreenBtn.addEventListener("click", () => {
+      closeComposerPlusPopover();
+      handleSendWithText("What's on my screen right now?");
+    });
+  }
   closePromptsModalBtn.addEventListener("click", () => promptsModal.classList.add("hidden"));
   promptsModal.addEventListener("click", (e) => {
     if (e.target === promptsModal) promptsModal.classList.add("hidden");
@@ -1764,13 +1926,13 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   };
   bindStarterCard("card-briefing", () => {
-    handleSendWithText("What's on my screen right now?");
+    handleSendWithText("Summarize my day and check my upcoming tasks.");
   });
   bindStarterCard("card-python", () => {
     handleSendWithText("Scan India tech internships for SWE, Cloud, and DevOps.");
   });
   bindStarterCard("card-tenglish", () => {
-    handleSendWithText("Switch to VS Code and lower volume.");
+    handleSendWithText("Show my Lab Log progress for today.");
   });
   bindStarterCard("card-lablog", () => {
     handleSendWithText("Find my resume on this PC.");
@@ -1937,6 +2099,9 @@ document.addEventListener("DOMContentLoaded", () => {
       modePracticeTab.classList.toggle("active", isPractice);
       modePracticeTab.setAttribute("aria-selected", String(isPractice));
     }
+    if (sidebarFlashcardsBtn && !isPractice) {
+      sidebarFlashcardsBtn.classList.remove("active");
+    }
     if (messagesContainer) messagesContainer.classList.toggle("hidden", !isChat);
     if (inputContainer) inputContainer.classList.toggle("hidden", !isChat);
     if (meetingNoteBanner) meetingNoteBanner.classList.toggle("hidden", !isChat);
@@ -1981,6 +2146,25 @@ document.addEventListener("DOMContentLoaded", () => {
   if (modeChatTab) modeChatTab.addEventListener("click", () => setAppMode("chat"));
   if (modeCareerTab) modeCareerTab.addEventListener("click", () => setAppMode("career"));
   if (modePracticeTab) modePracticeTab.addEventListener("click", () => setAppMode("practice"));
+  if (sidebarMeetingNoteBtn && meetingNoteBtn) {
+    sidebarMeetingNoteBtn.addEventListener("click", () => meetingNoteBtn.click());
+  }
+  if (sidebarFlashcardsBtn) {
+    sidebarFlashcardsBtn.addEventListener("click", () => {
+      setAppMode("practice");
+      const fcTab = document.querySelector('.practice-subtab-btn[data-lab-tab="flashcards"]');
+      if (fcTab) fcTab.click();
+      if (modePracticeTab) modePracticeTab.classList.remove("active");
+      sidebarFlashcardsBtn.classList.add("active");
+    });
+  }
+  if (popoverOpenSettingsBtn) {
+    popoverOpenSettingsBtn.addEventListener("click", () => {
+      const pop = document.getElementById("quick-settings-popover");
+      if (pop) pop.classList.add("hidden");
+      if (settingsModal) settingsModal.classList.remove("hidden");
+    });
+  }
 
   const practiceNavChat = document.getElementById("practice-nav-chat");
   if (practiceNavChat) practiceNavChat.addEventListener("click", () => setAppMode("chat"));
@@ -2123,6 +2307,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (fileTextBlocks.length > 0) {
       fullPrompt = fileTextBlocks.join("\n\n") + "\n\n" + text;
     }
+    if (deepThinkActive) {
+      fullPrompt = "Think carefully step-by-step before answering:\n\n" + fullPrompt;
+    }
 
     let shown = text;
     if (shownBadges.length > 0) {
@@ -2132,9 +2319,11 @@ document.addEventListener("DOMContentLoaded", () => {
     promptInput.value = "";
     transcriptReviewActive = false;
     promptInput.style.height = "auto";
+    syncComposerTypingState();
     welcomeScreen.style.display = "none";
+    if (chatMain) chatMain.classList.remove("is-new-chat");
 
-    const youRow = appendMessage("you", shown, null, null, null, currentAttachments);
+    const youRow = appendMessage("you", currentAttachments.length > 0 ? text : shown, null, null, null, currentAttachments);
 
     isGenerating = true;
     isSending = true;
@@ -2402,6 +2591,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // Appending UI Messages
   function appendMessage(who, text, sourceLabel = null, model = null, timestamp = null, attachments = null) {
     welcomeScreen.style.display = "none";
+    if (chatMain) chatMain.classList.remove("is-new-chat");
     const isUser = (who === "you" || who === "user" || who === "human" || who === "me");
     const row = document.createElement("div");
     row.className = `message-row ${isUser ? "user" : "assistant"}`;
@@ -2422,16 +2612,15 @@ document.addEventListener("DOMContentLoaded", () => {
     const timeStr = timestamp || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
     if (isUser) {
-      meta.innerHTML = `<span>${timeStr}</span> <strong>You</strong>`;
+      meta.innerHTML = `<span>${timeStr}</span>`;
     } else {
-      const tagClass = (sourceLabel || "").toLowerCase() === "online" ? "online" : "offline";
-      const tagText = sourceLabel ? `<span class="message-source-tag ${tagClass}">${sourceLabel}</span>` : "";
       const badgeText = model ? `<span class="message-model-badge" title="${model}">⚡ ${formatModelBadge(model)}</span>` : "";
-      meta.innerHTML = `<strong>Vega</strong> ${tagText} ${badgeText} <span>${timeStr}</span>`;
+      meta.innerHTML = `<strong>Vega</strong> <span class="meta-dot">·</span> <span>${timeStr}</span> ${badgeText}`;
     }
 
     const body = document.createElement("div");
     body.className = "message-body";
+    wrapper.appendChild(meta);
     if (isUser) {
       if (attachments && attachments.length > 0) {
         const imgAtts = attachments.filter(a => a.isImage && a.dataUrl);
@@ -2447,7 +2636,7 @@ document.addEventListener("DOMContentLoaded", () => {
             img.addEventListener("click", () => window.open(a.dataUrl, "_blank"));
             gallery.appendChild(img);
           });
-          body.appendChild(gallery);
+          wrapper.appendChild(gallery);
         }
 
         const fileAtts = attachments.filter(a => !a.isImage);
@@ -2460,19 +2649,20 @@ document.addEventListener("DOMContentLoaded", () => {
             badge.innerHTML = `<span class="file-type-icon">${a.isPdf ? "PDF" : "FILE"}</span> <span>${escapeHtml(a.name)}</span> <span style="opacity:0.6; font-size:10px;">(${formatBytes(a.size)})</span>`;
             filesRow.appendChild(badge);
           });
-          body.appendChild(filesRow);
+          wrapper.appendChild(filesRow);
         }
       }
-      const textDiv = document.createElement("div");
-      textDiv.textContent = text;
-      body.appendChild(textDiv);
+      if (text) {
+        const textDiv = document.createElement("div");
+        textDiv.textContent = text;
+        body.appendChild(textDiv);
+        wrapper.appendChild(body);
+      }
     } else {
       body.innerHTML = formatMarkdown(text);
       attachCodeCopyButtons(body);
+      wrapper.appendChild(body);
     }
-
-    wrapper.appendChild(meta);
-    wrapper.appendChild(body);
 
     // Message Actions
     const actions = document.createElement("div");
@@ -2566,10 +2756,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!currentStreamingElement) return;
     const body = currentStreamingElement.querySelector(".message-body");
     const meta = currentStreamingElement.querySelector(".message-meta");
-    const tagClass = (sourceLabel || "").toLowerCase() === "online" ? "online" : "offline";
-    const tagText = sourceLabel ? `<span class="message-source-tag ${tagClass}">${sourceLabel}</span>` : "";
     const badgeText = model ? `<span class="message-model-badge" title="${model}">⚡ ${formatModelBadge(model)}</span>` : "";
-    meta.innerHTML = `<strong>Vega</strong> ${tagText} ${badgeText} <span>${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>`;
+    meta.innerHTML = `<strong>Vega</strong> <span class="meta-dot">·</span> <span>${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span> ${badgeText}`;
     body.innerHTML = formatMarkdown(fullText);
     attachCodeCopyButtons(body);
     scrollToBottom();
@@ -2657,6 +2845,7 @@ document.addEventListener("DOMContentLoaded", () => {
           setPinState(false);
         } else {
           welcomeScreen.style.display = "none";
+          if (chatMain) chatMain.classList.remove("is-new-chat");
           currentChatTitle.textContent = chat.title || "Conversation";
           setPinState(!!chat.pinned);
           chat.messages.forEach((m) => {
@@ -2673,6 +2862,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function showWelcome() {
     messagesList.innerHTML = "";
     welcomeScreen.style.display = "block";
+    if (chatMain) chatMain.classList.add("is-new-chat");
     currentChatTitle.textContent = "New Conversation";
     setPinState(false);
     hideLiveResumeDraftBar();
@@ -2923,7 +3113,21 @@ document.addEventListener("DOMContentLoaded", () => {
   chatSearch.addEventListener("input", renderCurrentChatList);
 
   // UI Toggles (Sidebar & Right Panel)
-  toggleSidebarBtn.addEventListener("click", () => sidebar.classList.toggle("collapsed"));
+  toggleSidebarBtn.addEventListener("click", () => toggleSidebarCollapsed());
+  if (sidebarCollapseBtn) sidebarCollapseBtn.addEventListener("click", () => toggleSidebarCollapsed());
+  if (sidebarBrand) {
+    sidebarBrand.addEventListener("click", () => {
+      if (sidebar.classList.contains("collapsed")) toggleSidebarCollapsed(false);
+    });
+  }
+  if (sidebarSearchToggleBtn && sidebarSearchBox) {
+    sidebarSearchToggleBtn.addEventListener("click", () => {
+      if (sidebar.classList.contains("collapsed")) toggleSidebarCollapsed(false);
+      const isHidden = sidebarSearchBox.classList.contains("is-collapsed");
+      sidebarSearchBox.classList.toggle("is-collapsed", !isHidden);
+      if (isHidden && chatSearch) chatSearch.focus();
+    });
+  }
   toggleRightPanelBtn.addEventListener("click", () => rightPanel.classList.toggle("collapsed"));
   closePanelBtn.addEventListener("click", () => rightPanel.classList.add("collapsed"));
 
@@ -3004,11 +3208,11 @@ document.addEventListener("DOMContentLoaded", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ key: "voice_language", value: speechLanguageSelect.value })
       }).then(r => r.json()).then(res => {
-        if (transcriptionStatus) transcriptionStatus.textContent = res && res.ok
+        setTranscriptionStatus(res && res.ok
           ? `Offline Whisper language: ${speechLanguageSelect.options[speechLanguageSelect.selectedIndex].text} · ${res.speech_model || "local model"}${res.speech_model_ready ? " ready" : " loading from cache"}. Review transcripts before sending.`
-          : "Couldn't change the local speech language.";
+          : "Couldn't change the local speech language.", true);
       }).catch(() => {
-        if (transcriptionStatus) transcriptionStatus.textContent = "Couldn't change the local speech language.";
+        setTranscriptionStatus("Couldn't change the local speech language.", true);
       });
     });
   }
@@ -3020,11 +3224,11 @@ document.addEventListener("DOMContentLoaded", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ key: "telugu_model", value: speechModelSelect.value })
       }).then(r => r.json()).then(res => {
-        if (transcriptionStatus) transcriptionStatus.textContent = res && res.ok
+        setTranscriptionStatus(res && res.ok
           ? `Offline multilingual model: ${speechModelSelect.options[speechModelSelect.selectedIndex].text} · ${res.speech_model || "local model"}${res.speech_model_ready ? " ready" : " loading from cache"}. No download or cloud service is used.`
-          : (res && res.error) || "Couldn't change the local speech model.";
+          : (res && res.error) || "Couldn't change the local speech model.", true);
       }).catch(() => {
-        if (transcriptionStatus) transcriptionStatus.textContent = "Couldn't change the local speech model.";
+        setTranscriptionStatus("Couldn't change the local speech model.", true);
       });
     });
   }
@@ -4018,7 +4222,7 @@ document.addEventListener("DOMContentLoaded", () => {
           alert("Error extracting study notes: " + err.message);
         } finally {
           meetingStudyBtn.disabled = false;
-          meetingStudyBtn.textContent = "Study Flashcards";
+          meetingStudyBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1-2.5-2.5Z"/><path d="M6 6h10M6 10h10"/></svg><span>Extract Flashcards</span>`;
         }
       });
     }

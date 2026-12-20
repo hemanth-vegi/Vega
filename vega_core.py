@@ -601,6 +601,10 @@ def _load_config_unlocked():
         # A recognized wake word is enough by default; voiceprint enforcement can be enabled in Settings.
         cfg.setdefault("speaker_verification_enforce", False)
         cfg["config_version"] = 12
+    if cfg.get("config_version", 1) < 13:
+        # Require explicit wake word or manual mic toggle by default so ambient chatter does not auto-send.
+        cfg["talk_without_wake"] = False
+        cfg["config_version"] = 13
 
     # Save stripped config.json (never write keys to config.json)
     save_cfg = json.loads(json.dumps(cfg))
@@ -1212,11 +1216,26 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                 receipt = pop_media_receipt(intent)
                 msg = (receipt or {}).get("message") or "I couldn't change media playback: Windows did not confirm the transport command."
                 return reply(msg, msg, executed=False, source_label="VEGA", model="VEGA")
-            response_text = {
-                "media_play_pause": "Toggled play or pause.",
-                "media_next": "Skipped to the next track.",
-                "media_previous": "Went to the previous track.",
-            }[intent]
+            is_tenglish_or_te = False
+            try:
+                from voice.friend_voice import detect_conversation_language
+                is_tenglish_or_te = detect_conversation_language(text) in ("tenglish", "telugu_script")
+            except Exception:
+                pass
+            if is_tenglish_or_te:
+                low_text = (text or "").lower()
+                is_pause = any(k in low_text for k in ("pause", "aapu", "ఆపు", "పాజ్", "స్టాప్"))
+                response_text = {
+                    "media_play_pause": "Done, song pause chesa." if is_pause else "Done, play/pause toggle chesa.",
+                    "media_next": "Done, next song ki marchanu.",
+                    "media_previous": "Done, previous song ki vella.",
+                }[intent]
+            else:
+                response_text = {
+                    "media_play_pause": "Toggled play or pause.",
+                    "media_next": "Skipped to the next track.",
+                    "media_previous": "Went to the previous track.",
+                }[intent]
             return reply(response_text, response_text, executed=True, source_label="VEGA", model="VEGA")
         return None
 
@@ -1579,7 +1598,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
     def speech_hotwords(self):
         user_name = get_user_name("")
         words = ["Vega", "Vega IDE", "Antigravity", "Brave", "WhatsApp", "YouTube", "Instagram", "Coursera", "Linux", "OpenShift", "Lab Log", "lablog", "tabs", "all apps",
-                 "Gmail", "Gemini", "VS Code", "open chey", "open chesi", "play chey", "oka Telugu song", "em song idhi", "pampandi"]
+                 "Gmail", "Gemini", "VS Code", "open chey", "open chesi", "play chey", "oka Telugu song", "em song idhi", "pampandi",
+                 "ela unnav", "em chestunnav", "volume penchu", "volume tagginchu", "song pause chey", "screen lo em undi", "oka help kavali", "cheppu"]
         if user_name:
             words.append(user_name)
         words += [c["name"] for c in self.load_contacts().values()][:20]
@@ -1595,7 +1615,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                  "Docker", "AWS", "Python", "Groq", "OpenRouter", "Linux", "Lab Log", "open Lab Log", "today's Lab Log", "close all tabs",
                  "close them all", "remind me", "close", "restart", "shutdown", "mute", "unmute",
                  "volume", "brightness", "screenshot", "weather", "notes", "study plan", "interview", "explain", "code", "to-do list",
-                 "open chey", "open chesi", "play chey", "oka Telugu song", "em song idhi", "pampandi"]
+                 "open chey", "open chesi", "play chey", "oka Telugu song", "em song idhi", "pampandi",
+                 "ela unnav", "em chestunnav", "volume penchu", "volume tagginchu", "song pause chey", "screen lo em undi", "oka help kavali", "cheppu"]
         if user_name:
             words.insert(1, user_name)
         words += [c["name"] for c in self.load_contacts().values()][:30]
@@ -1652,6 +1673,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         words = t.split()
         if not words or len(words) > 14:
             return False
+        if self._is_casual_tenglish_chat(t):
+            return False
         # "why did you take a screenshot", "don't open that", "only if I say", "I'll share you a screenshot"
         if re.search(r"\b(?:why|don'?t|didn'?t|do not|did not|never|only if|if i|if you|i will|i'll|i said|you did|you took|"
                      r"you opened|you called|i was|i am not|i'm not)\b", t):
@@ -1673,7 +1696,9 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                     r"lower|raise|mute|unmute|volume|brightness|take|show|read|lock|shut|restart|reboot|put|go to|check|"
                     r"wake|delete|remove|cancel|install|download|send|what'?s|whats|next|skip|unlock)\b", t):
             return len(words) <= 12
-        if re.search(r"\b(?:cheyyi|cheyu|chey|pettu|kottu|teeyi|teruvu|moosey|musey|aapu|penchu|tagginchu|chupinchu|vetuku|cheppu)\b", t):
+        if re.search(r"\b(?:cheyyi|cheyu|chey|pettu|kottu|teeyi|teruvu|moosey|musey|aapu|penchu|tagginchu|chupinchu|vetuku)\b", t):
+            return len(words) <= 10
+        if re.search(r"\b(?:weather|news|time|tasks?|song|screen|battery|reminders?)\b", t) and re.search(r"\bcheppu\b", t):
             return len(words) <= 10
         return spoken and len(words) <= 3  # "youtube please", "brave browser"
 
@@ -1802,9 +1827,33 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             return out
         return tool_func(*args, **kwargs)
 
+    @staticmethod
+    def _is_casual_tenglish_chat(t):
+        """Recognize casual Tenglish conversation so it goes straight to LLM chat, never PC-control fallbacks."""
+        low = (t or "").strip().lower()
+        if not low:
+            return False
+        if re.search(
+            r"\b(?:open|close|volume|sound|brightness|pause|play|mute|unmute|lock|shutdown|shut\s*down|"
+            r"restart|screenshot|alarm|remind|call|weather|news|time|task|tasks|screen|song|paata|pata|"
+            r"youtube|brave|chrome|gmail|whatsapp|vs\s*code|vscode|wifi|bluetooth|penchu|tagginchu|"
+            r"thagginchu|aapu|moosey|teruvu|vetuku)\b",
+            low,
+        ):
+            return False
+        return bool(re.search(
+            r"\b(?:ela\s+unnav|ela\s+unnaru|em\s+chestunnav|em\s+chestunnaru|em\s+chestunna|"
+            r"em\s+ledhu|em\s+ledu|bore\s+koduthundi|bore\s+kodutundi|oka\s+doubt\s+undi|"
+            r"doubt\s+undi|idea\s+cheppu|dinner\s+ayinda|lunch\s+ayinda|thinnava|tinnava|"
+            r"bagunnava|baagunnava|enti\s+sangathulu|cheppu\s+vega)\b",
+            low,
+        ))
+
     def _talking_not_command(self, t):
         """Complaints, questions and conditions are not orders: "why did you take a screenshot",
         "don't lock my laptop", "take a screenshot only if I say", "I'll share you a screenshot"."""
+        if self._is_casual_tenglish_chat(t):
+            return True
         return bool(re.search(r"\b(?:why|didn'?t|did not|don'?t|do not|never|only if|if i|if you|i will|i'll|i said|you did|you took|"
                               r"you opened|you called|you are|you were|should i|shall i)\b", t or "")) and \
             not re.match(r"^(?:cancel|abort|stop|don'?t|do not)\s+(?:the\s+)?(?:shut ?down|shutdown|restart|reboot)$", t or "")
@@ -1922,9 +1971,14 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         gloss = self.tenglish_gloss(str(getattr(self, "_last_raw", "")))
         if gloss:
             notes.append("Telugu words in my last message (Tenglish): " + "; ".join(gloss) + ". Use these meanings.")
-        notes.append("I sometimes use Telugu script or Tenglish (Telugu in English letters, like 'naaku help cheyyi'). "
-                     "Understand it and match my language naturally. Prefer Latin letters for Tenglish and keep technical terms in English; "
-                     "use Telugu script when I write in Telugu script. Reply in English when I speak English.")
+        try:
+            from voice.friend_voice import build_language_mirroring_instruction
+            last_prompt = str(getattr(self, "_last_user_prompt", "") or getattr(self, "_last_raw", ""))
+            notes.append(build_language_mirroring_instruction(last_prompt))
+        except Exception:
+            notes.append("I sometimes use Telugu script or Tenglish (Telugu in English letters, like 'naaku help cheyyi'). "
+                         "Understand it and match my language naturally. Prefer Latin letters for Tenglish and keep technical terms in English; "
+                         "use Telugu script when I write in Telugu script. Reply in English when I speak English.")
         if instruction:
             notes.append(instruction)
         return "\n\n".join(notes)
@@ -2094,6 +2148,13 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             user_bio = _strip_career_study_text(user_bio)
         bio_section = f"\n\nUser Bio:\n{user_bio}" if user_bio else ""
         extra = f"\n\n{user_name}\'s custom instructions:\n{my_prompt}" if my_prompt and user_name else (f"\n\nCustom instructions:\n{my_prompt}" if my_prompt else "")
+        last_prompt = str(getattr(self, "_last_user_prompt", "") or getattr(self, "_last_raw", ""))
+        mirror_rule = ""
+        try:
+            from voice.friend_voice import build_language_mirroring_instruction
+            mirror_rule = "\n\n" + build_language_mirroring_instruction(last_prompt)
+        except Exception:
+            pass
         return (
             f"You are Vega, {partner_desc} on Windows: quick, dependable, warm, and technically sharp.\n"
             "Help with everyday desktop tasks and act as an excellent software engineering, Docker, Python, Cloud, and DevOps tutor.\n\n"
@@ -2111,10 +2172,10 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             f"7. Windows Environment: You run on {user_label}'s Windows laptop. NEVER give Unix/POSIX shell commands for running on the Windows host. "
             "Never tell them to run `kill -9`, `rm -rf`, `sudo`, `cat`, or `grep` for Windows tasks. Use PowerShell commands when needed.\n"
             "8. Stay On Topic: Answer the current request directly and concisely. Never append unrelated background goals, schedules, or unsolicited pitches unless explicitly asked.\n"
-            f"9. Unsupported Actions: If {user_label} asks you for an action or automation that you cannot do, reply in exactly one line:\n"
+            f"9. Unsupported Actions: Only if {user_label} explicitly asks for an unsupported PC/OS automation action (NEVER for casual chat, questions, ideas, doubts, or Tenglish/Telugu conversation), reply in exactly one line:\n"
             f"\'I can\'t do that yet{user_clause}. Want me to learn it?\'\n"
             f"10. Personal Facts: Use these facts about {user_label} naturally when relevant, without awkwardly reciting them:\n"
-            f"{facts_text}{bio_section}{extra}"
+            f"{facts_text}{bio_section}{extra}{mirror_rule}"
         )
 
     # ---------------- limits: remember who is out of free messages, and say so
@@ -2158,8 +2219,40 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         if name == "gemini":
             from llm.engine import resolve_gemini_api_key
             return resolve_gemini_api_key(self.cfg)
+        from llm.engine import load_env_keys
+        env_keys = load_env_keys()
+        if name == "cloudflare":
+            key = (
+                self.cfg.get("cloudflare_api_key")
+                or os.environ.get("CLOUDFLARE_API_KEY")
+                or os.environ.get("CLOUDFLARE_API_TOKEN")
+                or env_keys.get("cloudflare", "")
+            ).strip()
+            account_id = (
+                self.cfg.get("cloudflare_account_id")
+                or os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+                or env_keys.get("cloudflare_account_id", "")
+            ).strip()
+            return key if (key and account_id) else ""
+        if name == "zai":
+            return (
+                self.cfg.get("zai_api_key")
+                or os.environ.get("ZAI_API_KEY")
+                or os.environ.get("GLM_API_KEY")
+                or env_keys.get("zai", "")
+            ).strip()
+        if name == "nvidia":
+            return (
+                self.cfg.get("nvidia_api_key")
+                or os.environ.get("NVIDIA_API_KEY")
+                or env_keys.get("nvidia", "")
+            ).strip()
         provider = EXTRA_PROVIDERS[name]
-        return (self.cfg.get(name + "_api_key") or os.environ.get(provider["env"], "")).strip()
+        return (
+            self.cfg.get(name + "_api_key")
+            or os.environ.get(provider["env"], "")
+            or env_keys.get(name, "")
+        ).strip()
 
     def _provider_key_is_invalid(self, name, key):
         invalid = self.__dict__.setdefault("_invalid_provider_keys", {})

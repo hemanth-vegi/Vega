@@ -727,7 +727,7 @@ def direct_mode():
             return False
     except Exception:
         pass
-    return (bool(cfg.get("talk_without_wake", True)) and not in_background() and not S["locked"]
+    return (bool(cfg.get("talk_without_wake", False)) and not in_background() and not S["locked"]
             and not media_playing() and not on_a_call())
 
 
@@ -835,6 +835,15 @@ def on_voice_command(text, audio=None):
     text = (text or "").strip()
     if not text:
         return
+
+    try:
+        from voice.friend_voice import is_silence_hallucination
+        if is_silence_hallucination(text):
+            vega_voice.log_problem(f"voice guard: dropped hallucination/repetition loop “{text[:80]}”")
+            status(ready_text(), "ready")
+            return
+    except Exception:
+        pass
 
     if is_duplicate_spoken_message(text, "voice"):
         log_debug("duplicate spoken command ignored by voice handler")
@@ -960,6 +969,7 @@ def set_voice_language(mode, persist=False):
     ears.set_language_mode(mode)
     cfg["voice_language"] = mode
     cfg["understand_telugu"] = mode in ("auto", "telugu")
+    mouth.language_mode = mode
     mouth.telugu = mode == "telugu"  # explicit Telugu spoken output: translate replies, then te voice
     if persist:
         save_config_value("voice_language", mode)
@@ -1015,7 +1025,7 @@ def speak(out, prompt_text=None):
                     mouth.telugu_voice = selected_voice
                 else:
                     mouth.english_voice = selected_voice
-                    mouth.telugu_voice = selected_voice
+                    mouth.telugu_voice = cfg.get("telugu_voice") or "te-IN-ShrutiNeural"
         except Exception:
             mouth.use_local_sapi = False
         user_p = _coerce_text(prompt_text or getattr(vega, "_last_user_prompt", "") or "").lower()
@@ -1026,16 +1036,19 @@ def speak(out, prompt_text=None):
         full = bool(out.get("full_speech")) or is_explain_query if isinstance(out, dict) else False
         speech_text = _coerce_text(out.get("say") if isinstance(out, dict) else None) or _coerce_text(out.get("text") if isinstance(out, dict) else out)
         language = (out.get("voice_lang") if isinstance(out, dict) else None) or cfg.get("voice_language", "auto")
+        mouth.language_mode = language
         if language == "telugu":
             speech_lang = "te"  # explicit Telugu output: translate the reply, then the Telugu voice
         elif language == "english":
             speech_lang = "en"
         else:
-            # Auto: the Telugu voice only for replies that actually contain Telugu script. A prompt
-            # that merely mentions "Telugu" ("play a Telugu song") must NOT switch the voice: pure
-            # Latin replies stay on the Indian English voice (a te-IN voice synthesizes no audio
-            # for Latin text and Edge-TTS fails with "No audio was received").
-            speech_lang = "te" if speech_text and re.search(r"[\u0c00-\u0c7f]", speech_text) else "en"
+            # Auto: dual-voice routing (Neerja for English, Shruti for Telugu script / Tenglish).
+            try:
+                from voice.friend_voice import detect_conversation_language
+                detected_lang = detect_conversation_language(speech_text)
+                speech_lang = "te" if detected_lang in ("telugu_script", "tenglish") else "en"
+            except Exception:
+                speech_lang = "te" if speech_text and re.search(r"[\u0c00-\u0c7f]", speech_text) else "en"
         mouth.say(shorten_for_speech(speech_text, full_speech=full), lang=speech_lang)
 
 
@@ -2705,7 +2718,7 @@ def initial_state():
         "active_chat_id": active_chat_id,
         "today_task": today_task,
         "brain_mode": brain_label(),
-        "listening_on": bool(cfg.get("wake_word_on", True)) or bool(cfg.get("talk_without_wake", True)),
+        "listening_on": bool(cfg.get("wake_word_on", True)) or bool(cfg.get("talk_without_wake", False)),
         "voice_on": bool(cfg.get("voice_on", True)),
         "speech_rate": cfg.get("speech_rate", 1.0),
         "cloud_speech": False,
@@ -2714,7 +2727,7 @@ def initial_state():
         "speech_backend": "faster-whisper local CPU int8",
         "speech_model": ears.main_model_name(),
         "speech_model_ready": ears.main_model_name() in ears._models,
-        "talk_without_wake": bool(cfg.get("talk_without_wake", True)),
+        "talk_without_wake": bool(cfg.get("talk_without_wake", False)),
         "startup_enabled": os.path.exists(startup_shortcut_path()),
         "locked": S["locked"],
         "has_pin": sec.has_pin(),
@@ -2727,8 +2740,7 @@ def initial_state():
         "private_mode": bool(cfg.get("private_mode", False)),
         "version": VERSION,
         "status": ready_text(),
-        "keys": dict({"telegram": bool(cfg.get("telegram_token")), "gemini": bool(cfg.get("gemini_api_key"))},
-                     **{n: bool(cfg.get(n + "_api_key")) for n in EXTRA_PROVIDERS}),
+        "keys": _configured_keys_status(),
     })
 
 
@@ -2760,49 +2772,75 @@ def brain_label():
     return f"Online ({EXTRA_PROVIDERS[backups[0]]['label']})" if backups else "Offline (laptop)"
 
 
+def _configured_keys_status():
+    """Detect configured provider keys across both runtime config and environment variables."""
+    from llm.engine import load_env_keys
+    env_keys = load_env_keys()
+    nvidia_key = str(cfg.get("nvidia_api_key") or os.environ.get("NVIDIA_API_KEY") or env_keys.get("nvidia") or "").strip()
+    cf_key = str(
+        cfg.get("cloudflare_api_key")
+        or os.environ.get("CLOUDFLARE_API_KEY")
+        or os.environ.get("CLOUDFLARE_API_TOKEN")
+        or env_keys.get("cloudflare")
+        or ""
+    ).strip()
+    cf_account = str(
+        cfg.get("cloudflare_account_id")
+        or os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+        or env_keys.get("cloudflare_account_id")
+        or ""
+    ).strip()
+    return {
+        "telegram": bool(cfg.get("telegram_token") or os.environ.get("TELEGRAM_TOKEN")),
+        "gemini": bool(cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or env_keys.get("gemini") or vega._provider_key("gemini")),
+        "groq": bool(cfg.get("groq_api_key") or os.environ.get("GROQ_API_KEY") or env_keys.get("groq") or vega._provider_key("groq")),
+        "nvidia": bool(nvidia_key.startswith("nvapi-")),
+        "cohere": bool(cfg.get("cohere_api_key") or os.environ.get("COHERE_API_KEY") or env_keys.get("cohere") or vega._provider_key("cohere")),
+        "cloudflare": bool(cf_key and cf_account),
+        "zai": bool(cfg.get("zai_api_key") or os.environ.get("ZAI_API_KEY") or os.environ.get("GLM_API_KEY") or env_keys.get("zai") or vega._provider_key("zai")),
+        "openrouter": bool(cfg.get("openrouter_api_key") or os.environ.get("OPENROUTER_API_KEY") or env_keys.get("openrouter") or vega._provider_key("openrouter")),
+        "cerebras": bool(cfg.get("cerebras_api_key") or os.environ.get("CEREBRAS_API_KEY") or env_keys.get("cerebras") or vega._provider_key("cerebras")),
+        "mistral": bool(cfg.get("mistral_api_key") or os.environ.get("MISTRAL_API_KEY") or env_keys.get("mistral") or vega._provider_key("mistral")),
+    }
+
+
 @route("/api/status", method="GET")
 def get_status():
     if S["locked"]:
         return as_json({"locked": True, "status_text": "Locked", "version": VERSION})
     provider_names = ("gemini", *EXTRA_PROVIDERS.keys())
+    keys_status = _configured_keys_status()
     configured_providers = []
     provider_states = {}
     probe_cache = vega.__dict__.get("_brain_probe_cache", {})
     for name in provider_names:
         key = vega._provider_key(name)
-        if not key:
+        is_configured = bool(key) or bool(keys_status.get(name))
+        if not is_configured:
             provider_states[name] = "nokey"
             continue
         configured_providers.append(name)
         cached = probe_cache.get(name)
-        if cached and cached[0] == vega._key_fingerprint(key) and cached[1] > time.time():
+        if key and cached and cached[0] == vega._key_fingerprint(key) and cached[1] > time.time():
             provider_states[name] = cached[2]
         else:
             provider_states[name] = "configured"
+    has_cloud_key = bool(configured_providers)
+    provider_states["auto"] = "configured" if has_cloud_key else "nokey"
+    provider_states["ollama"] = "local"
     chat_model = cfg.get("chat_model") if isinstance(cfg.get("chat_model"), dict) else {
         "id": "auto", "provider": "auto", "model": "auto"
     }
     optional_brains = [name for name in ("cerebras", "mistral", "cohere", "cloudflare", "zai") if name in configured_providers]
     from tools.telemetry import get_active_cloud_provider_name
     active_cloud = get_active_cloud_provider_name()
-    keys_status = {
-        "telegram": bool(cfg.get("telegram_token") or os.environ.get("TELEGRAM_TOKEN")),
-        "gemini": bool(cfg.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
-        "groq": bool(cfg.get("groq_api_key") or os.environ.get("GROQ_API_KEY")),
-        "nvidia": bool((cfg.get("nvidia_api_key") or os.environ.get("NVIDIA_API_KEY", "")).startswith("nvapi-")),
-        "cohere": bool(cfg.get("cohere_api_key") or os.environ.get("COHERE_API_KEY")),
-        "cloudflare": bool((cfg.get("cloudflare_api_key") or os.environ.get("CLOUDFLARE_API_KEY") or os.environ.get("CLOUDFLARE_API_TOKEN")) and (cfg.get("cloudflare_account_id") or os.environ.get("CLOUDFLARE_ACCOUNT_ID"))),
-        "zai": bool(cfg.get("zai_api_key") or os.environ.get("ZAI_API_KEY") or os.environ.get("GLM_API_KEY")),
-        "openrouter": bool(cfg.get("openrouter_api_key") or os.environ.get("OPENROUTER_API_KEY")),
-        "cerebras": bool(cfg.get("cerebras_api_key") or os.environ.get("CEREBRAS_API_KEY")),
-        "mistral": bool(cfg.get("mistral_api_key") or os.environ.get("MISTRAL_API_KEY")),
-    }
     return as_json({"brain_mode": brain_label(), "active_cloud_provider": active_cloud,
                     "listening_on": bool(cfg.get("wake_word_on", True)),
                     "voice_on": bool(cfg.get("voice_on", True)), "locked": S["locked"], "status_text": ready_text(),
                     "active_chat_id": active_chat_id, "version": VERSION,
                     "brain_options": ["auto", "gemini", "groq", "nvidia", "openrouter", *optional_brains, "ollama"],
                     "configured_providers": configured_providers, "provider_states": provider_states,
+                    "has_cloud_key": has_cloud_key,
                     "keys": keys_status,
                     "chat_model": chat_model, "active_model": getattr(vega, "last_model", ""),
                     "gemini_model": os.getenv("GEMINI_MODEL", cfg.get("cloud_model", "gemini-3.5-flash")),
@@ -2919,6 +2957,16 @@ def mic_start():
         return as_json({"ok": True, "text": ""})
     if err:
         return as_json({"ok": False, "error": err, "text": ""})
+    if text:
+        try:
+            from voice.friend_voice import is_silence_hallucination
+            if is_silence_hallucination(text):
+                vega_voice.log_problem(f"mic_start: dropped hallucination/repetition loop “{text[:80]}”")
+                return as_json({"ok": True, "text": "", "hallucination_filtered": True,
+                                "language": ears.last_lang, "model": ears.main_model_name(),
+                                "backend": ears.last_backend})
+        except Exception:
+            pass
     return as_json({"ok": True, "text": text, "language": ears.last_lang,
                     "model": ears.main_model_name(), "backend": ears.last_backend})
 
@@ -5921,7 +5969,7 @@ def voice_speak_endpoint():
         from voice.friend_voice import synthesize_speech, register_spoken_reply, extract_speech_text
         clean = extract_speech_text(text)
         register_spoken_reply(clean)
-        res = synthesize_speech(text, voice_name=voice_id)
+        res = synthesize_speech(text, voice_name=voice_id, language_mode=cfg.get("voice_language", "auto"))
         return as_json(res)
     except Exception as exc:
         log_error(f"voice speak endpoint error: {exc}\n{traceback.format_exc()}")
@@ -6049,8 +6097,16 @@ def voice_listen_local_endpoint():
             if audio is None or len(audio) < 1600:
                 return as_json({"ok": False, "error": "No speech detected from microphone."})
             status("Transcribing…", "thinking")
-            text = ears.transcribe_command(audio)
-            return as_json({"ok": True, "text": _coerce_text(text).strip(), "source": "local_mic"})
+            text = _coerce_text(ears.transcribe_command(audio)).strip()
+            if text:
+                try:
+                    from voice.friend_voice import is_silence_hallucination
+                    if is_silence_hallucination(text):
+                        vega_voice.log_problem(f"listen-local: dropped hallucination/repetition loop “{text[:80]}”")
+                        return as_json({"ok": True, "text": "", "hallucination_filtered": True, "source": "local_mic"})
+                except Exception:
+                    pass
+            return as_json({"ok": True, "text": text, "source": "local_mic"})
         finally:
             S["listening"] = False
             if "wake" in globals() and wake:
@@ -6251,7 +6307,7 @@ def main():
         threading.Thread(target=idle_lock_loop, daemon=True).start()
         ReminderClock(vega, on_reminder, on_note=on_note).start()
         wake.start()
-        wake.set_enabled(bool(cfg.get("wake_word_on", True)) or bool(cfg.get("talk_without_wake", True)))
+        wake.set_enabled(bool(cfg.get("wake_word_on", True)) or bool(cfg.get("talk_without_wake", False)))
         global popups
         popups = Popups(on_open=open_window, on_submit=quick_submit, on_mic=hotkey_mic)
         popups.start()
