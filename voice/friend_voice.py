@@ -437,6 +437,23 @@ WHISPER_SILENCE_HALLUCINATIONS = {
     "thanks for watching!",
     "thanks for watching.",
     "thank you for watching",
+    "thanks for listening",
+    "thank you for listening",
+    "subscribe to my channel",
+    "subscribe to the channel",
+    "see you in the next video",
+    "see you in the next one",
+    "don't forget to like",
+    "don t forget to like",
+    "captions by",
+    "transcribed by",
+    "translated by",
+    "mbc news",
+    "thank you bye",
+    "thank you goodbye",
+    "bye bye",
+    "you're welcome",
+    "you re welcome",
     "subtitles by",
     "subtitles by the amara.org community",
     "subtitles by the amara.org community.",
@@ -471,16 +488,78 @@ WHISPER_SILENCE_HALLUCINATIONS = {
 }
 
 
+def is_repetition_hallucination(text: str) -> bool:
+    """Detect STT repetition loops (single-word repeats or 2–6 word phrases repeated 3+ times)."""
+    if not text or not str(text).strip():
+        return False
+    norm = re.sub(r"[^\w\s'\u0C00-\u0C7F]", " ", str(text).lower()).strip()
+    norm = re.sub(r"\s+", " ", norm)
+    tokens = norm.split()
+    if len(tokens) < 3:
+        return False
+
+    # 1. Single-word loop: all identical (3+ tokens) or 4+ consecutive identical tokens
+    if len(set(tokens)) == 1:
+        return True
+    run = 1
+    for i in range(1, len(tokens)):
+        if tokens[i] == tokens[i - 1]:
+            run += 1
+            if run >= 4:
+                return True
+        else:
+            run = 1
+
+    # 2. Multi-word phrase loop (2–6 word phrases repeated 3+ times)
+    total = len(tokens)
+    for n in range(2, 7):
+        if total < n * 3:
+            break
+        # Contiguous triple repetition
+        for i in range(0, total - 3 * n + 1):
+            phrase = tokens[i:i + n]
+            if tokens[i + n:i + 2 * n] == phrase and tokens[i + 2 * n:i + 3 * n] == phrase:
+                return True
+        # Non-overlapping repetition covering >= 60% of the utterance
+        seen = set()
+        for i in range(0, total - n + 1):
+            key = tuple(tokens[i:i + n])
+            if key in seen:
+                continue
+            seen.add(key)
+            count = 0
+            j = 0
+            while j <= total - n:
+                if tuple(tokens[j:j + n]) == key:
+                    count += 1
+                    j += n
+                else:
+                    j += 1
+            if count >= 3 and (count * n) >= 0.60 * total:
+                return True
+
+    # 3. Very low lexical diversity on long utterances
+    if total >= 8 and (len(set(tokens)) / total) <= 0.30:
+        return True
+
+    return False
+
+
 def is_silence_hallucination(text: str) -> bool:
     """
     Checks if a transcript is a known Whisper silence/hallucination phrase,
-    or contains forbidden non-Latin / non-Telugu scripts, or is pure punctuation/single-word noise.
+    or contains forbidden non-Latin / non-Telugu scripts, or is a repetition loop
+    or pure punctuation/single-word noise.
     """
     if not text or not text.strip():
         return True
 
     # 1. Script check: drop Korean, Spanish/CJK/Cyrillic scripts
     if has_forbidden_script(text):
+        return True
+
+    # 2. Repetition loop check (both Telugu and Latin)
+    if is_repetition_hallucination(text):
         return True
 
     has_telugu = bool(TELUGU_SCRIPT_RE.search(text))
@@ -491,10 +570,6 @@ def is_silence_hallucination(text: str) -> bool:
         norm = re.sub(r"\s+", " ", norm)
         if not norm:
             return True
-        # Drop only obvious looping/repeated-token Whisper artifacts
-        tokens = norm.split()
-        if len(tokens) >= 4 and len(set(tokens)) == 1:
-            return True
         return False
 
     norm = re.sub(r"[^\w\s]", " ", text.lower()).strip()
@@ -503,7 +578,7 @@ def is_silence_hallucination(text: str) -> bool:
     if not norm or len(norm) < 2:
         return True
 
-    # 2. Check against known multilingual hallucinations
+    # 3. Check against known multilingual hallucinations
     if norm in WHISPER_SILENCE_HALLUCINATIONS:
         return True
 
@@ -511,6 +586,17 @@ def is_silence_hallucination(text: str) -> bool:
     substring_hallucinations = (
         "thanks for watching",
         "thank you for watching",
+        "thanks for listening",
+        "thank you for listening",
+        "subscribe to my channel",
+        "subscribe to the channel",
+        "see you in the next video",
+        "see you in the next one",
+        "don t forget to like",
+        "captions by",
+        "transcribed by",
+        "translated by",
+        "mbc news",
         "subtitles by",
         "amara org",
         "please subscribe",
@@ -1148,6 +1234,22 @@ def transcribe_audio_groq(
                             continue
                         result = retry_resp.json()
                         text = (result.get("text") or "").strip()
+                    raw_segments = result.get("segments")
+                    if isinstance(raw_segments, list) and raw_segments:
+                        def _segment_is_suspect(seg: Any) -> bool:
+                            if not isinstance(seg, dict):
+                                return False
+                            nsp = float(seg.get("no_speech_prob", 0) or 0)
+                            alp = float(seg.get("avg_logprob", 0) or 0)
+                            cr = float(seg.get("compression_ratio", 0) or 0)
+                            return nsp > 0.60 or alp < -1.1 or cr > 2.4
+
+                        if all(_segment_is_suspect(seg) for seg in raw_segments):
+                            return {
+                                "ok": False,
+                                "hallucination_filtered": True,
+                                "error": "Low-confidence or looping STT segment filtered.",
+                            }
                     if is_silence_hallucination(text):
                         return {
                             "ok": False,

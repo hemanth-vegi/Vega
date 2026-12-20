@@ -129,6 +129,36 @@ class PillAssetContentTests(unittest.TestCase):
         self.assertNotIn("preventDefault", key_handler)
         self.assertNotIn('document.addEventListener("keydown"', js)
 
+    def test_phase2_companion_pill_and_top_right_trigger(self):
+        pill_html = read_web("pill.html")
+        pill_css = read_web("pill.css")
+        pill_js = read_web("pill.js")
+        index_html = read_web("index.html")
+        style_css = read_web("style.css")
+
+        for token in ("companion-orb", "companion-eye", "pill-border-shimmer"):
+            self.assertIn(token, pill_html, f"pill.html is missing {token}")
+        self.assertNotIn("M78 256c44-82", pill_html)
+
+        for token in (
+            "#e25d49",
+            "#f07c5a",
+            "@keyframes companion-float",
+            "@keyframes companion-blink",
+            "@keyframes ember-shimmer",
+            "@keyframes companion-done-bloom",
+            '[data-state="done"]',
+        ):
+            self.assertIn(token, pill_css, f"pill.css is missing {token}")
+
+        self.assertIn('"done"', pill_js)
+        self.assertIn("DONE_BLOOM_MS", pill_js)
+
+        for doc, name in ((index_html, "index.html"), (style_css, "style.css")):
+            for token in ("quick-pill-emblem", "quick-pill-pulse-ring"):
+                self.assertIn(token, doc, f"{name} is missing {token}")
+        self.assertIn("@keyframes quickPillRingBreathe", style_css)
+
 
 class PillRouteTests(unittest.TestCase):
     """/pill and its assets served by the real Bottle app (WSGI, no GUI)."""

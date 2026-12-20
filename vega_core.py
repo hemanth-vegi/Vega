@@ -601,6 +601,10 @@ def _load_config_unlocked():
         # A recognized wake word is enough by default; voiceprint enforcement can be enabled in Settings.
         cfg.setdefault("speaker_verification_enforce", False)
         cfg["config_version"] = 12
+    if cfg.get("config_version", 1) < 13:
+        # Require explicit wake word or manual mic toggle by default so ambient chatter does not auto-send.
+        cfg["talk_without_wake"] = False
+        cfg["config_version"] = 13
 
     # Save stripped config.json (never write keys to config.json)
     save_cfg = json.loads(json.dumps(cfg))
@@ -2215,8 +2219,40 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         if name == "gemini":
             from llm.engine import resolve_gemini_api_key
             return resolve_gemini_api_key(self.cfg)
+        from llm.engine import load_env_keys
+        env_keys = load_env_keys()
+        if name == "cloudflare":
+            key = (
+                self.cfg.get("cloudflare_api_key")
+                or os.environ.get("CLOUDFLARE_API_KEY")
+                or os.environ.get("CLOUDFLARE_API_TOKEN")
+                or env_keys.get("cloudflare", "")
+            ).strip()
+            account_id = (
+                self.cfg.get("cloudflare_account_id")
+                or os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+                or env_keys.get("cloudflare_account_id", "")
+            ).strip()
+            return key if (key and account_id) else ""
+        if name == "zai":
+            return (
+                self.cfg.get("zai_api_key")
+                or os.environ.get("ZAI_API_KEY")
+                or os.environ.get("GLM_API_KEY")
+                or env_keys.get("zai", "")
+            ).strip()
+        if name == "nvidia":
+            return (
+                self.cfg.get("nvidia_api_key")
+                or os.environ.get("NVIDIA_API_KEY")
+                or env_keys.get("nvidia", "")
+            ).strip()
         provider = EXTRA_PROVIDERS[name]
-        return (self.cfg.get(name + "_api_key") or os.environ.get(provider["env"], "")).strip()
+        return (
+            self.cfg.get(name + "_api_key")
+            or os.environ.get(provider["env"], "")
+            or env_keys.get(name, "")
+        ).strip()
 
     def _provider_key_is_invalid(self, name, key):
         invalid = self.__dict__.setdefault("_invalid_provider_keys", {})

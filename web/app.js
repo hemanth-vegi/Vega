@@ -427,7 +427,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (modelBadgeText) modelBadgeText.textContent = "Online (Gemini)";
 
     const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
-    if (composerCaption) composerCaption.textContent = "Say “Hey Vega” · Talk: Ctrl+Alt+V · Open: Ctrl+Alt+Space";
+    if (composerCaption) composerCaption.textContent = "Say “Hey Vega” · Ctrl+Alt+K for quick pill";
     if (modelBadge) modelBadge.className = "badge online";
 
     const messages = document.getElementById("messages-list");
@@ -461,7 +461,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     updateStatusBadge(readyText, "ready");
     const composerCaption = document.getElementById("composer-caption") || document.querySelector(".input-caption");
-    if (composerCaption) composerCaption.textContent = "Say “Hey Vega” · Talk: Ctrl+Alt+V · Open: Ctrl+Alt+Space";
+    if (composerCaption) composerCaption.textContent = "Say “Hey Vega” · Ctrl+Alt+K for quick pill";
     refreshChatList();
     loadProjects();
     loadLabLog();
@@ -1624,19 +1624,32 @@ document.addEventListener("DOMContentLoaded", () => {
     if (status.active_cloud_provider) window.vegaActiveCloudProvider = status.active_cloud_provider;
     const configured = new Set(status.configured_providers || []);
     const states = status.provider_states || {};
+    const keysMap = status.keys || {};
+    const hasAnyCloudKey =
+      status.has_cloud_key === true ||
+      configured.size > 0 ||
+      Object.entries(keysMap).some(([k, v]) => k !== "telegram" && Boolean(v));
     const enabledProviders = new Set(status.brain_options);
     VEGA_MODELS = modelCatalog.filter(model =>
       !["cerebras", "mistral", "cohere", "cloudflare", "zai"].includes(model.provider) || enabledProviders.has(model.provider)
     ).map(model => {
-      const configuredKey = configured.has(model.provider);
-      const state = states[model.provider] || (configuredKey ? "configured" : "nokey");
-      const blocked = ["nokey", "invalid"].includes(state);
-      let hint = "";
-      if (state === "nokey") hint = " · no key";
-      else if (state === "invalid") hint = " · invalid key";
-      else if (state === "limit") hint = " · rate limited";
       const item = { ...model };
-      item.available = ["auto", "ollama", "local"].includes(item.provider) || !blocked;
+      let hint = "";
+      if (item.provider === "ollama" || item.provider === "local") {
+        item.available = true;
+      } else if (item.provider === "auto") {
+        item.available = true;
+        if (!hasAnyCloudKey) hint = " · no key";
+      } else {
+        const configuredKey = configured.has(item.provider) || Boolean(keysMap[item.provider]);
+        let state = states[item.provider] || (configuredKey ? "configured" : "nokey");
+        if (configuredKey && state === "nokey") state = "configured";
+        const blocked = ["nokey", "invalid"].includes(state);
+        if (state === "nokey") hint = " · no key";
+        else if (state === "invalid") hint = " · invalid key";
+        else if (state === "limit") hint = " · rate limited";
+        item.available = !blocked;
+      }
       item.label = model.label + hint;
       item.title = model.title + hint;
       if (hint) item.desc = model.desc + ` Provider status: ${hint.slice(3)}.`;
@@ -2078,7 +2091,6 @@ document.addEventListener("DOMContentLoaded", () => {
       modeChatTab.classList.toggle("active", isChat);
       modeChatTab.setAttribute("aria-selected", String(isChat));
     }
-    if (newChatBtn) newChatBtn.classList.toggle("active", isChat);
     if (modeCareerTab) {
       modeCareerTab.classList.toggle("active", isCareer);
       modeCareerTab.setAttribute("aria-selected", String(isCareer));
@@ -2311,7 +2323,7 @@ document.addEventListener("DOMContentLoaded", () => {
     welcomeScreen.style.display = "none";
     if (chatMain) chatMain.classList.remove("is-new-chat");
 
-    const youRow = appendMessage("you", shown, null, null, null, currentAttachments);
+    const youRow = appendMessage("you", currentAttachments.length > 0 ? text : shown, null, null, null, currentAttachments);
 
     isGenerating = true;
     isSending = true;
@@ -2608,6 +2620,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const body = document.createElement("div");
     body.className = "message-body";
+    wrapper.appendChild(meta);
     if (isUser) {
       if (attachments && attachments.length > 0) {
         const imgAtts = attachments.filter(a => a.isImage && a.dataUrl);
@@ -2623,7 +2636,7 @@ document.addEventListener("DOMContentLoaded", () => {
             img.addEventListener("click", () => window.open(a.dataUrl, "_blank"));
             gallery.appendChild(img);
           });
-          body.appendChild(gallery);
+          wrapper.appendChild(gallery);
         }
 
         const fileAtts = attachments.filter(a => !a.isImage);
@@ -2636,19 +2649,20 @@ document.addEventListener("DOMContentLoaded", () => {
             badge.innerHTML = `<span class="file-type-icon">${a.isPdf ? "PDF" : "FILE"}</span> <span>${escapeHtml(a.name)}</span> <span style="opacity:0.6; font-size:10px;">(${formatBytes(a.size)})</span>`;
             filesRow.appendChild(badge);
           });
-          body.appendChild(filesRow);
+          wrapper.appendChild(filesRow);
         }
       }
-      const textDiv = document.createElement("div");
-      textDiv.textContent = text;
-      body.appendChild(textDiv);
+      if (text) {
+        const textDiv = document.createElement("div");
+        textDiv.textContent = text;
+        body.appendChild(textDiv);
+        wrapper.appendChild(body);
+      }
     } else {
       body.innerHTML = formatMarkdown(text);
       attachCodeCopyButtons(body);
+      wrapper.appendChild(body);
     }
-
-    wrapper.appendChild(meta);
-    wrapper.appendChild(body);
 
     // Message Actions
     const actions = document.createElement("div");

@@ -726,9 +726,10 @@ class Ears:
                 for s in segs:
                     nsp = float(getattr(s, "no_speech_prob", 0) or 0)
                     alp = float(getattr(s, "avg_logprob", 0) or 0)
-                    if nsp > 0.60 or alp < -1.1:
+                    cr = float(getattr(s, "compression_ratio", 0) or 0)
+                    if nsp > 0.60 or alp < -1.1 or cr > 2.4:
                         log_problem(f"cmd: dropped hallucination \"{s.text.strip()[:50]}\" "
-                                    f"(no_speech={nsp:.2f}, logprob={alp:.2f})")
+                                    f"(no_speech={nsp:.2f}, logprob={alp:.2f}, compression={cr:.2f})")
                         continue
                     txt = s.text.strip()
                     try:
@@ -831,6 +832,13 @@ class Ears:
             return ""
         groq_text = self.transcribe_groq(audio, prompt=prompt, timeout=groq_timeout)
         if groq_text:
+            try:
+                from voice.friend_voice import is_silence_hallucination
+                if is_silence_hallucination(groq_text):
+                    log_problem(f"command: dropped groq hallucination/repetition “{groq_text[:50]}”")
+                    return ""
+            except Exception:
+                pass
             return groq_text
         self.last_backend = "local_whisper"
         name = self.main_model_name()
@@ -847,7 +855,17 @@ class Ears:
                 if use_fast:
                     segments, _ = self.model(self.wake_model_name).transcribe(
                         clean_audio, language="en", beam_size=5, vad_filter=True, initial_prompt=prompt or self.hint)
-                    out["text"] = " ".join(s.text.strip() for s in segments).strip()
+                    kept = []
+                    for s in segments:
+                        nsp = float(getattr(s, "no_speech_prob", 0) or 0)
+                        alp = float(getattr(s, "avg_logprob", 0) or 0)
+                        cr = float(getattr(s, "compression_ratio", 0) or 0)
+                        if nsp > 0.60 or alp < -1.1 or cr > 2.4:
+                            log_problem(f"cmd(fast): dropped hallucination \"{s.text.strip()[:50]}\" "
+                                        f"(no_speech={nsp:.2f}, logprob={alp:.2f}, compression={cr:.2f})")
+                            continue
+                        kept.append(s.text.strip())
+                    out["text"] = " ".join(kept).strip()
                     self.last_lang = "en"
                 else:
                     out["text"] = self._words(clean_audio, False, prompt)
@@ -1375,10 +1393,11 @@ class WakeListener(threading.Thread):
         if loud_secs < 0.35:  # click, tap, or tiny blip, not a spoken command (allow brief commands like 'open brave' or 'mute')
             return
 
-        # Check overall audio RMS energy - reject pure silence / ambient hum
+        # Check overall audio RMS energy and peak - reject pure silence / faint ambient hum
         try:
             overall_rms = float(np.sqrt(np.mean(audio ** 2)))
-            if overall_rms < 0.005:
+            peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+            if overall_rms < 0.012 or peak < 0.025:
                 return
         except Exception:
             pass
@@ -1457,9 +1476,9 @@ class WakeListener(threading.Thread):
             log_problem(f"direct: dropped hallucination: '{t[:60]}'")
             return
         try:
-            from voice.friend_voice import is_silence_hallucination
-            if is_silence_hallucination(text):
-                log_problem(f"direct: dropped silence/script hallucination: '{text[:60]}'")
+            from voice.friend_voice import is_silence_hallucination, is_self_echo
+            if is_silence_hallucination(text) or is_self_echo(text):
+                log_problem(f"direct: dropped silence/repetition/echo: '{text[:60]}'")
                 return
         except Exception:
             pass
@@ -1493,6 +1512,13 @@ class WakeListener(threading.Thread):
                     beep("wake")
                 self.notify_wake(audio)
                 return
+            # Require basic agreement between the fast pre-check and full pass for non-wake open-window speech
+            if not has_telugu and not is_system_command(text) and t not in self.SINGLE_WORD_COMMANDS:
+                quick_content = {w for w in quick_words if w not in FILLERS and len(w) >= 3}
+                text_content = {w for w in t.split() if w not in FILLERS and len(w) >= 3}
+                if _sim(quick, t) < 0.45 and not (quick_content & text_content):
+                    log_problem(f"direct: dropped uncorrelated ambient transcript (quick='{quick[:40]}', full='{t[:40]}')")
+                    return
         if self.voice_score:
             try:
                 got = self.voice_score(audio)

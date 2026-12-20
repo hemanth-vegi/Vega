@@ -32,6 +32,7 @@
   var READY_TEXT = "Ready — say “Hey Vega”";
   var POLL_INTERVAL_MS = 20000;   // fallback poll while the SSE stream is down
   var TICKER_MAX = 90;            // keep reply snippets concise
+  var DONE_BLOOM_MS = 1050;       // brief warm bloom before settling to idle
 
   var pill = document.getElementById("pill");
   var pillWave = document.getElementById("pill-wave");
@@ -46,6 +47,7 @@
   var micBusy = false;
   var appLocked = false;
   var pollTimer = null;
+  var doneTimer = null;
   var lastNativeFocusRequest = 0;
 
   function reportPillError(message) {
@@ -107,9 +109,41 @@
     pillWave.classList.toggle("is-active", active);
   }
 
-  function applyState(next, ticker) {
+  function clearDoneTimer() {
+    if (doneTimer) {
+      window.clearTimeout(doneTimer);
+      doneTimer = null;
+    }
+  }
+
+  function applyState(next, ticker, options) {
     if (ticker) setTicker(ticker);
+    var skipDoneBloom = !!(options && options.skipDoneBloom);
+    var finishingWork = !skipDoneBloom &&
+      !appLocked &&
+      next === "ready" &&
+      (state === "thinking" || state === "speaking" || state === "executing");
+
+    if (finishingWork) {
+      clearDoneTimer();
+      state = "done";
+      pill.setAttribute("data-state", "done");
+      micBtn.classList.remove("recording");
+      micBtn.title = "Talk (Ctrl+Alt+V) — tap while Vega speaks to interrupt her";
+      syncPillWave(state);
+      doneTimer = window.setTimeout(function () {
+        doneTimer = null;
+        if (state === "done" && !appLocked) {
+          state = "ready";
+          pill.setAttribute("data-state", "ready");
+          syncPillWave(state);
+        }
+      }, DONE_BLOOM_MS);
+      return;
+    }
+
     if (next && next !== state) {
+      clearDoneTimer();
       state = next;
       pill.setAttribute("data-state", state);
       micBtn.classList.remove("recording");
@@ -134,7 +168,7 @@
 
   function showRequestError(prefix, err) {
     var detail = err && err.message ? err.message : String(err || "Request failed");
-    applyState("ready", prefix + ": " + detail);
+    applyState("ready", prefix + ": " + detail, { skipDoneBloom: true });
   }
 
   // Vega's "speaking" badge must not be cut short by an early "Ready" status:
@@ -145,6 +179,10 @@
       return;
     }
     if (state === "speaking" && badge === "ready") return;
+    if (state === "done" && badge === "ready") {
+      if (text) setTicker(text);
+      return;
+    }
     if (state === "listening" && badge === "thinking") applyState("thinking", text);
     else applyState(badge || "ready", text);
   }
@@ -156,7 +194,7 @@
         if (!s) return;
         appLocked = !!s.locked;
         if (s.locked) applyState("locked", "Locked — say “Hey Vega” to unlock");
-        else if (state !== "listening" && state !== "speaking") applyState("ready", s.status || READY_TEXT);
+        else if (state !== "listening" && state !== "speaking" && state !== "done") applyState("ready", s.status || READY_TEXT);
       }).catch(function () {});
     }, POLL_INTERVAL_MS);
   }
@@ -284,8 +322,10 @@
     } else if (type === "jarvis_task") {
       if (!appLocked && data && data.status === "running") {
         applyState("executing", data.step || "Running command…");
-      } else if (data && (data.status === "completed" || data.status === "failed" || data.status === "cancelled") && state === "executing") {
+      } else if (data && data.status === "completed" && state === "executing") {
         applyState("ready", data.summary || READY_TEXT);
+      } else if (data && (data.status === "failed" || data.status === "cancelled") && state === "executing") {
+        applyState("ready", data.summary || READY_TEXT, { skipDoneBloom: true });
       }
     }
   }
