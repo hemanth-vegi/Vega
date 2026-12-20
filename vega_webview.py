@@ -256,10 +256,6 @@ _LOCK_ALLOWED_API = {
     "/api/lock/verify", "/api/lock/now", "/api/lock/voice_unlock",
     "/api/quit", "/api/agent/options", "/api/auth/token", "/api/telemetry",
     "/api/health", "/api/settings/persona",
-    "/api/settings/english-coach", "/api/settings/english-coach/",
-    "/api/settings/network-mode", "/api/settings/network-mode/",
-    "/api/settings/lock_on_start", "/api/settings/lock_on_start/",
-    "/api/settings/reset_data", "/api/settings/reset_data/",
     "/api/activity", "/api/activity/",
     "/api/orchestrator/status", "/api/orchestrator/status/",
     "/api/jarvis/status", "/api/jarvis/status/",
@@ -269,27 +265,16 @@ _LOCK_ALLOWED_API = {
     "/api/pill/diagnostic", "/api/pill/focus", "/api/pill/drag", "/api/pill/reset_pos",
     "/api/pill/mode",
     "/api/window/show_main",
-    "/api/career/github/sync", "/api/career/github/sync/",
-    "/api/career/github/repos", "/api/career/github/repos/",
-    "/api/career/github/repo/toggle", "/api/career/github/repo/toggle/",
-    "/api/career/resume/analyze-jd", "/api/career/resume/analyze-jd/",
-    "/api/career/analyze-jd", "/api/career/analyze-jd/",
-    "/api/career/resume/generate-tailored", "/api/career/resume/generate-tailored/",
-    "/api/career/resume/generate", "/api/career/resume/generate/",
-    "/api/career/generate_resume", "/api/career/generate_resume/",
-    "/api/career/tailor", "/api/career/tailor/",
-    "/api/career/download_pdf", "/api/career/download_pdf/",
-    "/api/career/resume/session/start", "/api/career/resume/session/start/",
-    "/api/career/resume/session/by-chat", "/api/career/resume/session/by-chat/",
-    "/api/career/resume/session/update", "/api/career/resume/session/update/",
-    "/api/career/resume/session/export-pdf", "/api/career/resume/session/export-pdf/",
-    "/api/career/resume/session/close", "/api/career/resume/session/close/",
 }
 
 
 @bottle.hook("before_request")
 def protect_locked_api():
-    if S["locked"] and request.path.startswith("/api/") and request.path not in _LOCK_ALLOWED_API:
+    is_locked_blocked = S["locked"] and request.path.startswith("/api/") and (
+        request.path not in _LOCK_ALLOWED_API
+        or (request.path == "/api/settings/persona" and request.method not in ("GET", "OPTIONS"))
+    )
+    if is_locked_blocked:
         msg = ("Vega is locked. Unlock Vega to use Agent and Practice Lab."
                if request.path.startswith("/api/agent/") or request.path.startswith("/api/practice-lab")
                else "Vega is locked.")
@@ -845,7 +830,7 @@ def on_voice_command(text, audio=None):
 
     try:
         from voice.friend_voice import is_silence_hallucination
-        if is_silence_hallucination(text):
+        if is_silence_hallucination(text, allow_short=vega._has_active_pending_state()):
             vega_voice.log_problem(f"voice guard: dropped hallucination/repetition loop “{text[:80]}”")
             status(ready_text(), "ready")
             return
@@ -1127,8 +1112,15 @@ def record_and_transcribe():
         if audio is None:
             return "", None, None
         status("Transcribing…", "thinking")
-        waiting = getattr(vega, "pending_action", None)
-        text = ears.transcribe(audio, prompt="Yes. No. Yes, go ahead. No, cancel." if waiting else None)
+        waiting_action = getattr(vega, "pending_action", None)
+        waiting_learn = getattr(vega, "pending_learn_skill", None)
+        waiting_learn_confirm = (
+            isinstance(waiting_learn, dict)
+            and waiting_learn.get("stage") == "confirm"
+            and time.time() <= waiting_learn.get("expires", 0)
+        )
+        waiting = waiting_action or waiting_learn_confirm
+        text = ears.transcribe(audio, prompt="Yes. No. Yes, learn it. Yes, go ahead. No, cancel." if waiting else None)
         return (text or "").strip(), audio, None
     except Exception as e:
         log_error(f"mic error: {e}\n{traceback.format_exc()}")
@@ -1231,7 +1223,17 @@ def quick_submit(text, request_surface=None):
             open_window()
             out = {"text": "Opening Vega."}
         else:
-            out = vega.handle(text, source="laptop", request_surface=request_surface)
+            chat_model = cfg.get("chat_model") if isinstance(cfg.get("chat_model"), dict) else {}
+            provider = chat_model.get("provider") or None
+            model = chat_model.get("model") or None
+            out = vega.handle(
+                text,
+                source="laptop",
+                request_surface=request_surface,
+                preferred_provider=provider,
+                preferred_model=model,
+                mode="chat",
+            )
         chat = add_to_chat("you", text)
         store.add(chat, "vega", out.get("text", ""))
         broadcast_event("voice_input", {"text": text, "chat_id": chat["id"]})
@@ -3075,6 +3077,7 @@ def initial_state():
         "wake_only_me": bool(cfg.get("speaker_verification_enforce", False)),
         "speaker_verification_enforce": bool(cfg.get("speaker_verification_enforce", False)),
         "private_mode": bool(cfg.get("private_mode", False)),
+        "brain_mode_setting": cfg.get("brain_mode") or ("private" if cfg.get("private_mode", False) else "online"),
         "version": VERSION,
         "status": ready_text(),
         "keys": _configured_keys_status(),
@@ -3085,7 +3088,10 @@ _gemini_check = {"t": 0.0, "ok": False}
 
 
 def brain_label():
-    if cfg.get("private_mode", False):
+    bm = str(cfg.get("brain_mode") or "").strip().lower()
+    if bm == "offline":
+        return "Offline (Local Qwen)"
+    if bm == "private" or cfg.get("private_mode", False):
         return "Private (laptop only)"
     from tools.telemetry import get_active_cloud_provider_name
     cloud = get_active_cloud_provider_name()
@@ -3172,6 +3178,8 @@ def get_status():
     from tools.telemetry import get_active_cloud_provider_name
     active_cloud = get_active_cloud_provider_name()
     return as_json({"brain_mode": brain_label(), "active_cloud_provider": active_cloud,
+                    "brain_mode_setting": cfg.get("brain_mode") or ("private" if cfg.get("private_mode", False) else "online"),
+                    "private_mode": bool(cfg.get("private_mode", False)),
                     "listening_on": bool(cfg.get("wake_word_on", True)),
                     "voice_on": bool(cfg.get("voice_on", True)), "locked": S["locked"], "status_text": ready_text(),
                     "active_chat_id": active_chat_id, "version": VERSION,
@@ -3297,7 +3305,7 @@ def mic_start():
     if text:
         try:
             from voice.friend_voice import is_silence_hallucination
-            if is_silence_hallucination(text):
+            if is_silence_hallucination(text, allow_short=vega._has_active_pending_state()):
                 vega_voice.log_problem(f"mic_start: dropped hallucination/repetition loop “{text[:80]}”")
                 return as_json({"ok": True, "text": "", "hallucination_filtered": True,
                                 "language": ears.last_lang, "model": ears.main_model_name(),
@@ -4108,10 +4116,14 @@ def phone_allow():
 # ---- settings
 @route("/api/settings/mode", method="POST")
 def set_mode():
-    mode = body().get("mode", "online")
+    mode = str(body().get("mode", "online") or "online").strip().lower()
+    if mode not in ("online", "offline", "private"):
+        mode = "online"
+    cfg["brain_mode"] = mode
     cfg["private_mode"] = mode in ("private", "offline")
+    save_config_value("brain_mode", mode)
     save_config_value("private_mode", cfg["private_mode"])
-    return as_json({"ok": True, "brain_mode": brain_label()})
+    return as_json({"ok": True, "brain_mode": brain_label(), "brain_mode_setting": mode, "private_mode": cfg["private_mode"]})
 
 
 SAFE_SETTINGS = {"voice_on", "wake_word_on", "cloud_speech", "speech_rate", "talk_without_wake", "wake_only_me",
@@ -4247,7 +4259,8 @@ def settings_reset_data_endpoint():
         result = reset_all_data(interactive=False, verbose=False)
         return as_json(result)
     except Exception as e:
-        return as_json({"status": "error", "message": str(e)}, code=500)
+        response.status = 500
+        return as_json({"status": "error", "message": str(e)})
 
 
 @route("/api/quickbar/toggle", method="POST")
@@ -6438,7 +6451,7 @@ def voice_listen_local_endpoint():
             if text:
                 try:
                     from voice.friend_voice import is_silence_hallucination
-                    if is_silence_hallucination(text):
+                    if is_silence_hallucination(text, allow_short=vega._has_active_pending_state()):
                         vega_voice.log_problem(f"listen-local: dropped hallucination/repetition loop “{text[:80]}”")
                         return as_json({"ok": True, "text": "", "hallucination_filtered": True, "source": "local_mic"})
                 except Exception:

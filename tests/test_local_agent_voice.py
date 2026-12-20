@@ -807,7 +807,9 @@ class AgentSafetyAndPracticeLabTests(unittest.TestCase):
         
         # Navigation in app.js
         self.assertIn('modePracticeTab.addEventListener("click", () => setAppMode("practice"))', app_js)
-        self.assertIn('dailyPracticeLab.addEventListener("click", () => setAppMode("practice"))', app_js)
+        practice_click = app_js.split('dailyPracticeLab.addEventListener("click",', 1)[1].split("});", 1)[0]
+        self.assertIn("hideDailyHub()", practice_click)
+        self.assertIn('setAppMode("practice")', practice_click)
         self.assertIn('practiceNavChat.addEventListener("click", () => setAppMode("chat"))', app_js)
         self.assertTrue('practiceNavAgent.addEventListener("click", () => setAppMode("agent"))' in app_js or 'practiceNavChat.addEventListener("click", () => setAppMode("chat"))' in app_js)
         

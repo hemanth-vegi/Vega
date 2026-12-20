@@ -182,10 +182,17 @@ class LabLogMixin:
             d = self.plan_day(plan, i)
             say = f"Your score is {score} out of 10. The full review is on screen." if score is not None else "It's on screen."
             return reply((f"Lab Log review, {d['label']}:\n" if d and score is not None else "") + text, say, open_lablog=False)
-        m = re.match(r"^(?:how (?:do|can|should) i (?:learn|study)|where (?:can|do|should) i (?:learn|study)|(?:show |give me )?(?:study |learning )?"
-                     r"(?:sources|resources|materials?|links))(?:.*?)(today|tomorrow|yesterday)?(?:'?s)?(?: topic| task)?$", t)
-        if m and re.search(r"learn|study|sources|resources|material|links", t) and not re.search(r"internship|news", t):
-            which = m.group(1) or ("today" if re.search(r"today|this|it\b", t) else "today")
+        m = re.match(
+            r"^(?:(?:how|where)\s+(?:do|can|should)\s+i\s+(?:learn|study)\s+"
+            r"(?:(?:for\s+)?(?:(today|tomorrow|yesterday)(?:'?s)?(?:\s+(?:topic|task|lesson|lab|plan))?"
+            r"|this(?:\s+(?:topic|task|lesson|lab))?|it|(?:my\s+|the\s+)?(?:study\s+plan|lab\s?log(?:\s+topic|\s+task)?)))"
+            r"|(?:show\s+|give\s+me\s+)?(?:my\s+)?(?:(today|tomorrow|yesterday)(?:'?s)?\s+)?"
+            r"(?:study|learning|lab\s?log)\s+(?:sources|resources|materials?|links)"
+            r"(?:\s+(?:for\s+)?(?:(today|tomorrow|yesterday)(?:'?s)?(?:\s+(?:topic|task|lesson|lab))?|this(?:\s+(?:topic|task|lesson|lab))?|my\s+(?:study\s+)?plan))?)$",
+            t,
+        )
+        if m and not re.search(r"internship|news", t):
+            which = m.group(1) or m.group(2) or m.group(3) or "today"
             return self.learn_text(idx + (1 if which == "tomorrow" else -1 if which == "yesterday" else 0))
         m = re.match(r"^(?:read|what'?s in|what is in)\s+(?:me\s+)?(?:my\s+|the\s+|our\s+|today'?s\s+)?(?:lab ?log|lablog)(?:\s+(?:for\s+)?(today|yesterday))?$", t)
         if m:

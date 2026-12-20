@@ -2012,7 +2012,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (chatSearch && chatSearch.parentElement) {
     chatSearch.parentElement.addEventListener("click", () => {
       if (sidebar && sidebar.classList.contains("collapsed")) {
-        sidebar.classList.remove("collapsed");
+        toggleSidebarCollapsed(false);
         setTimeout(() => chatSearch.focus(), 150);
       }
     });
@@ -2173,17 +2173,23 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const dailyAgentTasks = document.getElementById("daily-agent-tasks");
   if (dailyAgentTasks) {
-    dailyAgentTasks.addEventListener("click", () => setAppMode("work"));
+    dailyAgentTasks.addEventListener("click", () => {
+      hideDailyHub();
+      setAppMode("career");
+    });
   }
   const dailyPracticeLab = document.getElementById("daily-practice-lab");
   if (dailyPracticeLab) {
-    dailyPracticeLab.addEventListener("click", () => setAppMode("practice"));
+    dailyPracticeLab.addEventListener("click", () => {
+      hideDailyHub();
+      setAppMode("practice");
+    });
   }
   const settingsOpenAgents = document.getElementById("settings-open-agents");
   if (settingsOpenAgents) {
     settingsOpenAgents.addEventListener("click", () => {
       settingsModal.classList.add("hidden");
-      setAppMode("agent");
+      setAppMode("career");
     });
   }
 
@@ -2833,6 +2839,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // Load Chat History
   function loadChat(chatId) {
     if (window.VegaLabLog) window.VegaLabLog.close();
+    setAppMode("chat");
     activeChatId = chatId;
     window.activeChatId = chatId;
     messagesList.innerHTML = "";
@@ -4263,8 +4270,22 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     if (practiceReset) {
-      practiceReset.addEventListener("click", () => {
-        practiceTranscript = "Terminal reset. Type help for supported commands.\n";
+      practiceReset.addEventListener("click", async () => {
+        try {
+          const res = await fetch("/api/practice-lab/command", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ command: "reset" })
+          });
+          const data = await res.json();
+          if (practiceCwd) {
+            practiceCwd.textContent = (data && data.state && data.state.cwd) || "/home/student";
+          }
+          practiceTranscript = ((data && data.output) || "Terminal reset.") + "\nType help for supported commands.\n";
+        } catch (err) {
+          if (practiceCwd) practiceCwd.textContent = "/home/student";
+          practiceTranscript = `Reset error: ${err.message}\n`;
+        }
         if (practiceOutput) practiceOutput.textContent = practiceTranscript;
       });
     }

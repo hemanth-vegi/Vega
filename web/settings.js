@@ -66,20 +66,47 @@
     if (cfStatus && st.keys) {
       cfStatus.textContent = st.keys.cloudflare ? "Cloudflare credentials saved. Paste new ones only to replace them." : "No Cloudflare credentials yet.";
     }
+    const activeBrainMode = st.brain_mode_setting
+      || (st.brain_mode && st.brain_mode.toLowerCase().includes("offline") && st.private_mode
+        ? "offline"
+        : (st.private_mode ? "private" : "online"));
     document.querySelectorAll(".segmented-control .seg-btn").forEach(b =>
-      b.classList.toggle("active", st.private_mode ? b.dataset.mode === "private" : b.dataset.mode === "online"));
+      b.classList.toggle("active", b.dataset.mode === activeBrainMode));
   }
 
   const vegaVoiceSelect = $("vega-voice-select");
   const vegaVoiceStatus = $("vega-voice-status");
   const vegaVoiceTest = $("vega-voice-test");
-  if (vegaVoiceSelect) {
+  const personaModeSelect = $("persona-mode-select");
+  const coachToggleCheck = $("coach-toggle-check");
+  if (vegaVoiceSelect || personaModeSelect || coachToggleCheck) {
     fetch("/api/settings/persona").then(r => r.json()).then(res => {
-      if (res && res.ok && [...vegaVoiceSelect.options].some(o => o.value === res.tts_voice)) {
+      if (!res || !res.ok) return;
+      if (vegaVoiceSelect && [...vegaVoiceSelect.options].some(o => o.value === res.tts_voice)) {
         vegaVoiceSelect.value = res.tts_voice;
       }
+      if (personaModeSelect && res.persona_mode && [...personaModeSelect.options].some(o => o.value === res.persona_mode)) {
+        personaModeSelect.value = res.persona_mode;
+      }
+      if (coachToggleCheck && (res.english_coach_enabled !== undefined || res.english_coach !== undefined)) {
+        coachToggleCheck.checked = !!(res.english_coach_enabled ?? res.english_coach);
+      }
     }).catch(() => {});
-
+  }
+  if (personaModeSelect) {
+    personaModeSelect.addEventListener("change", () => {
+      post("/api/settings/persona", { persona_mode: personaModeSelect.value }).catch(() => {});
+    });
+  }
+  if (coachToggleCheck) {
+    coachToggleCheck.addEventListener("change", () => {
+      post("/api/settings/persona", {
+        english_coach: coachToggleCheck.checked,
+        english_coach_enabled: coachToggleCheck.checked,
+      }).catch(() => {});
+    });
+  }
+  if (vegaVoiceSelect) {
     vegaVoiceSelect.addEventListener("change", async () => {
       if (vegaVoiceStatus) vegaVoiceStatus.textContent = "Saving voice…";
       try {

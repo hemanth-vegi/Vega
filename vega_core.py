@@ -1002,9 +1002,9 @@ def _strip_career_study_text(text):
 class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMixin):
     SKILL_NAMES = (
         "help", "remember_it", "listening_command", "speak_answers_command", "voice_language",
-        "words_command", "lablog_command", "projects_command", "summarize", "briefing",
-        "internships", "time_and_date", "notebook", "diary_command", "todo", "tracking",
-        "reminders", "contacts", "vm", "devops_command", "lock_screen", "laptop_status",
+        "words_command", "lablog_command", "reminders", "todo", "notebook", "diary_command",
+        "projects_command", "summarize", "briefing", "internships", "time_and_date", "tracking",
+        "contacts", "vm", "devops_command", "lock_screen", "laptop_status",
         "pc_agent_skill", "documents", "system_control", "laptop_control", "weather", "news", "search_and_play",
         "sites_command", "open_thing", "plan", "wikipedia"
     )
@@ -1016,6 +1016,17 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         "weather", "news", "internships", "laptop_status", "documents", "plan",
         "tracking", "wikipedia", "search_and_play", "sites_command", "open_thing", "time_and_date"
     }
+    LEARN_OFFER_RE = re.compile(r"\bwant me to learn it\b|\bshould i learn (?:it|that|this)\b", re.I)
+    LEARN_YES_RE = re.compile(
+        r"^(?:(?:yes|yeah|yep|yup|ya|sure|ok|okay|okk|please|haan|ha|avunu|go ahead|do it)\b[\s,!]*)?"
+        r"(?:please\s+)?(?:learn|teach|add|save)\s+(?:it|that|this)(?:\s+(?:as|to)\s+(.+))?$"
+        r"|^(?:yes|yeah|yep|yup|ya|sure|ok|okay|okk|haan|avunu|go ahead|do it)(?:\s+please)?$",
+        re.I,
+    )
+    LEARN_NO_RE = re.compile(
+        r"^(?:no|nope|nah|cancel|never\s*mind|not now|skip|leave it|don'?t(?:\s+learn(?:\s+it)?)?|do not(?:\s+learn(?:\s+it)?)?)\b",
+        re.I,
+    )
 
     def __init__(self):
         self.cfg = load_config()
@@ -1024,6 +1035,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         self.history = self._load_history()
         self.diary_mode = False
         self.active_doc = None   # (name, text)
+        self.pending_reminder = None
+        self.pending_learn_skill = None
         self.stop_flag = threading.Event()
         self.available_tools = {
             name: getattr(self, name)
@@ -1343,7 +1356,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                     )
                 return self._screen_analysis_response(raw, preferred_provider, request_surface)
             prev = getattr(self, "prev_user_raw", None)
-            if raw and not self.diary_mode and prev and not images:
+            if raw and not self.diary_mode and prev and not images and not self._has_active_pending_state():
                 fixed = self.correction(clean_command(raw), prev, source, on_token, spoken)
                 if fixed is not None:
                     return fixed
@@ -1440,6 +1453,158 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             out["text"] = note + out["text"]
         return out
 
+    def _has_active_pending_state(self):
+        now = time.time()
+        action = getattr(self, "pending_action", None)
+        if isinstance(action, tuple) and len(action) >= 2 and now <= action[1]:
+            return True
+        word_learn = getattr(self, "pending_learn", None)
+        if isinstance(word_learn, tuple) and len(word_learn) >= 3 and now <= word_learn[2]:
+            return True
+        rem = getattr(self, "pending_reminder", None)
+        if isinstance(rem, dict) and now <= rem.get("expires", 0):
+            return True
+        skill_learn = getattr(self, "pending_learn_skill", None)
+        if isinstance(skill_learn, dict) and now <= skill_learn.get("expires", 0):
+            return True
+        mem = getattr(self, "pending_memory", None)
+        if isinstance(mem, tuple) and len(mem) >= 2 and now <= mem[1]:
+            return True
+        return False
+
+    def _maybe_capture_pending_learn_offer(self, request_text, out, source):
+        if isinstance(out, dict) and self.LEARN_OFFER_RE.search(_coerce_text(out.get("text", ""))):
+            req = _coerce_text(request_text).strip()
+            self.pending_learn_skill = {
+                "stage": "confirm",
+                "request": req,
+                "trigger": clean_command(req),
+                "source": source,
+                "expires": time.time() + 300,
+            }
+            out["pending_learn"] = True
+
+    def _load_learned_macros(self):
+        data = read_json("learned_macros.json", {})
+        return data if isinstance(data, dict) else {}
+
+    def _save_learned_macro(self, trigger, action, request=""):
+        trig = clean_command(trigger or request)
+        act = str(action or "").strip()
+        if not trig or not act:
+            return
+        macros = self._load_learned_macros()
+        macros[trig] = {
+            "action": act,
+            "request": str(request or trigger).strip(),
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        write_json("learned_macros.json", macros)
+
+    def _match_learned_macro(self, t):
+        key = str(t or "").strip().lower()
+        if not key:
+            return None
+        entry = self._load_learned_macros().get(key)
+        if isinstance(entry, dict):
+            action = str(entry.get("action") or "").strip()
+        elif isinstance(entry, str):
+            action = entry.strip()
+        else:
+            return None
+        if action and clean_command(action) != key:
+            return action
+        return None
+
+    def check_pending_learn_skill(self, t, raw):
+        pending = getattr(self, "pending_learn_skill", None)
+        if not isinstance(pending, dict):
+            return None
+        if time.time() > pending.get("expires", 0):
+            self.pending_learn_skill = None
+            return None
+        if pending.get("source") not in (None, getattr(self, "_source", None)):
+            return None
+
+        stage = pending.get("stage")
+        req = pending.get("request") or pending.get("trigger") or "that command"
+        trigger = pending.get("trigger") or clean_command(req)
+
+        if stage == "confirm":
+            if self.LEARN_NO_RE.match(t):
+                self.pending_learn_skill = None
+                return reply("Okay, I won't learn that right now.", kind="learn")
+            m = self.LEARN_YES_RE.match(t)
+            if not m:
+                self.pending_learn_skill = None
+                return None
+            inline_action = (m.group(1) or "").strip() if m.lastindex else ""
+            if inline_action:
+                self._save_learned_macro(trigger, inline_action, req)
+                self.pending_learn_skill = None
+                return reply(
+                    f"Learned! From now on, when you say “{trigger}”, I'll run: {inline_action}.",
+                    f"Learned! When you say {trigger}, I'll run {inline_action}.",
+                    kind="learn",
+                    learned_macro={"trigger": trigger, "action": inline_action},
+                )
+            self.pending_learn_skill = {
+                "stage": "define",
+                "request": req,
+                "trigger": trigger,
+                "source": getattr(self, "_source", None),
+                "expires": time.time() + 300,
+            }
+            msg = (
+                f"Got it — let's teach me “{req}”.\n"
+                "Tell me what Vega command(s) or app/website I should run when you say that "
+                "(for example: “open brave and open github”). Say “cancel” to stop."
+            )
+            say = f"Got it, let's teach me {req}. Tell me what command or app I should run when you say that, or say cancel."
+            return reply(msg, say, kind="learn", pending_learn=True)
+
+        if stage == "define":
+            if self.LEARN_NO_RE.match(t):
+                self.pending_learn_skill = None
+                return reply("Okay, cancelled learning that command.", kind="learn")
+            is_reminder_req = bool(
+                self._extract_reminder_body(t) is not None
+                or re.match(r"^(?:set (?:an |a |my )?alarm|wake me(?: up)?)\b", t)
+                or re.search(
+                    r"^(?:what are |show |list |read )?(?:all )?(?:my )?(?:reminders|alarms)$"
+                    r"|any reminders|do i have (?:any )?reminders"
+                    r"|^(?:cancel|delete|remove|clear)\s+(?:all\s+)?(?:my\s+|the\s+)?(?:reminders?|alarms?)\b",
+                    t,
+                )
+            )
+            is_unrelated_question = bool(
+                (
+                    str(raw or "").strip().endswith("?")
+                    or re.match(
+                        r"^(?:why|how\s+(?:do|does|did|can|could|to|is|are|much|many)|who\s+(?:is|was|are|were)|where\s+(?:is|are|can)|"
+                        r"explain|define|describe|compare|tell\s+me\s+about|"
+                        r"what\s+(?:is|are|was|were|does|do)\s+(?!the\s+(?:time|date|weather)\b))\b",
+                        t,
+                    )
+                )
+                and not re.match(r"^(?:what(?:'s|\s+is)?\s+(?:the\s+)?(?:time|date|weather)|what\s+time\s+is\s+it)\b", t)
+            )
+            if is_reminder_req or is_unrelated_question:
+                self.pending_learn_skill = None
+                return None
+            action = str(raw or "").strip()
+            if not action:
+                return reply("Tell me the command I should run for that, or say cancel.", kind="learn", pending_learn=True)
+            self._save_learned_macro(trigger, action, req)
+            self.pending_learn_skill = None
+            return reply(
+                f"Learned! From now on, when you say “{trigger}”, I'll run: {action}.",
+                f"Learned! When you say {trigger}, I'll run {action}.",
+                kind="learn",
+                learned_macro={"trigger": trigger, "action": action},
+            )
+        return None
+
     def _handle(self, text, source="laptop", on_token=None, spoken=False, images=None, preferred_provider=None, preferred_model=None, mode="chat"):
         """
         Understand one message and answer it.
@@ -1457,15 +1622,19 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         t = clean_command(raw)
 
         # Fast-path direct Ollama routing in Chat Mode: bypass legacy agent/ReAct/smart_commands hooks
-        if mode == "chat" and preferred_provider in ("ollama", "local") and not self.diary_mode:
+        if mode == "chat" and preferred_provider in ("ollama", "local") and not self.diary_mode and not getattr(self, "_in_macro", False):
             from vega_control import is_system_command
             from vega_agent_planner import DesktopAgentPlanner
-            if not is_system_command(t) and not self.check_confirm(t) \
+            if not self._has_active_pending_state() \
+                    and not is_system_command(t) and not self.has_pending_confirm(t) \
+                    and self._match_learned_macro(self.apply_my_words(t)) is None \
                     and self._youtube_play_steps(t) is None \
                     and plan_compound_action(t) is None \
                     and not DesktopAgentPlanner.needs_planner(t, raw):  # compound Tenglish & Phase 8 stay deterministic
-                return self.chat(raw, source, on_token, images=images,
-                                 preferred_provider=preferred_provider, preferred_model=preferred_model)
+                out = self.chat(raw, source, on_token, images=images,
+                                preferred_provider=preferred_provider, preferred_model=preferred_model)
+                self._maybe_capture_pending_learn_offer(raw, out, source)
+                return out
 
         # Fix verb typos like "opm" -> "open" even when typed
         words = t.split()
@@ -1478,7 +1647,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         # --- Speech autocorrect: fix accent / STT errors before processing ---
         if spoken and t:
             # Filter out obvious STT garbage (ambient noise, TV audio, etc.)
-            if SPEECH_GARBAGE.match(t):
+            if not self._has_active_pending_state() and SPEECH_GARBAGE.match(t):
                 return reply("I didn't catch that. Could you say it again?", "I didn't catch that.")
             # Build known vocabulary from apps, sites, contacts
             vocab = set()
@@ -1525,6 +1694,12 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         out = self.check_confirm(t)  # an answer to "Are you sure?"
         if out is not None:
             return out
+        out = self.check_pending_reminder(t, raw)  # label follow-up after "What should I remind you about?"
+        if out is not None:
+            return out
+        out = self.check_pending_learn_skill(t, raw)  # follow-up after "Want me to learn it?"
+        if out is not None:
+            return out
         out = self.words_command(t, raw)  # teaching her words comes before using them
         if out is not None:
             return out
@@ -1535,6 +1710,15 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             return reply("Opening your Lab Log.", "Opening your Lab Log.", open_lablog=True)
         # his own words and Telugu / Tenglish phrases -> Vega's English commands
         t1 = self.apply_my_words(t)
+        if not getattr(self, "_in_macro", False):
+            macro_action = self._match_learned_macro(t1)
+            if macro_action:
+                self._in_macro = True
+                try:
+                    return self._handle(macro_action, source=source, on_token=on_token, spoken=False,
+                                        preferred_provider=preferred_provider, preferred_model=preferred_model, mode=mode)
+                finally:
+                    self._in_macro = False
         # Compound Tenglish/English actions ("chat gpt open chesi andhulo new chat") become a
         # structured plan before any single-app matcher can swallow the sentence as a literal name.
         plan = plan_compound_action(t1)
@@ -1589,6 +1773,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         if unknown is not None:
             return unknown
         out = self.chat(raw, source, on_token, images=images, preferred_provider=preferred_provider, preferred_model=preferred_model)
+        self._maybe_capture_pending_learn_offer(raw, out, source)
         fact = self.memory_suggestion(raw) if out.get("kind") == "chat" else None
         if fact:
             self.pending_memory = (fact, time.time() + 300)
@@ -2938,6 +3123,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             out["source_label"] = source_label
             if is_explain_req:
                 out["full_speech"] = True
+            self._maybe_capture_pending_learn_offer(shown or text, out, source)
             return out
 
     FAKE_ACTION = re.compile(
@@ -3044,7 +3230,12 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         if re.match(r"^(?:please\s+)?(?:remember|save|note|keep|learn from|memorise|memorize)\s+(?:this|our|the|today'?s|that)\s+"
                     r"(?:whole\s+)?(?:conversation|chat|talk|discussion)\b|^remember (?:what we (?:talked|discussed|said)|everything we)\b", t):
             return self.remember_conversation()
-        if not re.match(r"^(?:yes,?\s+)?(?:remember|save|note|keep)\s+(?:it|this|that)(?:\s+please)?$|^yes remember$|^haa?n?,? gurthu pettuko$", t):
+        is_learn_fix = bool(re.match(r"^(?:yes,?\s+)?learn\s+(?:it|this|that)(?:\s+please)?$", t))
+        if is_learn_fix:
+            learn = getattr(self, "pending_learn", None)
+            if not (learn and time.time() < learn[2]):
+                return None
+        elif not re.match(r"^(?:yes,?\s+)?(?:remember|save|note|keep)\s+(?:it|this|that)(?:\s+please)?$|^yes remember$|^haa?n?,? gurthu pettuko$", t):
             return None
         learn = getattr(self, "pending_learn", None)
         if learn and time.time() < learn[2]:
@@ -3118,7 +3309,10 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         now = datetime.now()
         b = " " + words_to_digits(body.lower()) + " "
         b = b.replace("half an hour", "30 minutes").replace("half hour", "30 minutes")
-        b = b.replace("o'clock", "").replace("a.m.", "am").replace("p.m.", "pm").replace("a. m.", "am").replace("p. m.", "pm")
+        had_oclock = bool(re.search(r"\b\d{1,2}\s*o['’]?\s*clock\b|\b\d{1,2}\s*oclock\b", b))
+        b = re.sub(r"\bo['’]?\s*clock\b|\boclock\b", " ", b)
+        b = b.replace("a.m.", "am").replace("p.m.", "pm").replace("a. m.", "am").replace("p. m.", "pm")
+        b = " " + re.sub(r"\s+", " ", b).strip() + " "
 
         m = re.search(r"\bin\s+(\d+|a|an)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b", b)
         if m:
@@ -3136,7 +3330,12 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             b = b[:dm.start()] + " " + b[dm.end():]
 
         m = re.search(r"(?:\bat\s+|\bfor\s+|^\s*|\s)(\d{1,2})(?:[:.\s](\d{2}))?\s*(am|pm)\b", b)
-        m24 = None if m else re.search(r"\bat\s+(\d{1,2})(?:[:.](\d{2}))?\b", b)
+        m24 = None if m else re.search(
+            r"\b(?:at|for)\s+(\d{1,2})(?:[:.](\d{2}))?(?!\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?)\b)\b",
+            b,
+        )
+        if not m and not m24 and had_oclock:
+            m24 = re.search(r"(?:^\s*|\s)(\d{1,2})(?:[:.](\d{2}))?\b", b)
         mm = m or m24
         if not mm:
             return None, body
@@ -3169,10 +3368,75 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
 
     @staticmethod
     def tidy_reminder_text(rest):
-        r = re.sub(r"\s+", " ", rest).strip(" ,.")
-        r = re.sub(r"^(to|that|about|me to|me that|me about)\s+", "", r)
-        r = re.sub(r"\s+(at|on|for|by)$", "", r)
+        r = re.sub(r"\bo['’]?\s*clock\b|\boclock\b", " ", str(rest or ""))
+        r = re.sub(r"\s+", " ", r).strip(" ,.")
+        r = re.sub(r"^(?:me\s+)?(?:to|that|about|for)\s+", "", r)
+        r = re.sub(r"\s+(?:at|on|for|by)$", "", r)
         return r.strip(" ,.")
+
+    @staticmethod
+    def _extract_reminder_body(t):
+        for pat in (
+            r"^remind me\s+(.+)$",
+            r"^remind\s+((?:at|for|in|tomorrow|today|tonight|\d).*)$",
+            r"^(?:(?:give|make|get)\s+me\s+|set\s+(?:me\s+)?|add\s+(?:me\s+)?|create\s+(?:me\s+)?|put\s+(?:me\s+)?|schedule\s+(?:me\s+)?)(?:a\s+|an\s+|my\s+)?reminder(?:\s+(.*))?$",
+            r"^(?:a\s+)?reminder\s+(.+)$",
+        ):
+            m = re.match(pat, t)
+            if m:
+                return (m.group(1) or "").strip()
+        return None
+
+    def check_pending_reminder(self, t, raw):
+        pending = getattr(self, "pending_reminder", None)
+        if not isinstance(pending, dict):
+            return None
+        if time.time() > pending.get("expires", 0):
+            self.pending_reminder = None
+            return None
+        if pending.get("source") not in (None, getattr(self, "_source", None)):
+            return None
+        if self._extract_reminder_body(t) is not None:
+            self.pending_reminder = None
+            return None
+        if re.match(r"^(?:cancel|never\s*mind|forget\s+it|no|nope|nah|don'?t|do\s+not|stop|leave\s+it)\b", t):
+            self.pending_reminder = None
+            return reply("Okay, cancelled that reminder.")
+        from vega_control import is_system_command
+        is_ambiguous_reminder_label = bool(re.match(r"^(?:call|message|text)\s+(?!to\s+)(?!on\s+whatsapp\b)", t))
+        is_alarm_or_list = bool(
+            re.match(r"^(?:set (?:an |a |my )?alarm|wake me(?: up)?)\b", t)
+            or re.search(
+                r"^(?:what are |show |list |read )?(?:all )?(?:my )?(?:reminders|alarms)$"
+                r"|any reminders|do i have (?:any )?reminders"
+                r"|^(?:cancel|delete|remove|clear)\s+(?:all\s+)?(?:my\s+|the\s+)?(?:reminders?|alarms?)\b",
+                t,
+            )
+        )
+        is_question = bool(
+            str(raw or "").strip().endswith("?")
+            or re.match(
+                r"^(?:what|when|where|why|how|who|whose|which|is|are|do|does|did|can|could|would|should|will|explain|tell me|define)\b",
+                t,
+            )
+        )
+        if is_alarm_or_list or is_question or (is_system_command(t) and not is_ambiguous_reminder_label):
+            self.pending_reminder = None
+            return None
+        self.pending_reminder = None
+        if re.match(r"^(?:nothing|nothing specific|skip|just a reminder|just reminder|default|anything|none)\b", t):
+            label = "Reminder"
+        else:
+            label = re.sub(
+                r"^(?:(?:please\s+)?remind\s+me\s+)?(?:to|about|that|for)\s+",
+                "",
+                str(raw or "").strip(),
+                flags=re.I,
+            ).strip(" .!?") or "Reminder"
+        items = read_json("reminders.json", [])
+        if not isinstance(items, list):
+            items = []
+        return self._add_reminder(items, pending["when"], label)
 
     def reminders(self, t, raw):
         items = read_json("reminders.json", [])
@@ -3185,16 +3449,6 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             if not when:
                 return reply("What time? Say something like: wake me up at 6 am.")
             return self._add_reminder(items, when, "Alarm: time to wake up!" if "wake" in t else "Alarm")
-
-        m = re.match(r"^remind me\s+(.+)$", t)
-        if m:
-            when, rest = self.parse_when(m.group(1))
-            if not when:
-                return reply("When should I remind you? Say it like: remind me at 7 pm to call Amma, "
-                             "or remind me in 20 minutes to drink water.",
-                             "When should I remind you? Say a time like 7 pm, or in 20 minutes.")
-            text = keep_case(self.tidy_reminder_text(rest), raw) or "Reminder"
-            return self._add_reminder(items, when, text)
 
         if re.search(r"^(what are |show |list |read )?(all )?(my )?(reminders|alarms)$|any reminders|do i have (any )?reminders", t):
             upcoming = sorted([r for r in items if not r.get("done")], key=lambda r: r["when"])
@@ -3219,6 +3473,26 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             ids = {r["id"] for r in hit}
             write_json("reminders.json", [r for r in items if r["id"] not in ids])
             return reply(f"Cancelled: {hit[0]['text']}" + (f" (and {len(hit) - 1} more)" if len(hit) > 1 else ""))
+
+        body = self._extract_reminder_body(t)
+        if body is not None:
+            when, rest = self.parse_when(body) if body else (None, "")
+            if not when:
+                return reply("When should I remind you? Say it like: remind me at 7 pm to call Amma, "
+                             "or remind me in 20 minutes to drink water.",
+                             "When should I remind you? Say a time like 7 pm, or in 20 minutes.")
+            cleaned_rest = self.tidy_reminder_text(rest)
+            label = keep_case(cleaned_rest, raw) if cleaned_rest else ""
+            if not label:
+                self.pending_reminder = {
+                    "when": when,
+                    "expires": time.time() + 180,
+                    "source": getattr(self, "_source", None),
+                }
+                day_part = "" if fmt_day(when) == "today" else f"{fmt_day(when)} "
+                q = f"What should I remind you about {day_part}at {fmt_time(when)}?"
+                return reply(q, q, pending_reminder=True)
+            return self._add_reminder(items, when, label)
         return None
 
     def _add_reminder(self, items, when, text):
@@ -3440,7 +3714,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
 
     def todo(self, t, raw):
         LIST = r"(?:to-?do(?:\s+list)?|todo|to do(?:\s+list)?|list|tasks?|task list)"
-        if re.match(r"^add\s+(?:a\s+)?(?:site|website|link|contact)\b", t):
+        if re.match(r"^(?:add|put)\s+(?:me\s+)?(?:a\s+|an\s+|my\s+)?(?:site|website|link|contact|reminder|alarm)\b", t):
             return None
 
         # add
@@ -3781,8 +4055,29 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         return self.ask_confirm("Lock your PC?", do, again=re.compile(r"\block\b"))
 
     def laptop_status(self, t, raw):
-        want_batt = re.search(r"\bbattery\b|\bcharging\b|\bcharge\b", t)
-        want_all = re.search(r"(laptop|system|computer|pc) (status|health|stats)|how(?:'s| is) my (laptop|computer|pc|system)|\bcpu\b|\bram\b|disk space|storage left|free space", t)
+        conceptual_q = bool(re.search(
+            r"\b(?:vs\.?|versus|difference\s+between|explain|scheduling|architecture|registers?|pipeline|cache|paging|virtual\s+memory|chemistry|lithium|car\s+battery|phone\s+battery)\b"
+            r"|\bwhat\s+(?:is|are)\s+(?:a\s+|an\s+)?(?:cpu|ram|rom|memory|battery|disk|storage)\b",
+            t,
+        ))
+        if conceptual_q:
+            return None
+        want_batt = bool(re.search(
+            r"\b(?:my\s+|laptop\s+|pc\s+|system\s+)?battery(?:\s+(?:level|percentage|percent|status|health|left|remaining|life|charge))?\b"
+            r"|\b(?:is\s+(?:my\s+|the\s+)?(?:laptop|pc|computer|battery)\s+charging|battery\s+charging|how\s+much\s+(?:battery|charge)\s+(?:is\s+)?(?:left|remaining)?)\b"
+            r"|\bcheck\s+(?:my\s+|the\s+)?(?:battery|charge)\b",
+            t,
+        ))
+        want_all = bool(re.search(
+            r"\b(?:laptop|system|computer|pc)\s+(?:status|health|stats|specs|usage|performance)\b"
+            r"|\bhow(?:'s| is)\s+my\s+(?:laptop|computer|pc|system)\b"
+            r"|\b(?:check|show|what(?:'s| is)\s+(?:my|the)\s+(?:current\s+)?|how\s+much\s+)(?:my\s+|the\s+)?(?:cpu|ram|memory)\s+(?:usage|load|percent|percentage|status|stats|free|left|used|available)\b"
+            r"|\b(?:check|show)\s+(?:my\s+|the\s+)?(?:cpu|ram)\b"
+            r"|\b(?:my\s+|current\s+)?(?:cpu|ram)\s+(?:usage|load|status|stats|percent|percentage|free|left|used)\b"
+            r"|\b(?:check|show|how\s+much|what(?:'s| is)\s+(?:my|the))\s+(?:disk\s+space|storage\s+left|free\s+(?:disk\s+)?space)\b"
+            r"|^(?:disk\s+space|storage\s+left|free\s+space|system\s+status|laptop\s+status|pc\s+status|cpu\s+usage|ram\s+usage)$",
+            t,
+        ))
         if not (want_batt or want_all):
             return None
         import psutil
@@ -3829,7 +4124,38 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
            95: "thunderstorm", 96: "thunderstorm with hail", 99: "thunderstorm with hail"}
 
     def weather(self, t, raw):
-        if not re.search(r"\bweather\b|\btemperature\b|\bwill it rain\b|\bis it (?:going to )?rain|\bforecast\b|\bhow hot\b|\bhow cold\b|\bumbrella\b", t):
+        non_weather_domain = bool(re.search(
+            r"\b(?:llm|ai|model|gpt|gemini|claude|ollama|qwen|llama|softmax|sampling|hyperparameter|"
+            r"cpu|gpu|core|laptop|pc|system|battery|ssd|disk|body|fever|water|oven|kelvin|boiling|melting|freezing\s+point|color|colour|"
+            r"revenue|sales|demand|financial|budget|stock|market|traffic|load|cost|earnings|profit|time\s+series|growth|cash|insurance)\b",
+            t,
+        ))
+        direct_weather = bool(re.search(
+            r"\bweather\b|\bwill it rain\b|\bis it (?:going to |gonna )?rain\b"
+            r"|\b(?:need|take|bring)\s+(?:an?\s+)?umbrella\b"
+            r"|\bhow (?:hot|cold) (?:is it|will it be)\b",
+            t,
+        ))
+        weather_temp = (
+            not non_weather_domain
+            and bool(re.search(
+                r"\btemperature\s+(?:outside|outdoors?|today|tomorrow|now|right\s+now|here|in\s+[a-z]|at\s+[a-z]|for\s+[a-z])\b"
+                r"|\b(?:today'?s|tomorrow'?s|current|outside|outdoor|local)\s+temperature\b"
+                r"|\bwhat(?:'s|\s+is)\s+the\s+temperature(?:\s+(?:outside|today|tomorrow|now|right\s+now|here|in\s+[a-z]|at\s+[a-z]))?\b"
+                r"|^temperature$",
+                t,
+            ))
+        )
+        weather_forecast = (
+            not non_weather_domain
+            and bool(re.search(
+                r"\b(?:weather|rain|today'?s|tomorrow'?s)\s+forecast\b"
+                r"|\bforecast\s+(?:for\s+)?(?:today|tomorrow|this\s+week|in\s+[a-z]|at\s+[a-z])\b"
+                r"|^forecast$",
+                t,
+            ))
+        )
+        if not (direct_weather or weather_temp or weather_forecast):
             return None
         tomorrow = "tomorrow" in t
         city, lat, lon = self.cfg["city"], self.cfg["latitude"], self.cfg["longitude"]
@@ -3912,7 +4238,17 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         return shala[:1] + [linkedin, naukri] + shala[1:]
 
     def internships(self, t, raw):
-        if not re.search(r"\b(internships?|intern jobs?|job openings|fresher jobs)\b", t):
+        term = r"(?:internships?|intern jobs?|job openings|fresher jobs)"
+        if not re.search(r"\b" + term + r"\b", t):
+            return None
+        if re.search(r"\b(?:remind|reminder|how do i|how to|prepare|prep|tips?|resume|interview)\b", t):
+            return None
+        explicit = (
+            re.match(r"^(?:please\s+)?(?:find|search|show|open|list|get|check|look for|latest|new|any|today'?s)\b", t)
+            or re.search(r"\b(?:find|search|show|open|list|get|check|look for|latest|new)\s+(?:me\s+)?(?:some\s+|any\s+|latest\s+|new\s+|devops\s+|cloud\s+|linux\s+|fresh\w*\s+)*" + term + r"\b", t)
+            or re.match(r"^(?:(?:devops|cloud|linux|fresh\w*)\s+)*" + term + r"(?:\s+(?:please|now|today|links?|openings?))?$", t)
+        )
+        if not explicit:
             return None
         links = self.internship_links()
         if getattr(self, "_source", "laptop") == "laptop":
@@ -5003,7 +5339,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         quick = re.match(r"^(?:done|task done|today done|done for today|i'?m done for today|today'?s task (?:is )?done|finished today'?s task)$", t)
         if not (progress_q or missed_q or quick or (undo and target) or (done_verb and target)):
             return None
-        if re.search(r"\b(to-?do|todo|to do|reminder|diary|document)\b", t):
+        if re.search(r"\b(to-?do|todo|to do|remind|reminders?|diary|document)\b", t):
             return None
         plan = self.load_plan()
         if plan is None:

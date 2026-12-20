@@ -545,7 +545,7 @@ def is_repetition_hallucination(text: str) -> bool:
     return False
 
 
-def is_silence_hallucination(text: str) -> bool:
+def is_silence_hallucination(text: str, allow_short: bool = False) -> bool:
     """
     Checks if a transcript is a known Whisper silence/hallucination phrase,
     or contains forbidden non-Latin / non-Telugu scripts, or is a repetition loop
@@ -579,7 +579,7 @@ def is_silence_hallucination(text: str) -> bool:
         return True
 
     # 3. Check against known multilingual hallucinations
-    if norm in WHISPER_SILENCE_HALLUCINATIONS:
+    if norm in WHISPER_SILENCE_HALLUCINATIONS and not (allow_short and norm in {"ok", "okay", "yeah"}):
         return True
 
     # Check substring matches for prominent hallucinations
@@ -611,10 +611,11 @@ def is_silence_hallucination(text: str) -> bool:
     words = norm.split()
     if len(words) >= 4 and len(set(words)) == 1:
         return True
-    if len(words) == 1:
+    if len(words) == 1 and not allow_short:
         allowed_single_words = {
             "yes", "no", "stop", "mute", "unmute", "pause", "resume",
             "next", "back", "play", "news", "weather", "help", "status", "lock", "vega",
+            "time", "date", "cancel",
             "cheppu", "sare", "avunu", "vaddu", "ledhu", "ledu", "aapu", "chudu",
         }
         if words[0] not in allowed_single_words:

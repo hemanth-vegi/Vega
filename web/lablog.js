@@ -190,15 +190,15 @@
     if (page.classList.contains("hidden")) {
       savedTitle = title.textContent;
     }
-    // Unconditionally hide all chat and agent containers so Lab Log is strictly exclusive
+    // Unconditionally hide all chat, career, and practice containers so Lab Log is strictly exclusive
     messages.classList.add("hidden");
     input.classList.add("hidden");
-    const aw = document.getElementById("agent-workspace");
-    const ac = document.getElementById("agent-composer");
-    const ap = document.getElementById("agent-side-panel");
-    if (aw) aw.classList.add("hidden");
-    if (ac) ac.classList.add("hidden");
-    if (ap) ap.classList.add("hidden");
+    const careerWs = document.getElementById("career-workspace");
+    const practiceWs = document.getElementById("practice-workspace");
+    const meetingBanner = document.getElementById("meeting-note-banner");
+    if (careerWs) careerWs.classList.add("hidden");
+    if (practiceWs) practiceWs.classList.add("hidden");
+    if (meetingBanner) meetingBanner.classList.add("hidden");
     page.classList.remove("hidden");
     if (pinBtn) pinBtn.classList.add("hidden");
     title.textContent = "Lab Log";
@@ -209,24 +209,21 @@
     if (page.classList.contains("hidden")) return;
     saveNotes(true);
     page.classList.add("hidden");
-    const isAgent = window.getAppMode && window.getAppMode() === "agent";
-    const aw = document.getElementById("agent-workspace");
-    const ac = document.getElementById("agent-composer");
-    const ap = document.getElementById("agent-side-panel");
-    if (isAgent) {
-      if (aw) aw.classList.remove("hidden");
-      if (ac) ac.classList.remove("hidden");
-      messages.classList.add("hidden");
-      input.classList.add("hidden");
+    const mode = (window.getAppMode && window.getAppMode()) || "chat";
+    if (window.setAppMode) {
+      window.setAppMode(mode);
     } else {
       messages.classList.remove("hidden");
       input.classList.remove("hidden");
-      if (aw) aw.classList.add("hidden");
-      if (ac) ac.classList.add("hidden");
-      if (ap) ap.classList.add("hidden");
+      const careerWs = document.getElementById("career-workspace");
+      const practiceWs = document.getElementById("practice-workspace");
+      if (careerWs) careerWs.classList.add("hidden");
+      if (practiceWs) practiceWs.classList.add("hidden");
     }
-    if (pinBtn) pinBtn.classList.remove("hidden");
-    title.textContent = savedTitle || "New Conversation";
+    if (mode === "chat") {
+      if (pinBtn) pinBtn.classList.remove("hidden");
+      title.textContent = savedTitle || "New Conversation";
+    }
   }
 
   function load() {
@@ -253,7 +250,12 @@
     const whenCls = d.when === "TODAY" ? "today" : d.when === "PAST DAY" ? "past" : "upcoming";
     wrap.innerHTML = `
       <div class="lab-top">
-        <button class="mini-btn" id="lab-back">${(window.getAppMode && window.getAppMode() === "agent") ? "&larr; Back to Agent" : "&larr; Back to chat"}</button>
+        <button class="mini-btn" id="lab-back">${(() => {
+          const m = (window.getAppMode && window.getAppMode()) || "chat";
+          if (m === "career") return "&larr; Back to Career";
+          if (m === "practice") return "&larr; Back to Lab";
+          return "&larr; Back to chat";
+        })()}</button>
         <div class="lab-tracks">${(d.tracks || []).map(t =>
           `<button class="lab-track ${t.id === track ? "active" : ""}" data-track="${esc(t.id)}">${esc(t.name)}</button>`).join("")}</div>
       </div>

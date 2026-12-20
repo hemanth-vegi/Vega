@@ -993,8 +993,8 @@ def is_system_command(t: str) -> bool:
         r"^(?:(?:add|save|new)\s+(?:a\s+)?contact|(?:remove|delete|forget)\s+contact)\b.+",
         r"^(?:(?:show|list)\s+)?(?:my\s+|all\s+)?contacts$",
         r"^(?:open\s+)?(?:my\s+)?(?:whatsapp\s+)?chat\s+with\s+.+",
-        r"^(?:set|create|add)?\s*(?:a\s+)?(?:timer|alarm|reminder)\b.*",
-        r"^(?:remind\s+me)\b.*",
+        r"^(?:(?:give|make|get)\s+me\s+|set\s+(?:me\s+)?|create\s+(?:me\s+)?|add\s+(?:me\s+)?|put\s+(?:me\s+)?|schedule\s+(?:me\s+)?)?(?:a\s+|an\s+|my\s+)?(?:timer|alarm|reminder)\b.*",
+        r"^remind(?:\s+me|\s+(?:at|for|in|tomorrow|today|tonight|\d))\b.*",
         r"^(?:cancel|stop|delete|clear|show|list)\s+(?:all\s+)?(?:timers?|alarms?|reminders?).*",
         r"^(?:start|launch|connect)\s+(?:the\s+)?(?:automation\s+)?browser\b.*",
         r"^(?:open\s+gmail\s+and\s+|draft\s+(?:a|an)\s+(?:e?mail|mail)\b).*",
@@ -1027,15 +1027,43 @@ class ControlMixin:
         return reply(f"{question}\nSay “yes” to go ahead, or “no” to cancel.", spoken_question or f"{question} Say yes or no.",
                      confirm=True)
 
+    def has_pending_confirm(self, t):
+        """Read-only check: True if check_confirm(t) would handle a pending confirmation or recent last_action re-run."""
+        pending = getattr(self, "pending_action", None)
+        if isinstance(pending, tuple) and len(pending) >= 2 and time.time() <= pending[1]:
+            return True
+        if re.search(
+            r"\b(?:do it|i am telling you to close|close cheyyi|i want you to close|close the tabs|close them|do what i said|close it)\b",
+            t,
+            re.I,
+        ):
+            last = getattr(self, "last_action", None)
+            if last and time.time() - last[1] < 120:
+                return True
+        return False
+
     def check_confirm(self, t):
         """If Vega asked 'Are you sure?', handle the yes/no answer. Returns a reply or None."""
         from vega_core import reply
         pending = getattr(self, "pending_action", None)
-        new_command = re.match(
-            r"^(?:open|launch|start|run|play|pause|resume|stop|search|call|message|text|"
-            r"what|when|where|why|how|who|tell|show|set|turn|switch|focus|bring|"
-            r"minimi[sz]e|maximi[sz]e|snap|find|read|copy|volume|brightness|mute|unmute)\b",
-            t,
+        again = getattr(self, "pending_again", None)
+        is_repeat_confirm = bool(again is not None and again.search(t))
+        is_yes_followup = bool(
+            re.search(
+                r"\b(?:do it|i am telling you to close|close cheyyi|i want you to close|close the tabs|close them|do what i said|close it)\b",
+                t,
+                re.I,
+            )
+        )
+        new_command = bool(
+            re.match(
+                r"^(?:open|launch|start|run|play|pause|resume|stop|search|call|message|text|"
+                r"what|when|where|why|how|who|tell|show|set|turn|switch|focus|bring|"
+                r"minimi[sz]e|maximi[sz]e|snap|find|read|copy|volume|brightness|mute|unmute|"
+                r"remind|reminder|give|make|get|add|create|schedule|check|list|explain|define|write|note|diary|weather|news)\b",
+                t,
+            )
+            or (is_system_command(t) and not is_repeat_confirm and not is_yes_followup)
         )
         cancel_confirmation = re.match(r"^(?:cancel|never mind|nevermind|leave it|not now)\b", t)
         if not pending:

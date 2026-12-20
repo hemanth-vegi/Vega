@@ -183,3 +183,8 @@ documents/
 .stakpak/
 
 .exvisit/
+
+learned_macros.json
+tracks.json
+prompts.json
+lab_drills/

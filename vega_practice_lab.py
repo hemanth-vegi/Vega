@@ -66,6 +66,9 @@ class PracticeLab:
         cmd, args = parts[0], parts[1:]
         if cmd in ("help", "?"):
             return "Practice Lab commands: pwd, ls [path], cd [path], mkdir <name>, touch <file>, cat <file>, dnf search|info|list installed|install <package>, rpm -qi <package>, reset. All effects stay in this in-memory simulator."
+        if cmd == "reset" and not args:
+            self.reset()
+            return "Practice Lab reset to /home/student."
         if cmd == "pwd" and not args:
             return self.cwd
         if cmd == "ls" and len(args) <= 1:
