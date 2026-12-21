@@ -1482,16 +1482,18 @@ class PillTwoStateOverlayTests(PillRouteTests):
         self.assertIn('<polyline points="15 3 21 3 21 9"></polyline>', expand_block)
         self.assertIn('<line x1="10" y1="14" x2="21" y2="3"></line>', expand_block)
 
-        self.assertIn('/pill.css?v=2026-12-20-v28', html)
-        self.assertIn('/pill.js?v=2026-12-20-v28', html)
+        self.assertIn('/pill.css?v=2026-12-21-v29', html)
+        self.assertIn('/pill.js?v=2026-12-21-v29', html)
         css = read_web("pill.css")
         self.assertIn('.pill[data-mode="bar"].is-closing .pill-center', css)
         self.assertNotIn('.pill[data-mode="bar"].is-opening::before', css)
         for selector in ('.pill[data-mode="bar"]::before', '.pill[data-mode="orb"]::before'):
             rim = re.search(re.escape(selector) + r'\s*\{([^}]+)\}', css).group(1)
-            self.assertIn('inset: 0;', rim)
-            self.assertIn('border: 1.5px solid rgba(255, 140, 56, 0.85);', rim)
-            self.assertIn('inset 0 0 14px rgba(255, 122, 42, 0.22)', rim)
+            self.assertIn('inset: 1px;', rim)
+            self.assertIn('padding: 1.5px;', rim)
+            self.assertIn('linear-gradient(145deg, rgba(255, 232, 214, 0.92)', rim)
+            self.assertIn('-webkit-mask-composite: xor;', rim)
+            self.assertIn('mask-composite: exclude;', rim)
             self.assertIn('pointer-events: none;', rim)
         self.assertIn('border-radius: 50%;', css.split('.pill[data-mode="orb"]::before', 1)[1].split('}', 1)[0])
 

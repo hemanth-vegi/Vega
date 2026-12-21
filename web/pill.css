@@ -72,7 +72,10 @@ body[data-mode="orb"] {
   width: 100vw;
   height: 100vh;
   box-sizing: border-box;
-  background: radial-gradient(circle at 46px 50%, rgba(226, 93, 73, 0.24) 0%, transparent 56%), var(--pill-surface);
+  background: linear-gradient(180deg, rgba(255, 240, 228, 0.16) 0%, rgba(255, 200, 170, 0.04) 36%, transparent 56%),
+              radial-gradient(circle at 46px 50%, rgba(226, 93, 73, 0.24) 0%, transparent 56%),
+              var(--pill-surface);
+  background-color: #140c0f;
   backdrop-filter: blur(18px) saturate(148%);
   -webkit-backdrop-filter: blur(18px) saturate(148%);
   border: 1px solid var(--pill-rim);
@@ -80,7 +83,7 @@ body[data-mode="orb"] {
   outline: none;
   overflow: hidden;
   background-clip: padding-box;
-  box-shadow: inset 0 1px 0 rgba(255, 238, 232, 0.1), inset 0 0 24px rgba(226, 93, 73, 0.08);
+  box-shadow: inset 0 1px 1px rgba(255, 242, 232, 0.34), inset 0 -1px 2px rgba(255, 120, 56, 0.18), inset 0 0 18px rgba(255, 118, 52, 0.24);
   transition: border-radius var(--pill-morph-ms) var(--pill-morph-ease),
               padding var(--pill-morph-ms) var(--pill-morph-ease),
               gap var(--pill-morph-ms) var(--pill-morph-ease),
@@ -105,19 +108,24 @@ body[data-mode="orb"] {
   justify-content: center;
   border: none;
   outline: none;
-  background: radial-gradient(circle at 50% 50%, rgba(240, 124, 90, 0.24) 0%, rgba(226, 93, 73, 0.12) 48%, rgba(15, 11, 13, 0.98) 82%);
-  box-shadow: none;
+  background: linear-gradient(180deg, rgba(255, 240, 228, 0.16) 0%, rgba(255, 200, 170, 0.04) 36%, transparent 56%),
+              radial-gradient(circle at 35% 24%, rgba(68, 34, 34, 0.98) 0%, rgba(28, 15, 19, 0.98) 58%, rgba(16, 9, 12, 1) 100%);
+  background-color: #140c0f;
+  box-shadow: inset 0 1px 1px rgba(255, 242, 232, 0.34), inset 0 -1px 2px rgba(255, 120, 56, 0.18), inset 0 0 18px rgba(255, 118, 52, 0.24);
 }
 
 .pill[data-mode="orb"]::before {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: 1px;
   z-index: -1;
   box-sizing: border-box;
-  border: 1.5px solid rgba(255, 140, 56, 0.85);
+  padding: 1.5px;
+  background: linear-gradient(145deg, rgba(255, 232, 214, 0.92) 0%, rgba(255, 146, 76, 0.78) 32%, rgba(226, 82, 72, 0.42) 64%, rgba(255, 188, 138, 0.75) 100%);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
   border-radius: 50%;
-  box-shadow: inset 0 0 14px rgba(255, 122, 42, 0.22);
   pointer-events: none;
 }
 
@@ -148,22 +156,27 @@ body[data-mode="orb"] {
   padding-left: 14px;
   padding-right: 22px;
   gap: 12px;
-  background: radial-gradient(circle at 46px 50%, rgba(226, 93, 73, 0.24) 0%, transparent 56%), var(--pill-surface);
+  background: linear-gradient(180deg, rgba(255, 240, 228, 0.16) 0%, rgba(255, 200, 170, 0.04) 36%, transparent 56%),
+              radial-gradient(circle at 46px 50%, rgba(226, 93, 73, 0.24) 0%, transparent 56%),
+              var(--pill-surface);
+  background-color: #140c0f;
   backdrop-filter: blur(18px) saturate(148%);
   -webkit-backdrop-filter: blur(18px) saturate(148%);
   border: none;
-  box-shadow: none;
 }
 
 .pill[data-mode="bar"]::before {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: 1px;
   z-index: -1;
   box-sizing: border-box;
-  border: 1.5px solid rgba(255, 140, 56, 0.85);
+  padding: 1.5px;
+  background: linear-gradient(145deg, rgba(255, 232, 214, 0.92) 0%, rgba(255, 146, 76, 0.78) 32%, rgba(226, 82, 72, 0.42) 64%, rgba(255, 188, 138, 0.75) 100%);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
   border-radius: 999px;
-  box-shadow: inset 0 0 14px rgba(255, 122, 42, 0.22);
   pointer-events: none;
 }
 
