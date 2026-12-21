@@ -1447,24 +1447,30 @@ class ControlMixin:
             if self._need_windows():
                 return self._need_windows()
             cmd = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^w')"
-            subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, creationflags=NO_WINDOW)
-            return reply("Closed the current tab.")
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, creationflags=NO_WINDOW)
+            if res.returncode != 0:
+                msg = "Couldn't close the browser tab: Windows rejected the key command."
+                return reply(msg, msg, executed=False, failed=True, source_label="VEGA", model="VEGA")
+            return reply("Closed the current tab.", executed=True, source_label="VEGA", model="VEGA")
 
-        # --- 2. Close single window (Alt+F4) ---
-        if re.match(r"^(?:close|shut)\s+(?:this\s+|the\s+|current\s+)?window$", t):
+        # --- 2. Close active non-Vega window (WM_CLOSE via active-window helper) ---
+        if re.match(r"^(?:close|shut)\s+(?:(?:this|the|current|active)(?:\s+window)?|window|it|that)$", t):
             if self._need_windows():
                 return self._need_windows()
-            cmd = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('%{F4}')"
-            subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, creationflags=NO_WINDOW)
-            return reply("Closed the window.")
+            receipt = vega_system.close_active_window()
+            return reply(receipt["message"], receipt["message"], executed=bool(receipt["ok"]),
+                         failed=not bool(receipt["ok"]), source_label="VEGA", model="VEGA")
 
         # --- 3. Close other browser tabs in Brave / Chrome / Edge ---
         if re.match(r"^(?:close|shut)\s+all\s+(?:brave\s+|chrome\s+|edge\s+)?tabs\s+(?:except|other than|but)\s+(?:this\s+one|current\s+one|this)$", t):
             if self._need_windows():
                 return self._need_windows()
             cmd = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^{F4}')"
-            subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, creationflags=NO_WINDOW)
-            return reply("Closed other tabs in your browser.")
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, creationflags=NO_WINDOW)
+            if res.returncode != 0:
+                msg = "Couldn't close the browser tab: Windows rejected the key command."
+                return reply(msg, msg, executed=False, failed=True, source_label="VEGA", model="VEGA")
+            return reply("Closed other tabs in your browser.", executed=True, source_label="VEGA", model="VEGA")
 
         # --- 4. Close all / everything / tabs / apps EXCEPT / OTHER THAN / BUT <app> ---
         m_except = re.match(

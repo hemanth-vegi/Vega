@@ -873,6 +873,39 @@ def minimize_all_windows():
         return _receipt(False, f"I couldn't minimize the open windows: {exc}")
 
 
+def close_active_window(hwnd=None):
+    """Send WM_CLOSE gently to the active non-Vega window and return a verified receipt."""
+    if not IS_WINDOWS:
+        return _receipt(False, "Window control only works on Windows.")
+    import vega_context
+    if hwnd is None:
+        context = vega_context.get_fresh_active_window()
+        hwnd = context.get("hwnd") if context else None
+    if not hwnd:
+        return _receipt(False, "No active non-Vega window found to close. Click the window first.", found=False)
+    try:
+        user32 = _user32()
+        handle = wintypes.HWND(int(hwnd))
+        if not user32.IsWindow(handle):
+            return _receipt(False, "That window has already closed.", found=False)
+        details = vega_context._window_details(user32, int(hwnd))
+        if not details:
+            return _receipt(False, "That window has already closed.", found=False)
+        if _is_vega_context(details):
+            return _receipt(False, "I won't close Vega's own window.")
+        label = _window_text(details)
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.PostMessageW.restype = wintypes.BOOL
+        sent = bool(user32.PostMessageW(handle, 0x0010, 0, 0))  # WM_CLOSE
+        reassert_pill_topmost()
+        if sent:
+            return _receipt(True, f"Closed {label}.", hwnd=int(hwnd), verified=True, found=True, label=label)
+        return _receipt(False, f"Couldn't close {label}: Windows rejected the close request.",
+                        hwnd=int(hwnd), verified=False, found=True, label=label)
+    except (OSError, ctypes.ArgumentError) as exc:
+        return _receipt(False, f"Couldn't close that window: {exc}")
+
+
 def arrange_window(action, query=None):
     """minimize / maximize / restore / snap_left / snap_right / minimize_all on a named or active non-Vega window."""
     if action == "minimize_all":
@@ -1432,14 +1465,14 @@ class SystemControlMixin:
                 if not receipt["ok"] and receipt.get("found") is False and not recent:
                     verb = {"minimize": "minimize", "maximize": "maximize", "restore": "restore"}.get(action, action)
                     msg = f"Which window should I {verb}?"
-                    return reply(msg, msg, executed=False, source_label="VEGA", model="VEGA")
+                    return reply(msg, msg, executed=False, failed=True, source_label="VEGA", model="VEGA")
             else:
                 self._remember_window_target(target)
                 receipt = arrange_window(action, query=target)
         else:
             receipt = arrange_window(window[1])
         return reply(receipt["message"], receipt["message"], executed=bool(receipt["ok"]),
-                     source_label="VEGA", model="VEGA")
+                     failed=not bool(receipt["ok"]), source_label="VEGA", model="VEGA")
 
     def _remember_window_target(self, target):
         clean = _normalize_window_query(target)

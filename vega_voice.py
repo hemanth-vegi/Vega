@@ -106,6 +106,35 @@ def clean_for_speech(text):
 sanitize_for_speech = clean_for_speech
 
 
+def format_for_speech(text, max_sentences=2, max_chars=240, full_speech=False):
+    """Format a reply strictly for spoken TTS output without altering UI/text replies."""
+    try:
+        from voice.friend_voice import format_for_speech as _format_for_speech
+        return _format_for_speech(
+            text, max_sentences=max_sentences, max_chars=max_chars, full_speech=full_speech
+        )
+    except Exception:
+        t = re.sub(r"```[\s\S]*?```", " ", str(text or ""))
+        t = re.sub(r"```[\s\S]*$", " ", t)
+        t = re.sub(r"!\[([^\]]*)\]\([^)\s]+\)", r"\1", t)
+        t = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", t)
+        t = re.sub(r"<https?://[^>]+>", " ", t)
+        t = re.sub(r"https?://\S+", " ", t)
+        t = re.sub(r"\bwww\.\S+", " ", t, flags=re.I)
+        t = re.sub(r"<[^>]+>", " ", t)
+        t = re.sub(r"`([^`]*)`", r"\1", t)
+        t = re.sub(r"^\s*(?:#{1,6}|[-*+•]|\d+[.)])\s+", "", t, flags=re.M)
+        t = re.sub(r"[*_`~#>|•]", " ", t)
+        t = re.sub(r"\s+", " ", t).strip()
+        if not t or full_speech:
+            return re.sub(r"\s*(?:the )?rest is on (?:the )?screen\.?", "", t, flags=re.I).strip()
+        parts = re.split(r"(?<=[.!?])\s+", t)
+        out = " ".join(parts[:max(1, int(max_sentences))]).strip()
+        if max_chars and len(out) > max_chars:
+            out = out[:max_chars].rsplit(" ", 1)[0].rstrip(",;:- ") + "."
+        return out
+
+
 def shorten_for_speech(text, max_sentences=4, max_chars=450, full_speech=False):
     """If full_speech is True, speaks the entire explanation without truncating or saying 'The rest is on screen'."""
     cleaned = clean_for_speech(text)

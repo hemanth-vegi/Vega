@@ -737,6 +737,8 @@ def _complete_with_provider(
                         "adapter": "direct",
                     }
                 return {"status": "error", "error": f"Ollama HTTP {o_res.status_code}", "status_code": o_res.status_code, "adapter": "direct"}
+            except requests.exceptions.Timeout:
+                return {"status": "error", "error": f"Ollama timed out after 35s on {model}.", "status_code": 408, "adapter": "direct"}
             except Exception as exc:
                 return {"status": "error", "error": f"Ollama connection error: {exc}", "status_code": 503, "adapter": "direct"}
         if provider in ("cerebras", "mistral"):

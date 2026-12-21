@@ -23,6 +23,8 @@
     "/api/pill/state",
     "/api/pill/mode",
     "/api/pill/quick",
+    "/api/pill/copy",
+    "/api/pill/retry_cloud",
     "/api/pill/diagnostic",
     "/api/pill/focus",
     "/api/pill/drag",
@@ -42,8 +44,13 @@
   var pill = document.getElementById("pill");
   var pillWave = document.getElementById("pill-wave");
   var orb = document.getElementById("pill-orb");
+  var statusChip = document.getElementById("pill-status-chip");
   var tickerText = document.getElementById("pill-ticker-text");
   var commandInput = document.getElementById("pill-input");
+  var copyBtn = document.getElementById("pill-copy-btn");
+  var copyStatus = document.getElementById("pill-copy-status");
+  var stopBtn = document.getElementById("pill-stop-btn");
+  var retryCloudBtn = document.getElementById("pill-retry-cloud-btn");
   var micBtn = document.getElementById("pill-mic-btn");
   var collapseBtn = document.getElementById("pill-collapse-btn");
   var expandBtn = document.getElementById("pill-expand-btn");
@@ -52,6 +59,11 @@
 
   var state = "ready";
   var mode = "orb";
+  var thinkingRoute = "";
+  var lastPromptText = "";
+  var lastReplyText = "";
+  var lastCopyAnnouncement = "";
+  var copyFeedbackTimer = null;
   var micBusy = false;
   var appLocked = false;
   var pollTimer = null;
@@ -115,6 +127,44 @@
     if (line.length > TICKER_MAX) line = line.slice(0, TICKER_MAX - 1) + "…";
     tickerText.textContent = line;
     tickerText.title = line;
+  }
+
+  function syncStatusChip(nextState, route) {
+    if (!statusChip) return;
+    var kind = nextState || "ready";
+    var label = "Ready";
+    if (nextState === "listening") {
+      kind = "listening";
+      label = "Listening";
+    } else if (nextState === "thinking") {
+      if (route === "local") {
+        kind = "thinking-local";
+        label = "Thinking (Local)";
+      } else if (route === "cloud") {
+        kind = "thinking-cloud";
+        label = "Thinking (Cloud)";
+      } else {
+        kind = "thinking";
+        label = "Thinking";
+      }
+    } else if (nextState === "executing" || nextState === "working") {
+      kind = "executing";
+      label = "Running";
+    } else if (nextState === "speaking") {
+      kind = "speaking";
+      label = "Speaking";
+    } else if (nextState === "done") {
+      kind = "done";
+      label = "Done";
+    } else if (nextState === "failed") {
+      kind = "failed";
+      label = "Failed";
+    } else if (nextState === "locked") {
+      kind = "locked";
+      label = "Locked";
+    }
+    statusChip.setAttribute("data-status-kind", kind);
+    statusChip.textContent = label;
   }
 
   function syncPillWave(nextState) {
@@ -347,7 +397,13 @@
 
   function applyState(next, ticker, options) {
     if (ticker) setTicker(ticker);
-    var skipDoneBloom = !!(options && options.skipDoneBloom);
+    var opts = options || {};
+    var skipDoneBloom = !!opts.skipDoneBloom;
+    if (opts.route === "local" || opts.route === "cloud") {
+      thinkingRoute = opts.route;
+    } else if (next && next !== "thinking") {
+      thinkingRoute = "";
+    }
     var finishingWork = !skipDoneBloom &&
       !appLocked &&
       next === "ready" &&
@@ -357,16 +413,19 @@
       clearDoneTimer();
       clearAutoCollapseTimer();
       state = "done";
+      thinkingRoute = "";
       pill.setAttribute("data-state", "done");
       micBtn.classList.remove("recording");
       micBtn.title = "Talk (Ctrl+Alt+V) — tap while Vega speaks to interrupt her";
       syncPillWave(state);
+      syncStatusChip(state, thinkingRoute);
       doneTimer = window.setTimeout(function () {
         doneTimer = null;
         if (state === "done" && !appLocked) {
           state = "ready";
           pill.setAttribute("data-state", "ready");
           syncPillWave(state);
+          syncStatusChip(state, "");
           scheduleAutoCollapse();
         }
       }, DONE_BLOOM_MS);
@@ -383,6 +442,7 @@
         : "Talk (Ctrl+Alt+V) — tap while Vega speaks to interrupt her";
     }
     syncPillWave(state);
+    syncStatusChip(state, thinkingRoute);
     if (state === "ready" || state === "locked") scheduleAutoCollapse();
     else clearAutoCollapseTimer();
   }
@@ -401,23 +461,28 @@
 
   function showRequestError(prefix, err) {
     var detail = err && err.message ? err.message : String(err || "Request failed");
-    applyState("ready", prefix + ": " + detail, { skipDoneBloom: true });
+    applyState("failed", prefix + ": " + detail, { skipDoneBloom: true });
   }
 
   // Vega's "speaking" badge must not be cut short by an early "Ready" status:
   // the reply ticker keeps the pill on speaking until TTS really stops.
-  function applyStatusBadge(badge, text) {
+  function applyStatusBadge(badge, text, route) {
     if (appLocked) {
       applyState("locked");
       return;
     }
     if (state === "speaking" && badge === "ready") return;
+    if (state === "failed" && badge === "ready") return;
     if (state === "done" && badge === "ready") {
       if (text) setTicker(text);
       return;
     }
-    if (state === "listening" && badge === "thinking") applyState("thinking", text);
-    else applyState(badge || "ready", text);
+    if (badge === "failed") {
+      applyState("failed", text || "Failed", { skipDoneBloom: true });
+      return;
+    }
+    if (state === "listening" && badge === "thinking") applyState("thinking", text, { route: route });
+    else applyState(badge || "ready", text, { route: route });
   }
 
   function startPolling() {
@@ -479,6 +544,7 @@
       }
       var heard = (res.text || "").trim();
       if (res.ok && heard) {
+        lastPromptText = heard;
         setTicker("You: " + heard);
         applyState("thinking");
         // The heard command follows the same guarded path as the Quick Bar;
@@ -510,12 +576,130 @@
       setTicker("Locked — say “Hey Vega” to unlock");
       return;
     }
+    lastPromptText = text;
     setTicker("You: " + text);
     applyState("thinking");
     api("/api/pill/quick", { body: JSON.stringify({ text: text }) }).then(function (result) {
       if (!result || !result.ok) showRequestError("Command failed", result && result.error);
     }).catch(function (err) {
       showRequestError("Command failed", err);
+    });
+  }
+
+  // ---------------------------------------------------------------- quick controls (Copy / Stop / Retry Cloud)
+  function legacyCopyText(text) {
+    var prevFocus = document.activeElement;
+    var field = document.createElement("textarea");
+    field.value = text;
+    field.setAttribute("readonly", "");
+    field.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
+    document.body.appendChild(field);
+    field.select();
+    try {
+      return document.execCommand("copy");
+    } catch (err) {
+      return false;
+    } finally {
+      field.remove();
+      if (prevFocus && typeof prevFocus.focus === "function") {
+        prevFocus.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function showCopyFeedback(ok, message) {
+    if (!copyBtn) return;
+    if (copyFeedbackTimer) {
+      window.clearTimeout(copyFeedbackTimer);
+      copyFeedbackTimer = null;
+    }
+    copyBtn.removeAttribute("data-copied");
+    copyBtn.removeAttribute("data-failed");
+    var announce = message || (ok ? "Copied" : "Copy failed");
+    if (announce === lastCopyAnnouncement) announce += "\u00A0";
+    lastCopyAnnouncement = announce;
+    if (copyStatus) copyStatus.textContent = "";
+    void copyBtn.offsetWidth;
+    copyBtn.setAttribute(ok ? "data-copied" : "data-failed", "");
+    copyBtn.textContent = ok ? "Copied" : "Failed";
+    if (copyStatus) {
+      window.requestAnimationFrame(function () {
+        copyStatus.textContent = announce;
+      });
+    }
+    copyFeedbackTimer = window.setTimeout(function () {
+      copyFeedbackTimer = null;
+      copyBtn.removeAttribute("data-copied");
+      copyBtn.removeAttribute("data-failed");
+      copyBtn.textContent = "Copy";
+      if (copyStatus) copyStatus.textContent = "";
+    }, 1800);
+  }
+
+  function onCopyClick() {
+    clearAutoCollapseTimer();
+    var text = (lastReplyText || "").trim();
+    if (!text) {
+      setTicker("Nothing to copy yet");
+      showCopyFeedback(false, "Nothing to copy yet");
+      scheduleAutoCollapse();
+      return;
+    }
+    function fallbackCopy() {
+      if (legacyCopyText(text)) {
+        showCopyFeedback(true, "Copied");
+        scheduleAutoCollapse();
+        return;
+      }
+      api("/api/pill/copy", { body: JSON.stringify({ text: text }) }).then(function (res) {
+        showCopyFeedback(!!(res && res.ok && res.copied));
+        scheduleAutoCollapse();
+      }).catch(function () {
+        showCopyFeedback(false);
+        scheduleAutoCollapse();
+      });
+    }
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(function () {
+        showCopyFeedback(true, "Copied");
+        scheduleAutoCollapse();
+      }).catch(fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+  }
+
+  function onStopClick() {
+    clearDoneTimer();
+    var wasListening = state === "listening";
+    if (wasListening) {
+      api("/api/mic/stop").catch(function () {});
+    }
+    api("/api/stop").then(function () {
+      applyState("ready", "Stopped.", { skipDoneBloom: true });
+    }).catch(function (err) {
+      showRequestError("Stop failed", err);
+    });
+  }
+
+  function onRetryCloudClick() {
+    if (appLocked) {
+      setTicker("Locked — say “Hey Vega” to unlock");
+      return;
+    }
+    var prompt = (lastPromptText || "").trim();
+    if (!prompt) {
+      applyState("failed", "No previous prompt to retry", { skipDoneBloom: true });
+      return;
+    }
+    clearAutoCollapseTimer();
+    applyState("thinking", "Retrying in cloud…", { route: "cloud" });
+    api("/api/pill/retry_cloud", { body: JSON.stringify({ text: prompt }) }).then(function (res) {
+      if (!res || !res.ok) {
+        applyState("failed", (res && res.error) || "Cloud retry failed", { skipDoneBloom: true });
+      }
+    }).catch(function (err) {
+      showRequestError("Cloud retry failed", err);
     });
   }
 
@@ -545,17 +729,26 @@
       if (data.locked) applyState("locked", "Locked — say “Hey Vega” to unlock");
       else applyState("ready", data.status || READY_TEXT);
     } else if (type === "status") {
-      applyStatusBadge(data.badge, data.text);
+      applyStatusBadge(data.badge, data.text, data.route);
     } else if (type === "wake" || type === "wake_word_detected") {
       if (mode !== "bar") expandToBar({ focusInput: false });
       applyState("listening", "Yes? I'm listening…");
     } else if (type === "voice_input") {
       if (mode !== "bar") expandToBar({ focusInput: false });
+      if (data.text) lastPromptText = String(data.text).trim();
       setTicker("You: " + (data.text || ""));
-      if (!appLocked) applyState("thinking");
+      if (!appLocked) applyState("thinking", undefined, { route: data.route });
     } else if (type === "voice_response") {
       var reply = data.text || "";
-      setTicker("Vega: " + reply);
+      if (data.prompt) lastPromptText = String(data.prompt).trim();
+      if (reply) lastReplyText = reply;
+      var src = String(data.source_label || "").toLowerCase();
+      var isFailed = !!data.failed || src === "error" || src === "cloud error" || src === "provider error" || src === "local error";
+      if (isFailed) {
+        applyState("failed", reply || "Action failed", { skipDoneBloom: true });
+      } else {
+        setTicker("Vega: " + reply);
+      }
     } else if (type === "notice" || type === "lock_msg") {
       setTicker(data.text || "");
     } else if (type === "speech_state") {
@@ -577,7 +770,7 @@
       } else if (data && data.status === "completed" && state === "executing") {
         applyState("ready", data.summary || READY_TEXT);
       } else if (data && (data.status === "failed" || data.status === "cancelled") && state === "executing") {
-        applyState("ready", data.summary || READY_TEXT, { skipDoneBloom: true });
+        applyState(data.status === "failed" ? "failed" : "ready", data.summary || READY_TEXT, { skipDoneBloom: true });
       }
     }
   }
@@ -713,6 +906,9 @@
 
   // ---------------------------------------------------------------- buttons & context menu
   micBtn.addEventListener("click", onMicClick);
+  if (copyBtn) copyBtn.addEventListener("click", onCopyClick);
+  if (stopBtn) stopBtn.addEventListener("click", onStopClick);
+  if (retryCloudBtn) retryCloudBtn.addEventListener("click", onRetryCloudClick);
 
   if (collapseBtn) {
     collapseBtn.addEventListener("click", function () {
@@ -828,12 +1024,15 @@
   pill.setAttribute("data-state", state);
   setModeUI(mode);
   syncPillWave(state);
+  syncStatusChip(state, thinkingRoute);
   animateEntrance();
   api("/api/pill/state", { method: "GET" }).then(function (info) {
     if (info && (info.mode === "orb" || info.mode === "bar")) {
       setModeUI(info.mode);
       if (info.mode === "bar") scheduleAutoCollapse();
     }
+    if (info && info.last_prompt) lastPromptText = String(info.last_prompt).trim();
+    if (info && info.last_reply) lastReplyText = String(info.last_reply).trim();
   }).catch(function () {});
   connectEventStream();
 })();

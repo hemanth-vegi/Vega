@@ -213,6 +213,11 @@ body[data-mode="orb"] {
   box-shadow: inset 0 0 14px rgba(255, 122, 42, 0.36);
 }
 
+.pill[data-mode="bar"][data-state="failed"]::before {
+  background: linear-gradient(145deg, rgba(251, 113, 133, 0.96) 0%, rgba(225, 29, 72, 0.92) 55%, rgba(190, 18, 60, 0.88) 100%);
+  box-shadow: inset 0 0 14px rgba(225, 29, 72, 0.34);
+}
+
 .pill[data-mode="bar"] .pill-orb {
   width: 68px;
   height: 68px;
@@ -341,6 +346,37 @@ body[data-mode="orb"] {
 
 .pill[data-state="done"] .pill-border-shimmer {
   animation: done-border-bloom 950ms var(--pill-ease) forwards;
+}
+
+.pill[data-state="failed"] {
+  border-color: rgba(244, 63, 94, 0.62);
+  box-shadow: inset 0 1px 0 rgba(255, 224, 230, 0.14), inset 0 0 26px rgba(225, 29, 72, 0.2);
+}
+
+.pill[data-state="failed"] .pill-border-shimmer {
+  opacity: 0;
+}
+
+.pill[data-state="failed"] .pill-orb {
+  background: radial-gradient(circle, rgba(225, 29, 72, 0.28) 0%, transparent 74%);
+}
+
+.pill[data-state="failed"] .companion-brow-left {
+  transform: translateY(1.6px) rotate(11deg);
+}
+
+.pill[data-state="failed"] .companion-brow-right {
+  transform: translateY(1.6px) rotate(-11deg);
+}
+
+.pill[data-state="failed"] .companion-eyes {
+  transform: scale(1.02, 0.84);
+}
+
+.pill[data-state="failed"] .companion-float-group,
+.pill[data-state="failed"] .companion-aura,
+.pill[data-state="failed"] .companion-eyes-glance {
+  animation: none;
 }
 
 /* ---------------------------------------------------------------- Vega Companion Orb */
@@ -681,19 +717,97 @@ body[data-mode="orb"] {
   opacity: 0.65;
 }
 
-/* ---------------------------------------------------------------- Center Ticker & Input */
+/* ---------------------------------------------------------------- Center Ticker, Status Chip, Input & Quick Controls */
 .pill-center {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
   justify-content: center;
+  gap: 4px;
+  padding: 4px 2px;
+}
+
+.pill-status-row {
+  display: flex;
+  align-items: center;
   gap: 6px;
-  padding: 6px 2px;
+  min-width: 0;
+  line-height: 16px;
+}
+
+.pill-status-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.25;
+  white-space: nowrap;
+  color: var(--pill-muted);
+  background: rgba(255, 238, 232, 0.08);
+  border: 1px solid rgba(255, 238, 232, 0.14);
+  transition: color 160ms var(--pill-ease),
+              background-color 160ms var(--pill-ease),
+              border-color 160ms var(--pill-ease);
+}
+
+.pill-status-chip[data-status-kind="listening"] {
+  color: #ffd7c2;
+  background: rgba(240, 124, 90, 0.22);
+  border-color: rgba(240, 124, 90, 0.52);
+}
+
+.pill-status-chip[data-status-kind="thinking-local"] {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.pill-status-chip[data-status-kind="thinking-cloud"],
+.pill-status-chip[data-status-kind="thinking"] {
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.42);
+}
+
+.pill-status-chip[data-status-kind="executing"] {
+  color: #fed7aa;
+  background: rgba(249, 115, 22, 0.2);
+  border-color: rgba(251, 146, 60, 0.48);
+}
+
+.pill-status-chip[data-status-kind="speaking"] {
+  color: #fecdd3;
+  background: rgba(244, 63, 94, 0.2);
+  border-color: rgba(251, 113, 133, 0.46);
+}
+
+.pill-status-chip[data-status-kind="done"] {
+  color: #bbf7d0;
+  background: rgba(34, 197, 94, 0.18);
+  border-color: rgba(74, 222, 128, 0.44);
+}
+
+.pill-status-chip[data-status-kind="failed"] {
+  color: #fecdd3;
+  background: rgba(225, 29, 72, 0.28);
+  border-color: rgba(244, 63, 94, 0.65);
+}
+
+.pill-status-chip[data-status-kind="locked"] {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.14);
+  border-color: rgba(148, 163, 184, 0.3);
 }
 
 .pill-ticker-text {
-  font-size: 12.5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
   font-weight: 500;
   line-height: 16px;
   color: var(--pill-ink);
@@ -712,11 +826,11 @@ body[data-mode="orb"] {
   position: relative;
   z-index: 1;
   width: 100%;
-  height: 30px;
-  padding: 0 12px;
+  height: 26px;
+  padding: 0 11px;
   font-family: inherit;
-  font-size: 12.5px;
-  line-height: 30px;
+  font-size: 12px;
+  line-height: 26px;
   color: var(--pill-ink);
   background: rgba(255, 238, 232, 0.055);
   border: 1px solid rgba(255, 238, 232, 0.1);
@@ -727,6 +841,83 @@ body[data-mode="orb"] {
   user-select: text;
   pointer-events: auto;
   transition: border-color 0.18s var(--pill-ease), background-color 0.18s var(--pill-ease), box-shadow 0.18s var(--pill-ease);
+}
+
+.pill-quick-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pill-quick-btn {
+  min-height: 20px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--pill-muted);
+  background: rgba(255, 238, 232, 0.06);
+  border: 1px solid rgba(255, 238, 232, 0.12);
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms var(--pill-ease),
+              border-color 140ms var(--pill-ease),
+              color 140ms var(--pill-ease),
+              transform 120ms var(--pill-ease);
+}
+
+.pill-quick-btn:hover,
+.pill-quick-btn:focus-visible {
+  outline: none;
+  color: var(--pill-ink);
+  background: rgba(255, 238, 232, 0.12);
+  border-color: rgba(240, 124, 90, 0.42);
+}
+
+.pill-quick-btn:active {
+  transform: scale(0.96);
+}
+
+#pill-copy-btn[data-copied] {
+  color: #bbf7d0;
+  background: rgba(34, 197, 94, 0.2);
+  border-color: rgba(74, 222, 128, 0.48);
+}
+
+#pill-copy-btn[data-failed] {
+  color: #fecdd3;
+  background: rgba(225, 29, 72, 0.24);
+  border-color: rgba(244, 63, 94, 0.56);
+}
+
+#pill-stop-btn:hover,
+#pill-stop-btn:focus-visible {
+  color: #fecdd3;
+  background: rgba(225, 29, 72, 0.2);
+  border-color: rgba(244, 63, 94, 0.46);
+}
+
+#pill-retry-cloud-btn:hover,
+#pill-retry-cloud-btn:focus-visible {
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.46);
+}
+
+.pill-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  opacity: 1;
 }
 
 .pill-input::placeholder { color: var(--pill-muted); }
@@ -1091,5 +1282,10 @@ body[data-mode="orb"] {
 
   .vega-wave-layer {
     transform: none !important;
+  }
+
+  .pill-status-chip,
+  .pill-quick-btn {
+    transition: none !important;
   }
 }

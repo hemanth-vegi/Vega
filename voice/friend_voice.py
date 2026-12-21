@@ -823,6 +823,124 @@ def extract_speech_text(response_text: str) -> str:
     return sanitize_for_speech(response_text)
 
 
+_SPEECH_ABBREV_RE = re.compile(
+    r"\b(?:e\.g|i\.e|dr|mr|mrs|ms|prof|vs|etc|sr|jr|st|no|approx)\.",
+    re.IGNORECASE,
+)
+
+
+def _split_speech_sentences(text: str) -> List[str]:
+    """Split cleaned text into natural spoken sentences without breaking decimals or abbreviations."""
+    if not text:
+        return []
+    sentinel = "\x00"
+    protected = _SPEECH_ABBREV_RE.sub(lambda m: m.group(0)[:-1] + sentinel, text)
+    protected = re.sub(r"(\d)\.(\d)", rf"\1{sentinel}\2", protected)
+    raw_parts = re.split(r"(?<=[.!?])\s+", protected)
+    return [part.replace(sentinel, ".").strip() for part in raw_parts if part.strip()]
+
+
+def format_for_speech(
+    text: str,
+    max_sentences: int = 2,
+    max_chars: int = 240,
+    full_speech: bool = False,
+) -> str:
+    """Format a reply strictly for spoken TTS output without altering UI/text replies.
+
+    - Strips fenced code blocks (closed and unclosed), markdown images, raw URLs,
+      HTML tags, coaching tips, horizontal rules, markdown tables, headings,
+      bullet/numbered list markers, and inline markdown formatting (`**`, `` ` ``, etc.).
+    - Caps spoken output to `max_sentences` (default 2) short natural sentences and
+      `max_chars` (default 240) when `full_speech` is False.
+    """
+    if not text or not isinstance(text, str):
+        return ""
+
+    s = str(text)
+    # Remove fenced code blocks completely (closed and unclosed trailing blocks)
+    s = re.sub(r"```[\s\S]*?```", " ", s)
+    s = re.sub(r"```[\s\S]*$", " ", s)
+    # Markdown images ![alt](url) -> alt, links [label](url) -> label, then drop raw/angle URLs
+    s = re.sub(r"!\[([^\]]*)\]\([^)\s]+\)", r"\1", s)
+    s = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", s)
+    s = re.sub(r"<https?://[^>]+>", " ", s)
+    s = re.sub(r"https?://\S+", " ", s)
+    s = re.sub(r"\bwww\.\S+", " ", s, flags=re.IGNORECASE)
+    # Strip HTML tags
+    s = re.sub(r"<[^>]+>", " ", s)
+
+    lines: List[str] = []
+    for raw_line in s.splitlines():
+        line_clean = raw_line.strip()
+        if not line_clean:
+            continue
+        # Remove coaching tips from spoken output
+        norm_line = re.sub(r"^[*_#`\s]+", "", line_clean)
+        if re.match(
+            r"^(?:\[(?:Interview\s+Phrasing\s+Tip|English\s+Tip)\]|(?:Interview\s+(?:phrasing\s+)?tip|English\s+tip)\s*:)",
+            norm_line,
+            re.IGNORECASE,
+        ):
+            continue
+        # Skip horizontal rules and ASCII box lines
+        if re.match(r"^(?:[-*_=\u2500-\u257f]\s*){3,}$", line_clean):
+            continue
+        # Skip Markdown table separators and pipe-delimited rows
+        if re.match(r"^\|?(?:\s*:?-{2,}:?\s*\|)+\s*(?::?-{2,}:?\s*\|?)?$", line_clean):
+            continue
+        if line_clean.startswith("|") and line_clean.endswith("|"):
+            continue
+        # Strip leading blockquote markers
+        line_clean = re.sub(r"^(?:>\s*)+", "", line_clean)
+        is_heading = bool(re.match(r"^#{1,6}\s+", line_clean))
+        is_bullet = bool(re.match(r"^(?:[-*+•‣▪▫◦–—]|\d+[.)])\s+", line_clean))
+        line_clean = re.sub(r"^#{1,6}\s+", "", line_clean)
+        line_clean = re.sub(r"^(?:[-*+•‣▪▫◦–—]|\d+[.)])\s+", "", line_clean)
+        line_clean = line_clean.strip()
+        if not line_clean:
+            continue
+        # Let headings and bullets end as clean spoken sentences instead of running together
+        if (is_heading or is_bullet) and line_clean[-1] not in ".!?":
+            line_clean = line_clean.rstrip(":;,") + "."
+        lines.append(line_clean)
+
+    cleaned = " ".join(lines).strip()
+    # Unwrap inline code and inline bold/italic/strikethrough markers
+    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"__([^_]+)__", r"\1", cleaned)
+    cleaned = re.sub(r"~~([^~]+)~~", r"\1", cleaned)
+    cleaned = re.sub(r"(?<!\w)\*([^*]+)\*(?!\w)", r"\1", cleaned)
+    cleaned = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"\1", cleaned)
+    # Remove remaining markdown/divider symbols and normalize spoken units
+    cleaned = re.sub(r"(?:-{2,}|={2,}|\*{2,}|_{2,})", " ", cleaned)
+    cleaned = cleaned.replace("°C", " degrees").replace("%", " percent").replace("→", " ")
+    cleaned = re.sub(r"[*`~#|>•]", " ", cleaned)
+    cleaned = re.sub("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\u2B50\u2B55\u2705\u274C]", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+([,.!?;:])", r"\1", cleaned)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
+    cleaned = re.sub(r"([!?])\.", r"\1", cleaned)
+    cleaned = re.sub(r"^[.,;:!?\-\s]+", "", cleaned).strip()
+
+    if not cleaned:
+        return ""
+
+    if full_speech:
+        return re.sub(r"\s*(?:the )?rest is on (?:the )?screen\.?", "", cleaned, flags=re.IGNORECASE).strip()
+
+    parts = _split_speech_sentences(cleaned)
+    cap_sentences = max(1, int(max_sentences))
+    out = " ".join(parts[:cap_sentences]).strip()
+    if max_chars and len(out) > max_chars:
+        trimmed = out[:max_chars].rsplit(" ", 1)[0].rstrip(",;:- ")
+        if not trimmed:
+            trimmed = out[:max_chars].rstrip(",;:- ")
+        out = trimmed if trimmed.endswith((".", "!", "?")) else trimmed + "."
+    return out
+
+
 def build_persona_instruction(mode: str = "friend", english_coach: bool = False, context: str = "") -> str:
     """
     Constructs the system prompt for Vega based on the active persona mode and English coach toggle.

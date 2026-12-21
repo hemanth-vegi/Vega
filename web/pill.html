@@ -74,10 +74,19 @@
       <span class="orb-bars" aria-hidden="true"><i></i><i></i><i></i></span>
     </div>
 
-    <!-- CENTER: live status / transcript / reply ticker + click-to-type quick command -->
+    <!-- CENTER: live status / transcript / reply ticker + click-to-type quick command + quick controls -->
     <div id="pill-center" class="pill-center">
-      <span id="pill-ticker-text" class="pill-ticker-text" title="Ready — say “Hey Vega”">Ready — say “Hey Vega”</span>
+      <div class="pill-status-row">
+        <span id="pill-status-chip" class="pill-status-chip" data-status-kind="ready" aria-live="polite">Ready</span>
+        <span id="pill-ticker-text" class="pill-ticker-text" title="Ready — say “Hey Vega”">Ready — say “Hey Vega”</span>
+      </div>
       <input id="pill-input" class="pill-input" type="text" placeholder="Type a command…" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Quick command for Vega">
+      <div id="pill-quick-controls" class="pill-quick-controls" role="group" aria-label="Quick controls">
+        <button id="pill-copy-btn" class="pill-quick-btn" type="button" title="Copy last reply to clipboard" aria-label="Copy last reply">Copy</button>
+        <span id="pill-copy-status" class="pill-sr-only" role="status"></span>
+        <button id="pill-stop-btn" class="pill-quick-btn" type="button" title="Stop active speech or generation" aria-label="Stop speech or generation">Stop</button>
+        <button id="pill-retry-cloud-btn" class="pill-quick-btn" type="button" title="Re-run the last prompt via cloud failover" aria-label="Retry last prompt in cloud">Retry Cloud</button>
+      </div>
     </div>
 
     <!-- RIGHT: mic / barge-in, collapse to orb, expand to full dashboard, hide -->

@@ -154,7 +154,8 @@ from vega_core import (  # noqa: E402
 )
 from vega_chats import ChatStore  # noqa: E402
 import vega_voice  # noqa: E402
-from vega_voice import Mouth, Ears, WakeListener, shorten_for_speech, beep  # noqa: E402
+from vega_voice import Mouth, Ears, WakeListener, shorten_for_speech, format_for_speech, beep  # noqa: E402
+from voice.stt_normalizer import normalize_stt_text  # noqa: E402
 import vega_security as sec  # noqa: E402
 from vega_lablog import clean_step  # noqa: E402
 from vega_popup import Popups  # noqa: E402
@@ -213,6 +214,7 @@ cfg = vega.cfg
 store = ChatStore()
 # agent_tasks purged in v2.1
 practice_lab = PracticeLab()
+vega.on_route = lambda r: status("Thinking (Cloud)…" if r == "cloud" else "Thinking (Local)…", "thinking", route=r)
 
 mouth = Mouth(rate=cfg.get("speech_rate", 1.0), voice=cfg.get("voice", "female"))
 mouth.on_error = lambda m: notice(m, "warn")
@@ -262,6 +264,7 @@ _LOCK_ALLOWED_API = {
     "/api/jarvis/tasks", "/api/jarvis/tasks/",
     "/api/voice/sleep", "/api/voice/sleep/",
     "/api/pill/show", "/api/pill/hide", "/api/pill/toggle", "/api/pill/state", "/api/pill/quick",
+    "/api/pill/copy", "/api/pill/retry_cloud",
     "/api/pill/diagnostic", "/api/pill/focus", "/api/pill/drag", "/api/pill/reset_pos",
     "/api/pill/mode",
     "/api/window/show_main",
@@ -321,8 +324,81 @@ def notice(text, level="muted"):
 vega.on_notice = lambda text: notice("ℹ️ " + text)
 
 
-def status(text, badge="ready"):
-    broadcast_event("status", {"text": text, "badge": badge})
+def status(text, badge="ready", route=None):
+    payload = {"text": text, "badge": badge}
+    if route:
+        payload["route"] = route
+    broadcast_event("status", payload)
+
+
+def _infer_thinking_route(preferred_provider=None) -> str:
+    """Fast local-only prediction of whether a chat turn will start on cloud or local Ollama."""
+    pref = str(preferred_provider or "").strip().lower()
+    if pref == "auto":
+        pref = ""
+    if not pref:
+        chat_model = cfg.get("chat_model") if isinstance(cfg.get("chat_model"), dict) else {}
+        cm_prov = str(chat_model.get("provider") or "").strip().lower()
+        if cm_prov and cm_prov != "auto":
+            pref = cm_prov
+    if pref in ("ollama", "local"):
+        return "local"
+    if pref == "cloud_failover":
+        return "cloud"
+    if pref in ("gemini", *EXTRA_PROVIDERS.keys()):
+        return "cloud"
+    brain_mode = str(cfg.get("brain_mode") or "").strip().lower()
+    if brain_mode in ("offline", "private") or cfg.get("private_mode", False):
+        return "local"
+    try:
+        if vega._provider_key("gemini") or vega.extra_keys():
+            return "cloud"
+    except Exception:
+        pass
+    return "local"
+
+
+def _is_failed_outcome(out) -> bool:
+    """Determine whether a command/chat response dict represents a deterministic failure."""
+    if not isinstance(out, dict):
+        return False
+    if out.get("failed") is True or out.get("executed") is False:
+        return True
+    label = str(out.get("source_label") or "").strip().lower()
+    return label in ("error", "cloud error", "provider error", "local error")
+
+
+def _out_route_label(out) -> str:
+    if not isinstance(out, dict):
+        return ""
+    label = str(out.get("source_label") or "").strip().lower()
+    if label in ("offline", "local error"):
+        return "local"
+    if label in ("online", "cloud error", "provider error"):
+        return "cloud"
+    if label == "vega":
+        return "system"
+    return ""
+
+
+def _is_deterministic_run_command(text: str) -> bool:
+    """True for local desktop/system actions that should show the Running state immediately."""
+    cleaned = clean_command(text or "")
+    if not cleaned:
+        return False
+    try:
+        from vega_control import is_system_command
+        if is_system_command(cleaned):
+            return True
+    except Exception:
+        pass
+    try:
+        import vega_system
+        if vega_system.is_system_phrase(cleaned, text):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def in_background():
@@ -461,7 +537,7 @@ def is_vega_app_window(title: str, pid: int = 0) -> bool:
         except Exception:
             pass
     # Exact Vega window title or standard Chromium app-window title pattern
-    if t == "Vega":
+    if t in ("Vega", "Vega Pill", "Vega Floating Pill"):
         return True
     return bool(re.match(r"^Vega\s*[-–—]\s*(?:Microsoft\s+Edge|Brave|Google\s+Chrome|Edge|Chromium)$", t, re.IGNORECASE))
 
@@ -827,6 +903,10 @@ def on_voice_command(text, audio=None):
     text = (text or "").strip()
     if not text:
         return
+    try:
+        text = normalize_stt_text(text) or text
+    except Exception:
+        pass
 
     try:
         from voice.friend_voice import is_silence_hallucination
@@ -1041,49 +1121,72 @@ def speak(out, prompt_text=None):
                 speech_lang = "te" if detected_lang in ("telugu_script", "tenglish") else "en"
             except Exception:
                 speech_lang = "te" if speech_text and re.search(r"[\u0c00-\u0c7f]", speech_text) else "en"
-        mouth.say(shorten_for_speech(speech_text, full_speech=full), lang=speech_lang)
+        mouth.say(format_for_speech(speech_text, full_speech=full), lang=speech_lang)
 
 
 def run_command(text, spoken=True):
     """Run a spoken command (in its own thread) and show + speak the answer."""
     def work():
         S["busy"] = True
+        had_failure = False
         touch()
+        pill_state["last_prompt"] = text
         broadcast_event("voice_input", {"text": text, "chat_id": active_chat_id})
-        status("Thinking…", "thinking")
+        chat_model = cfg.get("chat_model") if isinstance(cfg.get("chat_model"), dict) else {}
+        provider = chat_model.get("provider") or None
+        model = chat_model.get("model") or None
+        if _is_deterministic_run_command(text):
+            status("Running…", "executing")
+        else:
+            route = _infer_thinking_route(provider)
+            status("Thinking (Cloud)…" if route == "cloud" else "Thinking (Local)…", "thinking", route=route)
         try:
             if OPEN_SELF.match(text):
                 open_window()
                 out = {"text": "Here I am.", "say": "Here I am."}
             else:
                 ears.hint, ears.hotwords = vega.speech_hint(), vega.speech_hotwords()
-                chat_model = cfg.get("chat_model") if isinstance(cfg.get("chat_model"), dict) else {}
-                provider = chat_model.get("provider") or None
-                model = chat_model.get("model") or None
                 out = vega.handle(text, source="laptop", spoken=True,
                                   preferred_provider=provider, preferred_model=model, mode="chat")
             chat = add_to_chat("you", text)
             resp_text = _coerce_text(out.get("text", "") if isinstance(out, dict) else out)
             store.add(chat, "vega", resp_text)
+            failed = _is_failed_outcome(out)
+            out_route = _out_route_label(out)
+            pill_state["last_reply"] = resp_text
+            pill_state["last_route"] = out_route
+            pill_state["last_failed"] = failed
             response_event = {
                 "text": resp_text,
                 "source_label": out.get("source_label", "Vega") if isinstance(out, dict) else "Vega",
                 "model": out.get("model") if isinstance(out, dict) else "",
                 "chat_id": chat["id"],
                 "open_tab": "lablog" if isinstance(out, dict) and out.get("open_lablog") else None,
+                "failed": failed,
+                "route": out_route,
+                "prompt": text,
             }
             if isinstance(out, dict) and "vision_used" in out:
                 response_event["vision_used"] = bool(out["vision_used"])
             broadcast_event("voice_response", response_event)
+            if failed:
+                had_failure = True
+                status(resp_text or "Failed", "failed", route=out_route or None)
             speak(out, prompt_text=text)
             after_answer(out, spoken)
         except Exception as e:
+            had_failure = True
+            err_msg = f"Something went wrong: {e}"
             log_error(f"voice command error: {e}\n{traceback.format_exc()}")
-            broadcast_event("voice_response", {"text": f"Something went wrong: {e}", "source_label": "Error",
-                                               "chat_id": active_chat_id})
+            pill_state["last_reply"] = err_msg
+            pill_state["last_failed"] = True
+            broadcast_event("voice_response", {"text": err_msg, "source_label": "Error",
+                                               "chat_id": active_chat_id, "failed": True, "prompt": text})
+            status(err_msg, "failed")
         finally:
             S["busy"] = False
-            status(ready_text(), "ready")
+            if not had_failure:
+                status(ready_text(), "ready")
     threading.Thread(target=work, daemon=True).start()
 
 
@@ -1121,7 +1224,13 @@ def record_and_transcribe():
         )
         waiting = waiting_action or waiting_learn_confirm
         text = ears.transcribe(audio, prompt="Yes. No. Yes, learn it. Yes, go ahead. No, cancel." if waiting else None)
-        return (text or "").strip(), audio, None
+        cleaned = (text or "").strip()
+        if cleaned:
+            try:
+                cleaned = normalize_stt_text(cleaned) or cleaned
+            except Exception:
+                pass
+        return cleaned, audio, None
     except Exception as e:
         log_error(f"mic error: {e}\n{traceback.format_exc()}")
         return "", None, str(e)
@@ -1218,14 +1327,21 @@ def quick_submit(text, request_surface=None):
     if S["busy"]:
         vega.stop()
     S["busy"] = True
+    had_failure = False
+    pill_state["last_prompt"] = text
+    chat_model = cfg.get("chat_model") if isinstance(cfg.get("chat_model"), dict) else {}
+    provider = chat_model.get("provider") or None
+    model = chat_model.get("model") or None
+    if _is_deterministic_run_command(text):
+        status("Running…", "executing")
+    else:
+        route = _infer_thinking_route(provider)
+        status("Thinking (Cloud)…" if route == "cloud" else "Thinking (Local)…", "thinking", route=route)
     try:
         if OPEN_SELF.match(text):
             open_window()
             out = {"text": "Opening Vega."}
         else:
-            chat_model = cfg.get("chat_model") if isinstance(cfg.get("chat_model"), dict) else {}
-            provider = chat_model.get("provider") or None
-            model = chat_model.get("model") or None
             out = vega.handle(
                 text,
                 source="laptop",
@@ -1235,26 +1351,113 @@ def quick_submit(text, request_surface=None):
                 mode="chat",
             )
         chat = add_to_chat("you", text)
-        store.add(chat, "vega", out.get("text", ""))
+        resp_text = _coerce_text(out.get("text", "") if isinstance(out, dict) else out)
+        store.add(chat, "vega", resp_text)
+        failed = _is_failed_outcome(out)
+        out_route = _out_route_label(out)
+        pill_state["last_reply"] = resp_text
+        pill_state["last_route"] = out_route
+        pill_state["last_failed"] = failed
         broadcast_event("voice_input", {"text": text, "chat_id": chat["id"]})
         response_event = {
-            "text": out.get("text", ""), "source_label": out.get("source_label", "Vega"),
-            "model": out.get("model", ""), "chat_id": chat["id"],
+            "text": resp_text, "source_label": out.get("source_label", "Vega") if isinstance(out, dict) else "Vega",
+            "model": out.get("model", "") if isinstance(out, dict) else "", "chat_id": chat["id"],
+            "failed": failed, "route": out_route, "prompt": text,
         }
-        if "vision_used" in out:
+        if isinstance(out, dict) and "vision_used" in out:
             response_event["vision_used"] = bool(out["vision_used"])
         broadcast_event("voice_response", response_event)
-        popups.bar_result(out.get("text", ""))
-        speak(out)
-        if out.get("open_lablog"):
+        if popups is not None:
+            popups.bar_result(resp_text)
+        if failed:
+            had_failure = True
+            status(resp_text or "Failed", "failed", route=out_route or None)
+        speak(out, prompt_text=text)
+        if isinstance(out, dict) and out.get("open_lablog"):
             open_window()
             broadcast_event("voice_response", {"text": "", "open_tab": "lablog", "chat_id": "-"})
-        after_answer(out, False)
+        after_answer(out if isinstance(out, dict) else {}, False)
     except Exception as e:
-        popups.bar_result(f"Something went wrong: {e}", "warn")
+        had_failure = True
+        err_msg = f"Something went wrong: {e}"
+        pill_state["last_reply"] = err_msg
+        pill_state["last_failed"] = True
+        if popups is not None:
+            popups.bar_result(err_msg, "warn")
+        broadcast_event("voice_response", {"text": err_msg, "source_label": "Error",
+                                           "chat_id": active_chat_id, "failed": True, "prompt": text})
+        status(err_msg, "failed")
     finally:
         S["busy"] = False
-        status(ready_text(), "ready")
+        if not had_failure:
+            status(ready_text(), "ready")
+
+
+def retry_cloud_submit(text, request_surface="pill"):
+    """Explicitly re-run the last user prompt via cloud failover without falling back to local 3B."""
+    prompt = (text or "").strip()
+    if not prompt or S["locked"]:
+        return
+    touch()
+    if S["busy"]:
+        vega.stop()
+    mouth.stop()
+    S["busy"] = True
+    had_failure = False
+    pill_state["last_prompt"] = prompt
+    broadcast_event("voice_input", {"text": prompt, "chat_id": active_chat_id})
+    status("Thinking (Cloud)…", "thinking", route="cloud")
+    try:
+        out = vega.handle(
+            prompt,
+            source="laptop",
+            request_surface=request_surface,
+            preferred_provider="cloud_failover",
+            mode="chat",
+        )
+        chat = add_to_chat("you", prompt)
+        resp_text = _coerce_text(out.get("text", "") if isinstance(out, dict) else out)
+        store.add(chat, "vega", resp_text)
+        failed = _is_failed_outcome(out)
+        pill_state["last_reply"] = resp_text
+        pill_state["last_route"] = "cloud"
+        pill_state["last_failed"] = failed
+        broadcast_event("voice_response", {
+            "text": resp_text,
+            "source_label": out.get("source_label", "Online") if isinstance(out, dict) else "Online",
+            "model": out.get("model", "") if isinstance(out, dict) else "",
+            "chat_id": chat["id"],
+            "failed": failed,
+            "route": "cloud",
+            "prompt": prompt,
+            "retried_cloud": True,
+        })
+        if failed:
+            had_failure = True
+            status(resp_text or "Cloud retry failed.", "failed", route="cloud")
+        else:
+            speak(out, prompt_text=prompt)
+            after_answer(out, False)
+    except Exception as e:
+        had_failure = True
+        err_msg = f"Cloud retry failed: {e}"
+        pill_state["last_reply"] = err_msg
+        pill_state["last_route"] = "cloud"
+        pill_state["last_failed"] = True
+        broadcast_event("voice_response", {
+            "text": err_msg,
+            "source_label": "Cloud Error",
+            "chat_id": active_chat_id,
+            "failed": True,
+            "route": "cloud",
+            "prompt": prompt,
+            "retried_cloud": True,
+        })
+        status(err_msg, "failed", route="cloud")
+    finally:
+        S["busy"] = False
+        if not had_failure:
+            status(ready_text(), "ready")
 
 
 def hotkey_screen_ask():
@@ -1428,7 +1631,7 @@ def on_note(note):
     chat = add_to_chat("vega", note["text"])
     broadcast_event("voice_response", {"text": note["text"], "source_label": "Vega", "chat_id": chat["id"]})
     if not S["locked"] and cfg.get("voice_on", True):
-        mouth.say(shorten_for_speech(note.get("say") or note["text"]))
+        mouth.say(format_for_speech(note.get("say") or note["text"]))
     if phone:
         phone.send(note["text"])
 
@@ -1531,6 +1734,7 @@ pill_state = {
     "visible": False, "error": "", "position": None, "mode": "orb",
     "orb_anchor": None, "mode_seq": 0,
     "native_icon": None, "clip_hooked_native": None,
+    "last_prompt": "", "last_reply": "", "last_route": "", "last_failed": False,
 }
 _pill_resize_lock = threading.Lock()
 
@@ -2912,10 +3116,69 @@ def pill_toggle_endpoint():
 def pill_state_endpoint():
     mode = pill_state.get("mode", "orb")
     width, height = pill_mode_dimensions(mode)
-    return as_json({"ok": True, "pill_visible": bool(pill_state["visible"]), "supported": pill_supported(),
-                    "mode": mode, "width": width, "height": height,
-                    "orb_width": PILL_ORB_W, "orb_height": PILL_ORB_H,
-                    "bar_width": PILL_BAR_W, "bar_height": PILL_BAR_H})
+    locked = bool(S["locked"])
+    return as_json({
+        "ok": True, "pill_visible": bool(pill_state["visible"]), "supported": pill_supported(),
+        "mode": mode, "width": width, "height": height,
+        "orb_width": PILL_ORB_W, "orb_height": PILL_ORB_H,
+        "bar_width": PILL_BAR_W, "bar_height": PILL_BAR_H,
+        "last_prompt": "" if locked else pill_state.get("last_prompt", ""),
+        "last_reply": "" if locked else pill_state.get("last_reply", ""),
+        "last_route": "" if locked else pill_state.get("last_route", ""),
+        "last_failed": False if locked else bool(pill_state.get("last_failed", False)),
+    })
+
+
+@route("/api/pill/copy", method="POST")
+def pill_copy_endpoint():
+    """Copy the last reply (or provided text) to the Windows clipboard."""
+    if S["locked"]:
+        return as_json({"ok": False, "copied": False, "locked": True,
+                        "error": "Vega is locked. Say “Hey Vega” to unlock."})
+    req = body() or {}
+    text = str(req.get("text") or pill_state.get("last_reply") or "").strip()
+    if not text:
+        return as_json({"ok": False, "copied": False, "error": "No reply to copy yet."})
+    if os.environ.get("VEGA_CI_MODE") == "1" or not IS_WINDOWS:
+        return as_json({"ok": True, "copied": True, "ci_mode": os.environ.get("VEGA_CI_MODE") == "1"})
+    try:
+        import vega_system
+        receipt = vega_system.copy_to_clipboard(text)
+        ok = bool(receipt.get("ok"))
+        return as_json({"ok": ok, "copied": ok, "error": "" if ok else receipt.get("message", "Copy failed.")})
+    except Exception as exc:
+        log_error(f"pill copy: {type(exc).__name__}: {exc}")
+        return as_json({"ok": False, "copied": False, "error": f"Copy failed: {exc}"})
+
+
+@route("/api/pill/retry_cloud", method="POST")
+def pill_retry_cloud_endpoint():
+    """Re-run the last user prompt explicitly via cloud failover."""
+    if S["locked"]:
+        return as_json({"ok": False, "locked": True,
+                        "error": "Vega is locked. Say “Hey Vega” to unlock."})
+    req = body() or {}
+    prompt = str(req.get("text") or pill_state.get("last_prompt") or "").strip()
+    if not prompt:
+        return as_json({"ok": False, "error": "No previous prompt to retry."})
+    has_cloud = False
+    try:
+        has_cloud = bool(vega._provider_key("gemini") or vega.extra_keys())
+    except Exception:
+        has_cloud = False
+    if not has_cloud:
+        msg = "No cloud API key is configured. Add Gemini or Groq in Settings."
+        status(msg, "failed", route="cloud")
+        return as_json({"ok": False, "error": msg, "route": "cloud"})
+
+    def work():
+        try:
+            retry_cloud_submit(prompt, request_surface="pill")
+        except Exception as exc:
+            log_error(f"pill retry_cloud: {exc}")
+
+    threading.Thread(target=work, daemon=True).start()
+    return as_json({"ok": True, "queued": True, "prompt": prompt, "route": "cloud"})
 
 
 @route("/api/pill/mode", method="POST")
@@ -3363,7 +3626,11 @@ def mic_stop():
 def stop_answer():
     vega.stop()
     mouth.stop()
-    return as_json({"ok": True})
+    if S.get("mic_stop"):
+        S["mic_stop"].set()
+    broadcast_event("speech_state", {"speaking": False})
+    status("Stopped.", "ready")
+    return as_json({"ok": True, "stopped": True})
 
 
 @route("/api/voice/stop", method=["POST", "OPTIONS"])
@@ -3783,10 +4050,16 @@ def send_message():
 
     t = threading.Thread(target=worker, daemon=True)
     t.start()
-    status("Thinking…", "thinking")
+    if _is_deterministic_run_command(text):
+        status("Running…", "executing")
+    else:
+        chat_route = _infer_thinking_route(preferred_provider)
+        status("Thinking (Cloud)…" if chat_route == "cloud" else "Thinking (Local)…", "thinking", route=chat_route)
+    pill_state["last_prompt"] = shown or text
     last_ping = time.time()
     stream_start_t = time.time()
     token_count = 0
+    had_failure = False
     try:
         while True:
             try:
@@ -3828,6 +4101,14 @@ def send_message():
                     log_error(f"Resume patch application error: {patch_exc}")
 
                 store.add(chat, "vega", ans, mode=chat_mode)
+                failed = _is_failed_outcome(val)
+                out_route = _out_route_label(val)
+                pill_state["last_reply"] = ans
+                pill_state["last_route"] = out_route
+                pill_state["last_failed"] = failed
+                if failed:
+                    had_failure = True
+                    status(ans or "Failed", "failed", route=out_route or None)
                 if surface != "orb":
                     speak(val, prompt_text=text)
                 after_answer(val, spoken)
@@ -3841,19 +4122,27 @@ def send_message():
                     "resume_draft": updated_draft,
                     "open_tab": "lablog" if val.get("open_lablog") else None,
                     "lock": bool(val.get("lock_app")),
+                    "failed": failed,
+                    "route": out_route,
                 }
                 if "vision_used" in val:
                     done_event["vision_used"] = bool(val["vision_used"])
                 yield sse_line(done_event)
                 break
             else:
-                store.add(chat, "vega", f"Something went wrong: {val}", mode=chat_mode)
-                yield sse_line({"done": True, "text": f"Something went wrong: {val}", "source_label": "Error"})
+                had_failure = True
+                err_msg = f"Something went wrong: {val}"
+                pill_state["last_reply"] = err_msg
+                pill_state["last_failed"] = True
+                store.add(chat, "vega", err_msg, mode=chat_mode)
+                status(err_msg, "failed")
+                yield sse_line({"done": True, "text": err_msg, "source_label": "Error", "failed": True})
                 break
     finally:
         set_generating_status(False)
         S["busy"] = False
-        status(ready_text(), "ready")
+        if not had_failure:
+            status(ready_text(), "ready")
 
 
 def vega_source():
@@ -6352,10 +6641,12 @@ def voice_speak_endpoint():
             return as_json({"ok": False, "error": "Choose a supported Vega voice."})
         if voice_id == "en-IN-NeerjaExpressiveNeural":
             voice_id = "en-IN-NeerjaNeural"
-        from voice.friend_voice import synthesize_speech, register_spoken_reply, extract_speech_text
-        clean = extract_speech_text(text)
-        register_spoken_reply(clean)
-        res = synthesize_speech(text, voice_name=voice_id, language_mode=cfg.get("voice_language", "auto"))
+        from voice.friend_voice import synthesize_speech, register_spoken_reply
+        spoken_ready = format_for_speech(text, full_speech=bool(data.get("full_speech")))
+        if not spoken_ready:
+            return as_json({"ok": False, "error": "Empty text for speech"})
+        register_spoken_reply(spoken_ready)
+        res = synthesize_speech(spoken_ready, voice_name=voice_id, language_mode=cfg.get("voice_language", "auto"))
         return as_json(res)
     except Exception as exc:
         log_error(f"voice speak endpoint error: {exc}\n{traceback.format_exc()}")
@@ -6401,7 +6692,8 @@ def voice_transcribe_endpoint():
         voice_hint = vega.speech_hint() if hasattr(vega, "speech_hint") else None
         res = transcribe_audio_groq(audio_bytes, filename=filename, language=voice_lang, prompt=voice_hint)
         if res.get("ok") and res.get("text"):
-            tx = res["text"]
+            tx = normalize_stt_text(res["text"]) or res["text"]
+            res["text"] = tx
             if is_self_echo(tx):
                 return as_json({"ok": False, "self_echo_filtered": True, "error": "Self-echo detected and ignored."})
             if is_sleep_phrase(tx):
@@ -6485,6 +6777,10 @@ def voice_listen_local_endpoint():
             status("Transcribing…", "thinking")
             text = _coerce_text(ears.transcribe_command(audio)).strip()
             if text:
+                try:
+                    text = normalize_stt_text(text) or text
+                except Exception:
+                    pass
                 try:
                     from voice.friend_voice import is_silence_hallucination
                     if is_silence_hallucination(text, allow_short=vega._has_active_pending_state()):
