@@ -39,6 +39,11 @@
   var DRAG_THRESHOLD_PX = 5;         // < 5px movement counts as a click, not a drag
   var DBLCLICK_WINDOW_MS = 230;      // distinguish single-click expand vs double-click mic
   var AUTO_COLLAPSE_MS = 10000;      // collapse back to orb after 10s idle when input is empty
+  var TICKER_RESET_MS = 12000;       // old replies and notices make way for the ready text
+  var STUCK_CHECK_MS = 5000;         // how often a working state is compared with the backend
+  var STUCK_AFTER_MS = 20000;        // listening / thinking / speaking this long without news = ask
+  var STUCK_TASK_AFTER_MS = 120000;  // background tasks may be quiet for longer
+  var OPEN_REVEAL_FALLBACK_MS = 700; // show the bar's content even if the resize never answers
   var DRAG_SUPPRESS_CLICK_MS = 250;  // never falsely expand on mouseup right after a native drag
 
   var pill = document.getElementById("pill");
@@ -64,6 +69,9 @@
   var lastReplyText = "";
   var lastCopyAnnouncement = "";
   var copyFeedbackTimer = null;
+  var tickerResetTimer = null;
+  var lastStateAt = Date.now();
+  var stuckCheckRunning = false;
   var micBusy = false;
   var appLocked = false;
   var pollTimer = null;
@@ -121,9 +129,34 @@
     });
   }
 
+  // The pill is on top of everything, also while sharing the screen: account names, addresses,
+  // phone numbers and window handles stay out of it (the full text is in the dashboard).
+  function redactForTicker(line) {
+    return line
+      .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "[email]")
+      .replace(/(^|[^\w])@\w{3,}/g, "$1@…")
+      .replace(/\bhwnd\s*[=:]?\s*(?:0x[0-9a-f]+|\d+)/gi, "window")
+      .replace(/\+?\d(?:[ -]?\d){9,}/g, "[number]");
+  }
+
+  function scheduleTickerReset() {
+    if (tickerResetTimer) window.clearTimeout(tickerResetTimer);
+    tickerResetTimer = window.setTimeout(function () {
+      tickerResetTimer = null;
+      if (appLocked || (state !== "ready" && state !== "failed" && state !== "done")) return;
+      if (pill.matches(":hover")) {       // he may still be reading it
+        scheduleTickerReset();
+        return;
+      }
+      if (state === "failed") applyState("ready", READY_TEXT);
+      else if (tickerText.textContent !== READY_TEXT) setTicker(READY_TEXT);
+    }, TICKER_RESET_MS);
+  }
+
   function setTicker(text) {
-    var line = (text || "").replace(/\s+/g, " ").trim();
+    var line = redactForTicker((text || "").replace(/\s+/g, " ").trim());
     if (!line) return;
+    if (line !== READY_TEXT) scheduleTickerReset();
     if (line.length > TICKER_MAX) line = line.slice(0, TICKER_MAX - 1) + "…";
     tickerText.textContent = line;
     tickerText.title = line;
@@ -258,13 +291,15 @@
     pill.classList.remove("is-opening");
   }
 
-  function scheduleOpenReveal(reqSeq) {
+  // Reveal the bar's content once the native window has its full size: earlier, text and buttons
+  // were squeezed into a window that was still growing.
+  function scheduleOpenReveal(reqSeq, delay) {
     if (openRevealTimer) window.clearTimeout(openRevealTimer);
     openRevealTimer = window.setTimeout(function () {
       openRevealTimer = null;
       if (reqSeq !== modeRequestSeq || mode !== "bar") return;
       pill.classList.remove("is-opening");
-    }, 50);
+    }, delay);
   }
 
   function setModeUI(nextMode, options) {
@@ -333,7 +368,7 @@
     if (skipApi) {
       if (wasOrb) {
         setModeUI("bar", { opening: true });
-        scheduleOpenReveal(reqSeq);
+        scheduleOpenReveal(reqSeq, 50);    // the backend has already resized the window
       } else {
         setModeUI("bar");
       }
@@ -355,13 +390,16 @@
     }).then(function () {
       if (reqSeq !== modeRequestSeq) return;
       if (mode !== "bar") setModeUI("bar");
+      if (wasOrb) scheduleOpenReveal(reqSeq, 0);
       afterExpanded();
-    }).catch(function () {
+    }).catch(function (err) {
       if (reqSeq !== modeRequestSeq) return;
+      reportPillError("Pill expand failed: " + (err && err.message || err));
       if (mode !== "bar") setModeUI("bar");
+      if (wasOrb) scheduleOpenReveal(reqSeq, 0);
       afterExpanded();
     });
-    if (wasOrb) scheduleOpenReveal(reqSeq);
+    if (wasOrb) scheduleOpenReveal(reqSeq, OPEN_REVEAL_FALLBACK_MS);
   }
 
   function collapseToOrb(options) {
@@ -388,14 +426,17 @@
       }).then(function () {
         if (reqSeq !== modeRequestSeq) return;
         setModeUI("orb");
-      }).catch(function () {
+      }).catch(function (err) {
         if (reqSeq !== modeRequestSeq) return;
+        reportPillError("Pill collapse failed: " + (err && err.message || err));
         pill.classList.remove("is-closing");
       });
     }, reducedMotion ? 0 : 60);
   }
 
   function applyState(next, ticker, options) {
+    lastStateAt = Date.now();
+    if (next === "failed" && state !== "failed") scheduleTickerReset();
     if (ticker) setTicker(ticker);
     var opts = options || {};
     var skipDoneBloom = !!opts.skipDoneBloom;
@@ -483,6 +524,29 @@
     }
     if (state === "listening" && badge === "thinking") applyState("thinking", text, { route: route });
     else applyState(badge || "ready", text, { route: route });
+  }
+
+  // A lost event (server restart, dropped stream, crashed speech engine) must not leave the pill on
+  // "Listening" or "Thinking" for ever: when nothing happened for a while, ask what is really going on.
+  function checkStuckState() {
+    var limit = state === "executing" || state === "working" ? STUCK_TASK_AFTER_MS
+      : state === "listening" || state === "thinking" || state === "speaking" ? STUCK_AFTER_MS : 0;
+    if (!limit || stuckCheckRunning || Date.now() - lastStateAt < limit) return;
+    var seenAt = lastStateAt;
+    stuckCheckRunning = true;
+    api("/api/pill/state", { method: "GET" }).then(function (info) {
+      if (seenAt !== lastStateAt || !info || info.busy || info.listening || info.speaking) return;
+      if (info.locked) {
+        appLocked = true;
+        applyState("locked", "Locked — say “Hey Vega” to unlock");
+      } else {
+        applyState("ready", READY_TEXT, { skipDoneBloom: true });
+      }
+    }).catch(function () {
+      if (seenAt === lastStateAt) applyState("ready", "Vega isn't answering", { skipDoneBloom: true });
+    }).finally(function () {
+      stuckCheckRunning = false;
+    });
   }
 
   function startPolling() {
@@ -926,6 +990,18 @@
 
   pill.addEventListener("contextmenu", function (event) {
     event.preventDefault();
+    var nativeApi = window.pywebview && window.pywebview.api;
+    if (nativeApi && typeof nativeApi.show_pill_context_menu === "function") {
+      try {
+        Promise.resolve(nativeApi.show_pill_context_menu()).catch(function (err) {
+          console.error("Native pill context menu failed:", err);
+          openContextMenu();
+        });
+        return;
+      } catch (err) {
+        console.error("Native pill context menu failed:", err);
+      }
+    }
     openContextMenu();
   });
 
@@ -1035,4 +1111,5 @@
     if (info && info.last_reply) lastReplyText = String(info.last_reply).trim();
   }).catch(function () {});
   connectEventStream();
+  window.setInterval(checkStuckState, STUCK_CHECK_MS);
 })();

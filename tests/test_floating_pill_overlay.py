@@ -10,6 +10,7 @@ No live GUI window is launched anywhere in this suite:
     pause_for_capture() / resume_after_capture() handoff.
 """
 
+import contextlib
 import ctypes
 import importlib
 import inspect
@@ -26,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(PROJECT_ROOT, "web")
 PILL_HOST = "127.0.0.1:47632"
+CLEAN_STYLE = 0x90000080  # WS_POPUP | WS_VISIBLE as a style, WS_EX_TOOLWINDOW as an extended style
 
 
 def read_web(name):
@@ -115,6 +117,79 @@ class PillAssetContentTests(unittest.TestCase):
                 call_url.startswith("/api/") or call_url in ("api",),
                 f"pill.js fetches a non-/api URL: {call_url}",
             )
+
+    def test_native_pill_startup_and_context_menu_are_ready_before_reveal(self):
+        with open(os.path.join(PROJECT_ROOT, "vega_webview.py"), encoding="utf-8") as f:
+            source = f.read()
+        strip = source.split("def _pill_strip_native_border", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("FormBorderStyle", strip)
+        self.assertIn("native.ControlBox = False", strip)
+        self.assertIn("native.ShowInTaskbar = False", strip)
+        self.assertIn('native.Text = ""', strip)
+
+        show = source.split("def _pill_show_native", 1)[1].split("\ndef ", 1)[0]
+        self.assertLess(show.index("_pill_strip_native_border(native, strict=True)"), show.index("native.Show()"))
+        self.assertLess(show.index("_pill_apply_rounded_region"), show.index("native.Show()"))
+        self.assertLess(show.index("native.Show()"), show.index("native.Opacity = 1.0"))
+        self.assertLess(show.index("native.Opacity = 1.0"), show.index("_pill_strip_win32_frame(native)"))
+        self.assertIn("native.Invalidate(True)", show)
+        self.assertIn("native.Refresh()", show)
+        self.assertIn("_log_pill_reveal(native)", show)
+        self.assertIn('pill_state["web_loaded"].wait(15)', source)
+
+        create = source.split("def create_pill_window", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("js_api=PillApi()", create)
+        self.assertIn("_pill_prepare_hidden_window(window)", create)
+
+        api = source.split("class PillApi:", 1)[1].split("\ndef ", 1)[0]
+        for token in ("ContextMenuStrip", '"Open Vega"', '"Center"', '"Hide"', "menu.Show(point)"):
+            self.assertIn(token, api)
+        for token in ("item.Click += callback", "open_window()", "_pill_center_on_active_screen(window)",
+                      "pill_hide()"):
+            self.assertIn(token, api)
+        self.assertIn("Screen.FromPoint(Cursor.Position).WorkingArea", source)
+
+        js = read_web("pill.js")
+        context_handler = js.split('pill.addEventListener("contextmenu"', 1)[1].split("\n  });", 1)[0]
+        self.assertIn("event.preventDefault()", context_handler)
+        self.assertIn("nativeApi.show_pill_context_menu()", context_handler)
+        self.assertIn("openContextMenu()", context_handler)
+
+    def test_native_border_strip_clears_the_winforms_caption(self):
+        webview = importlib.import_module("vega_webview")
+        class FakeFormBorderStyle:
+            pass
+
+        setattr(FakeFormBorderStyle, "None", 0)
+        forms_mod = mock.MagicMock(FormBorderStyle=FakeFormBorderStyle)
+        win_mod = mock.MagicMock(Forms=forms_mod)
+        sys_mod = mock.MagicMock(Windows=win_mod)
+        native = mock.MagicMock()
+        native.FormBorderStyle = 1
+        native.Handle.ToInt64.return_value = 0x1234
+        user32 = mock.MagicMock()
+        user32.IsWindow.return_value = True
+        dwmapi = mock.MagicMock()
+        drawing_mod = mock.MagicMock(Size=lambda w, h: (w, h))
+
+        with mock.patch.dict(
+            sys.modules,
+            {"System": sys_mod, "System.Windows": win_mod, "System.Windows.Forms": forms_mod,
+             "System.Drawing": drawing_mod},
+        ), \
+             mock.patch.object(webview, "IS_WINDOWS", True), \
+             mock.patch.object(webview, "IS_HEADLESS", False), \
+             mock.patch.dict(os.environ, {"VEGA_CI_MODE": ""}), \
+             mock.patch("ctypes.WinDLL", return_value=dwmapi, create=True):
+            webview._pill_strip_native_border(native, user32=user32)
+
+        self.assertEqual(native.FormBorderStyle, 0)
+        self.assertFalse(native.ControlBox)
+        self.assertFalse(native.MinimizeBox)
+        self.assertFalse(native.MaximizeBox)
+        self.assertEqual(native.MinimumSize, (1, 1))
+        self.assertFalse(native.ShowInTaskbar)
+        self.assertEqual(native.Text, "")
 
     def test_pill_state_machine_covers_all_four_states(self):
         js = read_web("pill.js")
@@ -208,12 +283,16 @@ class PillRouteTests(unittest.TestCase):
         self.webview.pill_state.update({"window": None, "gui_thread": None, "visible": False,
                                         "error": "", "position": None})
         self.webview.pill_state["gui_ready"].clear()
+        self.webview.pill_state["web_loaded"].clear()
+        self.webview.pill_state["context_menu"] = None
 
     def tearDown(self):
         self.webview.S["locked"] = self.was_locked
         self.webview.pill_state.update({"window": None, "gui_thread": None, "visible": False,
                                         "error": "", "position": None})
         self.webview.pill_state["gui_ready"].clear()
+        self.webview.pill_state["web_loaded"].clear()
+        self.webview.pill_state["context_menu"] = None
 
     def test_pill_page_served_with_local_assets(self):
         status, headers, body = self.call("/pill")
@@ -524,6 +603,8 @@ class PillNativeHandleTests(unittest.TestCase):
         user32 = mock.MagicMock()
         user32.IsWindow.return_value = True
         user32.GetDpiForWindow.return_value = 96
+        user32.IsIconic.return_value = False
+        user32.GetWindowLongW.return_value = CLEAN_STYLE
 
         rect_bounds = {"value": (10, 20, 470, 84)}
 
@@ -665,6 +746,150 @@ class PillNativeHandleTests(unittest.TestCase):
         broadcast_fn.assert_called_once_with("pill_focus", {"focus_input": True})
 
 
+class PillMinimizedGhostTests(unittest.TestCase):
+    """The pill must never be left as a captioned, minimized 199x34 tile (the light-blue oval)."""
+
+    HWND = 0x4321
+
+    @classmethod
+    def setUpClass(cls):
+        cls.webview = importlib.import_module("vega_webview")
+
+    def setUp(self):
+        saved = dict(self.webview.pill_state)
+        self.addCleanup(lambda: (self.webview.pill_state.clear(), self.webview.pill_state.update(saved)))
+        self.native = mock.MagicMock(_scale=1.25, WindowState="Normal", Visible=True)
+        self.native.Handle.ToInt64.return_value = self.HWND
+        self.user32 = mock.MagicMock()
+        self.user32.IsWindow.return_value = True
+        self.user32.IsIconic.return_value = False
+        self.user32.GetWindowLongW.return_value = CLEAN_STYLE
+
+    def live(self, **modules):
+        """Run the Windows-only code paths against fakes, with no real window."""
+        dlls = {"user32": self.user32, "gdi32": mock.MagicMock(), "dwmapi": mock.MagicMock()}
+        self.gdi32 = dlls["gdi32"]
+        stack = contextlib.ExitStack()
+        for patch in (
+            mock.patch.dict(sys.modules, modules),
+            mock.patch.object(self.webview, "IS_WINDOWS", True),
+            mock.patch.object(self.webview, "IS_HEADLESS", False),
+            mock.patch.dict(os.environ, {"VEGA_CI_MODE": ""}),
+            mock.patch("ctypes.WinDLL", side_effect=lambda name, **_kw: dlls[name], create=True),
+        ):
+            stack.enter_context(patch)
+        return stack
+
+    def set_rect(self, left, top, width, height):
+        from ctypes import wintypes
+
+        def fake(_handle, pointer):
+            rect = ctypes.cast(pointer, ctypes.POINTER(wintypes.RECT)).contents
+            rect.left, rect.top, rect.right, rect.bottom = left, top, left + width, top + height
+            return 1
+        self.user32.GetWindowRect.side_effect = fake
+
+    def test_win32_strip_clears_caption_and_adds_toolwindow_with_framechanged(self):
+        # a signed 32-bit style, as GetWindowLongW returns it: visible + every frame bit
+        styles = {-16: 0x10CF0000, -20: 0x00040008}
+        self.user32.GetWindowLongW.side_effect = lambda _handle, index: styles[index]
+        self.assertTrue(self.webview._pill_strip_win32_frame(self.native, self.user32))
+
+        written = {call.args[1]: call.args[2] & 0xFFFFFFFF
+                   for call in self.user32.SetWindowLongW.call_args_list}
+        self.assertEqual(written[-16], 0x90000000)  # WS_POPUP | WS_VISIBLE and no frame bits
+        self.assertEqual(written[-20], 0x00000088)  # WS_EX_TOOLWINDOW, no WS_EX_APPWINDOW
+        self.user32.SetWindowPos.assert_called_once()
+        self.assertEqual(self.user32.SetWindowPos.call_args.args[2:], (0, 0, 0, 0, 0x37))
+        self.assertTrue(self.user32.SetWindowPos.call_args.args[-1] & 0x0020)  # SWP_FRAMECHANGED
+
+    def test_win32_strip_leaves_an_already_clean_window_alone(self):
+        self.user32.GetWindowLongW.return_value = ctypes.c_long(CLEAN_STYLE).value  # negative
+        self.assertFalse(self.webview._pill_strip_win32_frame(self.native, self.user32))
+        self.user32.SetWindowLongW.assert_not_called()
+        self.user32.SetWindowPos.assert_not_called()
+
+    def test_region_is_refused_for_minimized_and_collapsed_windows(self):
+        for iconic, state, size in ((True, "Normal", (145, 145)), (False, "Minimized", (145, 145)),
+                                    (False, "Normal", (199, 34)), (False, "Normal", (40, 145))):
+            with self.subTest(iconic=iconic, state=state, size=size), self.live():
+                self.user32.IsIconic.return_value = iconic
+                self.native.WindowState = state
+                self.set_rect(0, 986, *size)
+                self.assertFalse(self.webview._pill_apply_rounded_region(self.native, mode="orb"))
+                self.user32.SetWindowRgn.assert_not_called()
+                self.gdi32.CreateEllipticRgn.assert_not_called()
+
+    def test_restore_uses_shownoactivate_and_rehides_a_hidden_pill(self):
+        for visible, commands in ((True, [4]), (False, [4, 0])):
+            with self.subTest(visible=visible):
+                self.user32.ShowWindow.reset_mock()
+                self.user32.IsIconic.return_value = True
+                self.native.Visible = visible
+                self.assertTrue(self.webview._pill_restore_if_minimized(self.native, self.user32))
+                self.assertEqual([c.args[1] for c in self.user32.ShowWindow.call_args_list], commands)
+
+    def test_minimize_is_undone_with_target_bounds_and_circle(self):
+        area = mock.Mock(Left=0, Top=0, Right=1920, Bottom=1020)
+        forms = mock.MagicMock()
+        forms.Screen.FromPoint.return_value.WorkingArea = area
+        modules = {"System": mock.Mock(Action=lambda callback: callback),
+                   "System.Windows": mock.MagicMock(), "System.Windows.Forms": forms,
+                   "System.Drawing": mock.MagicMock()}
+        self.native.BeginInvoke.side_effect = lambda callback: callback()
+        self.native.Resize = handlers = _FakeEvent()
+        self.webview.pill_state.update({"mode": "orb", "position": (710, 692),
+                                        "clip_hooked_native": None, "restoring": False})
+        self.user32.IsIconic.return_value = True
+        self.user32.ShowWindow.side_effect = lambda *_: setattr(self.user32.IsIconic, "return_value", False)
+
+        def place(_handle, _after, x, y, width, height, _flags):
+            self.set_rect(x, y, width, height)
+            return 1
+        self.user32.SetWindowPos.side_effect = place
+        with self.live(**modules):
+            self.webview._pill_attach_clip_hooks(self.native)
+            handlers.fire()
+
+        self.assertEqual(self.user32.SetWindowPos.call_args.args[2:6], (888, 865, 145, 145))
+        self.assertEqual(self.gdi32.CreateEllipticRgn.call_args.args, (0, 0, 146, 146))
+        self.user32.SetWindowRgn.assert_called_once()
+        self.assertFalse(self.webview.pill_state["restoring"])
+
+    @unittest.skipUnless(sys.platform == "win32", "uses the Win32 window enumeration callback")
+    def test_main_window_search_never_picks_the_pill(self):
+        pill, main = self.HWND, 0x9999
+        self.webview.pill_state["hwnd"] = pill
+        user32 = mock.MagicMock()
+        user32.IsWindowVisible.return_value = True
+        user32.IsIconic.return_value = False
+        user32.GetWindowTextLengthW.return_value = 4
+        user32.EnumWindows.side_effect = lambda each, _: any(not each(hwnd, 0) for hwnd in (pill, main))
+        for action in (self.webview.minimize_main_window, self.webview.bring_window_to_front):
+            with self.subTest(action=action.__name__), \
+                 mock.patch.object(self.webview, "IS_WINDOWS", True), \
+                 mock.patch.object(self.webview, "is_vega_app_window", return_value=True), \
+                 mock.patch("ctypes.windll", mock.Mock(user32=user32), create=True):
+                user32.ShowWindow.reset_mock()
+                self.assertTrue(action())
+                self.assertEqual({call.args[0] for call in user32.ShowWindow.call_args_list}, {main})
+
+
+class _FakeEvent:
+    """A .NET-style event: += adds a handler."""
+
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, handler):
+        self.handlers.append(handler)
+        return self
+
+    def fire(self):
+        for handler in self.handlers:
+            handler()
+
+
 class PillEndpointCIModeTests(PillRouteTests):
     """Show / hide / toggle / state / show_main behave and stay clean in headless CI mode."""
 
@@ -741,6 +966,7 @@ class PillEndpointCIModeTests(PillRouteTests):
         fake_window = mock.MagicMock()
         self.webview.pill_state.update({"window": fake_window, "visible": False, "error": ""})
         self.webview.pill_state["gui_ready"].set()
+        self.webview.pill_state["web_loaded"].set()
         with mock.patch.object(self.webview, "pill_supported", return_value=True), \
              mock.patch.object(self.webview, "IS_WINDOWS", True), \
              mock.patch.object(self.webview, "pill_geometry", return_value=(12, 34, 380, 58)), \
@@ -955,6 +1181,12 @@ class PillMicWiringTests(unittest.TestCase):
 class PillTwoStateOverlayTests(PillRouteTests):
     """Two-state companion orb <-> command bar sizing, anchoring, clipping, API, and assets."""
 
+    def test_native_work_area_geometry_is_dpi_scaled_inside_bounds(self):
+        native = mock.Mock(_scale=1.5)
+        work_area = mock.Mock(Left=150, Top=75, Right=1350, Bottom=975)
+        geometry = self.webview._pill_geometry_in_work_area(native, work_area, "orb")
+        self.assertEqual(geometry, (442, 526, 116, 116))
+
     def test_two_state_dimensions_and_min_size_contract(self):
         self.assertEqual((self.webview.PILL_ORB_W, self.webview.PILL_ORB_H), (116, 116))
         self.assertEqual((self.webview.PILL_BAR_W, self.webview.PILL_BAR_H), (540, 96))
@@ -1039,6 +1271,8 @@ class PillTwoStateOverlayTests(PillRouteTests):
         user32 = mock.MagicMock()
         user32.IsWindow.return_value = True
         user32.GetDpiForWindow.return_value = 96
+        user32.IsIconic.return_value = False
+        user32.GetWindowLongW.return_value = CLEAN_STYLE
 
         def _fake_rect(_handle, rect_ptr):
             rect = ctypes.cast(rect_ptr, ctypes.POINTER(wintypes.RECT)).contents
@@ -1156,6 +1390,8 @@ class PillTwoStateOverlayTests(PillRouteTests):
         user32 = mock.MagicMock()
         user32.IsWindow.return_value = True
         user32.GetDpiForWindow.return_value = 96
+        user32.IsIconic.return_value = False
+        user32.GetWindowLongW.return_value = CLEAN_STYLE
 
         def _fake_rect(_handle, rect_ptr):
             rect = ctypes.cast(rect_ptr, ctypes.POINTER(wintypes.RECT)).contents
@@ -1314,6 +1550,8 @@ class PillTwoStateOverlayTests(PillRouteTests):
         user32 = mock.MagicMock()
         user32.IsWindow.return_value = True
         user32.GetDpiForWindow.return_value = 96
+        user32.IsIconic.return_value = False
+        user32.GetWindowLongW.return_value = CLEAN_STYLE
 
         def _fake_rect(_handle, rect_ptr):
             rect = ctypes.cast(rect_ptr, ctypes.POINTER(wintypes.RECT)).contents
@@ -1383,6 +1621,8 @@ class PillTwoStateOverlayTests(PillRouteTests):
             user32 = mock.MagicMock()
             user32.IsWindow.return_value = True
             user32.GetDpiForWindow.return_value = 96
+            user32.IsIconic.return_value = False
+            user32.GetWindowLongW.return_value = CLEAN_STYLE
 
             def _fake_rect(_handle, rect_ptr):
                 rect = ctypes.cast(rect_ptr, ctypes.POINTER(wintypes.RECT)).contents
@@ -1482,8 +1722,8 @@ class PillTwoStateOverlayTests(PillRouteTests):
         self.assertIn('<polyline points="15 3 21 3 21 9"></polyline>', expand_block)
         self.assertIn('<line x1="10" y1="14" x2="21" y2="3"></line>', expand_block)
 
-        self.assertIn('/pill.css?v=2026-12-21-v29', html)
-        self.assertIn('/pill.js?v=2026-12-21-v29', html)
+        self.assertIn('/pill.css?v=2026-12-22-v30', html)
+        self.assertIn('/pill.js?v=2026-12-22-v31', html)
         css = read_web("pill.css")
         self.assertIn('.pill[data-mode="bar"].is-closing .pill-center', css)
         self.assertNotIn('.pill[data-mode="bar"].is-opening::before', css)

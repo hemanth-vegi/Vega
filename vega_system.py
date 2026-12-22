@@ -677,8 +677,9 @@ def _is_vega_context(context):
     return vega_context._is_vega_window(context)
 
 
-def list_open_windows(limit=30):
-    """Visible, titled, non-shell app windows - Vega's own pill / app window never appear."""
+def list_open_windows(limit=30, unique=True):
+    """Visible, titled, non-shell app windows - Vega's own pill / app window never appear.
+    unique=False keeps windows that share one title (two "New Tab" windows, two folders...)."""
     if not IS_WINDOWS:
         return []
     import vega_context
@@ -691,7 +692,7 @@ def list_open_windows(limit=30):
         context = vega_context._window_details(user32, hwnd)
         if not context or not vega_context._usable_external_window(context):
             return True
-        key = (context["process_name"].lower(), context["title"].lower())
+        key = (context["process_name"].lower(), context["title"].lower()) if unique else hwnd
         if key in seen:
             return True
         seen.add(key)
@@ -752,6 +753,10 @@ def find_window(query, windows=None):
                 return item
     q_compact = q.replace(" ", "")
     q_short = q[7:].strip() if q.startswith("google ") else ""
+    whole_word = re.compile(r"(?<![a-z0-9])" + re.escape(q) + r"(?![a-z0-9])")
+    for item in windows:  # "meet" is Google Meet before it is "Meeting notes"
+        if whole_word.search(item["title"].lower()):
+            return item
     for item in windows:
         title_low = item["title"].lower()
         if q in title_low:
@@ -788,11 +793,7 @@ def focus_window(hwnd):
             return _receipt(False, "I won't move Vega's own window.")
         user32.ShowWindow(handle, _SW_RESTORE if user32.IsIconic(handle) else _SW_SHOW)
         user32.BringWindowToTop(handle)
-        ok = bool(user32.SetForegroundWindow(handle))
-        if not ok:
-            ok = _foreground_with_attached_input(user32, handle)
-        time.sleep(0.12)
-        confirmed = int(user32.GetForegroundWindow() or 0) == int(hwnd)
+        confirmed = _confirm_foreground(user32, handle, hwnd)
         reassert_pill_topmost()
         if confirmed:
             return _receipt(True, "ok", hwnd=int(hwnd), verified=True)
@@ -800,6 +801,31 @@ def focus_window(hwnd):
                                "the switch (it can block focus changes).", hwnd=int(hwnd), verified=False)
     except (OSError, ctypes.ArgumentError) as exc:
         return _receipt(False, f"I couldn't switch windows: {exc}")
+
+
+def _confirm_foreground(user32, handle, hwnd):
+    """Ask for the foreground in up to three ways and believe only what Windows reports back.
+    SetForegroundWindow can return success while Windows only flashes the taskbar button."""
+
+    def in_front():
+        for _ in range(4):
+            if int(user32.GetForegroundWindow() or 0) == int(hwnd):
+                return True
+            time.sleep(0.04)
+        return False
+
+    def alt_tap():  # the app that got the last key press may set the foreground window
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x12, 0, 2, 0)
+        return user32.SetForegroundWindow(handle)
+
+    for attempt in (lambda: user32.SetForegroundWindow(handle),
+                    lambda: _foreground_with_attached_input(user32, handle),
+                    alt_tap):
+        attempt()
+        if in_front():
+            return True
+    return False
 
 
 def _foreground_with_attached_input(user32, handle):
@@ -835,7 +861,7 @@ def minimize_all_windows():
     if not IS_WINDOWS:
         return _receipt(False, "Window control only works on Windows.")
     import vega_context
-    windows = list_open_windows()
+    windows = list_open_windows(limit=500, unique=False)
     if not windows:
         return _receipt(False, "I don't see any open app windows besides Vega.", count=0, verified=False)
     try:
@@ -1172,7 +1198,7 @@ def parse_file_command(text):
     if match:
         return ("folder_named", match.group(1).strip())
     match = _FILE_OPEN.match(t)
-    if match:
+    if match and not re.fullmatch(r"(?:windows\s+)?explorer", match.group(1).strip()):  # "file explorer" is an app
         return ("open_file", match.group(1).strip())
     match = _FILE_TENGLISH.match(t)
     if match:
@@ -1462,6 +1488,8 @@ class SystemControlMixin:
             if target == "__it__":
                 recent = self._recent_window_target()
                 receipt = arrange_window(action, query=recent) if recent else arrange_window(action)
+                if recent and receipt.get("found") is False:
+                    self._last_window_target = None  # that window is gone: the next "it" means the active one
                 if not receipt["ok"] and receipt.get("found") is False and not recent:
                     verb = {"minimize": "minimize", "maximize": "maximize", "restore": "restore"}.get(action, action)
                     msg = f"Which window should I {verb}?"

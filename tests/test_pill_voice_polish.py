@@ -376,8 +376,8 @@ class PillStatesAndQuickControlsTests(unittest.TestCase):
         css = read_web("pill.css")
         js = read_web("pill.js")
 
-        self.assertIn('/pill.css?v=2026-12-21-v29', html)
-        self.assertIn('/pill.js?v=2026-12-21-v29', html)
+        self.assertIn('/pill.css?v=2026-12-22-v30', html)
+        self.assertIn('/pill.js?v=2026-12-22-v31', html)
         for dom_id in ("pill-status-chip", "pill-quick-controls", "pill-copy-btn",
                        "pill-stop-btn", "pill-retry-cloud-btn", "pill-copy-status"):
             self.assertIn(f'id="{dom_id}"', html, f"missing #{dom_id}")

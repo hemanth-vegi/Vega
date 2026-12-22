@@ -3,6 +3,8 @@ Developer Hardware, VRAM, and Model Telemetry for Vega 2.0.
 Polls CPU, RAM, Battery, NVIDIA GPU/VRAM, and Ollama status via a 1500ms non-blocking background loop.
 """
 
+import copy
+import logging
 import os
 import time
 import json
@@ -40,6 +42,19 @@ _CACHED_VITALS: Dict[str, Any] = {
 _IS_GENERATING = False
 _LAST_TOK_SPEED = 0.0
 _TELEMETRY_THREAD_STARTED = False
+_START_LOCK = threading.Lock()
+_NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # no console flash every 1.5 s under pythonw
+_LAST_PROBLEM: Dict[str, str] = {}
+_log = logging.getLogger("vega")  # the app's debug_vega.log
+
+
+def _log_problem(where: str, exc: Exception):
+    """Log a problem once per place until it changes: this code runs every 1.5 seconds."""
+    detail = f"{type(exc).__name__}: {exc}"
+    if _LAST_PROBLEM.get(where) != detail:
+        _LAST_PROBLEM[where] = detail
+        _log.warning("telemetry %s: %s", where, detail)
+
 
 
 def get_free_vram_gb() -> float:
@@ -54,21 +69,24 @@ def get_free_vram_gb() -> float:
         info = pynvml.nvmlDeviceGetMemoryInfo(handle)
         pynvml.nvmlShutdown()
         return round(float(info.free) / (1024.0 ** 3), 2)
-    except Exception:
-        pass
+    except ImportError:
+        pass  # optional package: nvidia-smi below gives the same number
+    except Exception as exc:
+        _log_problem("pynvml", exc)
 
     try:
         res = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
-            timeout=1.5
+            timeout=1.5,
+            creationflags=_NO_WINDOW,
         )
         if res.returncode == 0 and res.stdout.strip():
             free_mb = float(res.stdout.strip().split("\n")[0].strip())
             return round(free_mb / 1024.0, 2)
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_problem("free VRAM", exc)
 
     with _CACHE_LOCK:
         gpu = _CACHED_VITALS.get("gpu", {})
@@ -151,8 +169,8 @@ def _poll_hardware_and_model():
                 "percent": round(batt.percent),
                 "power_plugged": batt.power_plugged
             }
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_problem("battery", exc)
 
     # 3. NVIDIA GPU/VRAM
     gpu_info = None
@@ -161,10 +179,12 @@ def _poll_hardware_and_model():
             ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
-            timeout=1.0
+            timeout=1.0,
+            creationflags=_NO_WINDOW,
         )
         if res.returncode == 0 and res.stdout.strip():
-            parts = [p.strip() for p in res.stdout.strip().split(",")]
+            first_gpu = res.stdout.strip().splitlines()[0]  # one line per GPU
+            parts = [p.strip() for p in first_gpu.split(",")]
             if len(parts) >= 3:
                 gpu_info = {
                     "utilization_percent": int(parts[0]),
@@ -172,8 +192,8 @@ def _poll_hardware_and_model():
                     "vram_total_mb": int(parts[2]),
                     "vram_free_mb": max(0, int(parts[2]) - int(parts[1]))
                 }
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_problem("nvidia-smi", exc)
 
     # Fallback GPU if nvidia-smi failed or unavailable
     if gpu_info is None:
@@ -254,21 +274,23 @@ def _telemetry_background_worker():
     while True:
         try:
             _poll_hardware_and_model()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_problem("poll", exc)
         time.sleep(1.5)
 
 
 def start_telemetry_loop():
     """Start the telemetry background loop thread if not already active."""
     global _TELEMETRY_THREAD_STARTED
-    if not _TELEMETRY_THREAD_STARTED:
+    with _START_LOCK:
+        if _TELEMETRY_THREAD_STARTED:
+            return
         _TELEMETRY_THREAD_STARTED = True
         # Do initial synchronous fast poll so cache is immediately warm
         try:
             _poll_hardware_and_model()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_problem("first poll", exc)
         t = threading.Thread(target=_telemetry_background_worker, daemon=True, name="VegaTelemetryWorker")
         t.start()
 
@@ -281,12 +303,6 @@ if os.environ.get("VEGA_CI_MODE") != "1":
 def get_hardware_vitals() -> Dict[str, Any]:
     """Returns cached real-time telemetry instantly without blocking caller."""
     with _CACHE_LOCK:
-        import copy
-        if not _CACHED_VITALS:
-            try:
-                _poll_hardware_and_model()
-            except Exception:
-                pass
         return copy.deepcopy(_CACHED_VITALS)
 
 

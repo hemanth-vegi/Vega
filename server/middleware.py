@@ -102,8 +102,9 @@ _MIDDLEWARE_APPLIED = False
 def apply_security_middleware(app):
     """Applies host/origin checks, CSRF token enforcement, and JSON error handlers."""
     global _MIDDLEWARE_APPLIED
-    if _MIDDLEWARE_APPLIED:
+    if getattr(app, "_vega_security_middleware_applied", False):
         return
+    setattr(app, "_vega_security_middleware_applied", True)
     _MIDDLEWARE_APPLIED = True
 
     # 1. Guaranteed JSON error responses for any /api/ endpoint

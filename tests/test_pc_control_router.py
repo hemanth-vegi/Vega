@@ -46,10 +46,14 @@ class TestPCActionRouter(unittest.TestCase):
         self.assertTrue(is_system_command("gemini minimize chey"))
         self.assertTrue(is_system_command("minimize all"))
         self.assertTrue(is_system_command("You to minimize it"))
+        self.assertTrue(is_system_command("start chrome"))
+        self.assertTrue(is_system_command("open gmail"))
         # Non-system chat questions
         self.assertFalse(is_system_command("what is kubernetes"))
         self.assertFalse(is_system_command("explain docker networking"))
         self.assertFalse(is_system_command("minimize latency in docker"))
+        self.assertFalse(is_system_command("start writing mail"))
+        self.assertFalse(is_system_command("start a draft in email in the web you are in"))
 
     def test_volume_phrases_route_deterministically_without_llm(self):
         phrases = ("keep the volume to 70", "put volume at 70%", "set volume to 70",

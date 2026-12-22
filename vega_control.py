@@ -978,14 +978,130 @@ def launch_url_in_browser(url: str, exe_path: str) -> bool:
         return False
 
 
+_START_TARGET_ALIASES = {
+    "brave", "chrome", "edge", "firefox", "opera", "notepad", "vs code", "vscode",
+    "code", "visual studio code", "virtualbox", "calculator", "calc", "paint",
+    "terminal", "windows terminal", "powershell", "cmd", "command prompt",
+    "task manager", "taskmgr", "explorer", "file explorer", "files", "whatsapp",
+    "settings", "spotify", "camera", "gmail", "youtube", "chatgpt", "codex",
+    "gemini", "claude",
+}
+# Verbs that also begin ordinary sentences ("run me through ...", "close the deal with ...").
+_TARGET_VERB = re.compile(r"^(open|launch|run|start|close|quit|exit|kill)\s+(.+)$")
+_PROSE_LEAD = {
+    "me", "us", "up", "over", "again", "fresh", "from", "to", "with", "by", "through", "about", "into",
+    "of", "on", "for", "out", "off", "as", "against", "after", "before", "two",
+}
+_PROSE_NOUN = (
+    r"discussion|conversation|debate|dialogue|draft|e?mail|letter|essay|story|poem|blog|business|start ?up|"
+    r"company|career|job|habit|routine|project|plan|bank account|marathon|race|deal|gap|time|strategy|"
+    r"numbers|risk|meeting|relationship|campaign|experiment|thread"
+)
+_PROSE_HEAD = re.compile(r"^(?:(?:an?|the|my|our|this|new|quick|short|small)\s+)*(?:" + _PROSE_NOUN + r")\b")
+_PROSE_TARGET = re.compile(r"\b(?:about|through|how|why|because|explained|versus|vs\.?)\b")
+# "sleep is important ...", "sound waves are ...", "text formatting in ...": a noun, not an order.
+# "play", "text" and "message" take free words (song titles, message texts), so their rules are narrow.
+_PROSE_SENTENCE = re.compile(
+    r"^(?:"
+    r"(?:sleep|sound|volume|brightness|restart|lock|resume)\s+(?:\w+\s+)?(?:is|are|was|were|means?)\b"
+    r"|(?:sleep|sound)\s+(?:waves?|schedules?|hygiene)\b"
+    r"|(?:restart|lock|resume|pause|stop)\s+(?:in\s+)?(?:my\s+)?(?:\w+\s+)?(?:career|life|study|studies|habits?|routine)\b"
+    r"|stop\s+(?:worrying|thinking|procrastinating|overthinking|wasting|being|doing|comparing)\b"
+    r"|play\s+an?\s+(?:\w+\s+)?role\s+in\b"
+    r"|text\s+formatting\b|message\s+(?:queues?|brokers?)\b|call\s+(?:stacks?|by\s+(?:value|reference))\b"
+    r"|move\s+from\s|(?:make|create)\s+a\s+folder\s+structure\b"
+    r")"
+)
+_REAL_OBJECT = re.compile(
+    r"^(?:(?:an?|the|my|our|this|that|new|all|current|other)\s+)*(?:browser|tabs?|windows?|apps?|applications?|"
+    r"files?|folders?|terminal|notepad|document|chat|incognito|private)\b"
+)
+
+
+def _resolves_to_target(target: str) -> bool:
+    """True when the words after the verb are the name of a known app, window or site."""
+    return vega_system.is_known_window_target(target) or _is_known_start_target(target)
+
+
+def _plain_request(t: str) -> str:
+    text = re.sub(r"\s+", " ", str(t or "").strip().lower()).rstrip("?!.,")
+    return re.sub(r"^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+vega\s+|vega\s+)+", "", text)
+
+
+def is_prose_sentence(t: str) -> bool:
+    """True when the whole wording is a statement or topic, whatever app names it contains."""
+    return bool(_PROSE_SENTENCE.match(_plain_request(t)))
+
+
+def is_prose_request(t: str) -> bool:
+    """True for sentences that only start like a command: "start writing a mail", "run me through DNS".
+
+    Short unknown names ("open foobar") stay commands, so Vega can still say she couldn't find them.
+    """
+    text = _plain_request(t)
+    if _PROSE_SENTENCE.match(text):
+        return True
+    match = _TARGET_VERB.match(text)
+    if not match:
+        return False
+    verb, target = match.group(1), match.group(2).strip()
+    words = target.split()
+    if _REAL_OBJECT.match(target) or re.search(r"\s(?:app|window|tab|folder|file|website|site)$", target):
+        return False
+    bare = [word for word in words if word not in ("the", "my", "our", "this", "new")]
+    if len(bare) == 1 and bare[0] not in _PROSE_LEAD and (
+            verb in ("open", "launch") or bare[0] in ("email", "mail", "calendar")):
+        return False  # "open email", "open drawing": one name is something to look up
+    prose = (
+        (words[0] in _PROSE_LEAD and not (words[0] == "up" and len(words) <= 3))
+        or (len(words[0]) > 4 and words[0].endswith("ing") and not words[0].endswith("thing"))
+        or bool(_PROSE_HEAD.match(target))
+        or (len(words) >= 3 and bool(_PROSE_TARGET.search(target)))
+        or (words[0] in ("a", "an") and len(words) >= 4)
+    )
+    return prose and not _resolves_to_target(target)
+
+
+def _is_known_start_target(target: str) -> bool:
+    """Only treat 'start <target>' as a local command when it resolves to an app or site."""
+    target = target.strip().lower()
+    if target in _START_TARGET_ALIASES:
+        return True
+    try:
+        return bool(resolve_app_executable(target))
+    except (OSError, ValueError):
+        return False
+
+
+def _is_start_app_command(text: str) -> bool:
+    match = re.match(r"^start\s+(.+)$", text)
+    if not match:
+        return False
+    target = match.group(1).strip()
+    words = target.split()
+    if not words:
+        return False
+    if words[0].lower() in {"a", "an", "the", "my"}:
+        target = " ".join(words[1:])
+        words = target.split()
+    if not words:
+        return False
+    # Long prose should not reach the application resolver's fuzzy app-index lookup.
+    if len(words) > 4:
+        return target.lower() in _START_TARGET_ALIASES
+    return _is_known_start_target(target)
+
+
 def is_system_command(t: str) -> bool:
     """Detects if input is a PC control or app launch command."""
     if not t:
         return False
     t_clean = normalize_volume_command(t)
     t_clean = re.sub(r"^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+vega\s+|vega\s+)+", "", t_clean).strip()
+    if is_prose_request(t_clean):
+        return False
     patterns = [
-        r"^(?:open|launch|start|run|close|quit|exit|kill)\s+.+",
+        r"^(?:open|launch|run|close|quit|exit|kill)\s+.+",
         r"^(?:set|put|make|turn|switch)?\s*(?:the\s+)?(?:volume|sound|brightness|wifi|bluetooth|radios?).*",
         r"^(?:mute|unmute|louder|quieter|max volume|full volume|min volume).*",
         r"^(?:volume|sound)\s+(?:penchu|tagginchu|thagginchu|down|up)\b.*",
@@ -1017,7 +1133,11 @@ def is_system_command(t: str) -> bool:
         r"^(?:ask|tell)\s+(?:antigravity|vs\s*code|vscode|vega[-\s]?ide)\s+to\s+.+",
         r"^send\s+(?:this\s+)?prompt\s+to\s+(?:antigravity|vs\s*code|vscode|vega[-\s]?ide)\b.*",
     ]
-    return any(re.match(p, t_clean) for p in patterns) or vega_system.is_system_phrase(t_clean)
+    return (
+        any(re.match(p, t_clean) for p in patterns)
+        or _is_start_app_command(t_clean)
+        or vega_system.is_system_phrase(t_clean)
+    )
 
 
 class ControlMixin:

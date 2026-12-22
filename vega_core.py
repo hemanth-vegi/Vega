@@ -284,8 +284,15 @@ def _read_config_for_update():
     """Read settings without treating a damaged or inaccessible file as empty."""
     path = here("config.json")
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        for attempt in range(6):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                break
+            except PermissionError:  # Windows, for an instant, while another process replaces the file
+                if attempt == 5:
+                    raise
+                time.sleep(0.05)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
@@ -414,12 +421,28 @@ EXTRA_ENV_KEYS = {p["env"] for p in EXTRA_PROVIDERS.values()} | {
 
 def log_debug_brain(text):
     """One line in debug_vega.log about the online brains (never the key)."""
+    path = here("debug_vega.log")
+    if os.environ.get("VEGA_CI_MODE") == "1":  # test runs must not write into the live log
+        import tempfile
+        path = os.path.join(tempfile.gettempdir(), "debug_vega.log")
     try:
-        with open(here("debug_vega.log"), "a", encoding="utf-8") as f:
+        with open(path, "a", encoding="utf-8") as f:
             clean = re.sub(r"key=[^&\s]+", "key=***", str(text))[:300]
             f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " [BRAIN] " + clean + "\n")
     except Exception:
         pass
+
+
+def ollama_call(name, timeout, *args, **kwargs):
+    """ollama.<name>(...) with a time limit: the module-level functions wait for ever on a stuck Ollama."""
+    import ollama
+    fn = getattr(ollama, name, None)
+    client_cls = getattr(ollama, "Client", None)
+    # Direct mocks of ollama.chat / ollama.list in unit tests keep working.
+    is_mocked = any(hasattr(fn, attr) for attr in ("assert_called", "call_count", "return_value", "side_effect"))
+    if fn is not None and not is_mocked and callable(client_cls):
+        return getattr(client_cls(timeout=timeout), name)(*args, **kwargs)
+    return fn(*args, **kwargs)
 
 
 def load_env():
@@ -523,6 +546,7 @@ def _load_config_unlocked():
     """Read config.json, filling in anything missing from the defaults and loading keys from .env."""
     load_env()
     user = _read_config_for_update()
+    stored = json.loads(json.dumps(user))
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     env_save_failed = False
     if isinstance(user, dict):
@@ -612,7 +636,7 @@ def _load_config_unlocked():
     save_cfg.pop("gemini_api_key", None)
     for _name in EXTRA_PROVIDERS:
         save_cfg.pop(_name + "_api_key", None)
-    if not env_save_failed:
+    if not env_save_failed and save_cfg != stored:  # nothing new: leave the file alone
         write_json("config.json", save_cfg)
     return cfg
 
@@ -1155,7 +1179,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                 if res and res[0]:
                     text = strip_thinking(_coerce_text(res[0]))
             if not text:
-                r = ollama.chat(model=self.smart_model(), keep_alive="2m", options={"temperature": 0.2},
+                r = ollama_call("chat", self.ollama_timeout(whole_reply=True), model=self.smart_model(), keep_alive="2m",
+                                options={"temperature": 0.2},
                                 messages=[{"role": "user", "content": prompt}])
                 text = strip_thinking((r["message"]["content"] if isinstance(r, dict) else r.message.content) or "")
         except Exception as e:
@@ -1944,7 +1969,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                     content = ""
             if not re.search(r'"command"', content or ""):
                 router = self.smart_model() if self.cfg.get("one_brain", True) else self.cfg["model"]
-                r = ollama.chat(model=router, format="json", keep_alive="2m", options={"temperature": 0},
+                r = ollama_call("chat", self.ollama_timeout(), model=router, format="json", keep_alive="2m",
+                                options={"temperature": 0},
                                 messages=[{"role": "system", "content": prompt}, {"role": "user", "content": raw}])
                 content = r["message"]["content"] if isinstance(r, dict) else r.message.content
             clean_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", (content or "").strip(), flags=re.I).strip()
@@ -2062,6 +2088,12 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         talking = self._talking_not_command(t)
         if talking:
             skill_names = [name for name in skill_names if name not in self.ACTION_SKILL_NAMES]
+        else:
+            from vega_control import is_prose_request, is_prose_sentence
+            if is_prose_request(t):  # "start writing a mail" is for the AI, not an app or file name
+                planner = set() if is_prose_sentence(t) else {"pc_agent_skill"}  # it has its own strict gate
+                skill_names = [name for name in skill_names
+                               if name in planner or name not in self.ACTION_SKILL_NAMES]
         # A long normal sentence ("I wanted to go out but the weather ruined my plan and I missed my study task")
         # is talking, not a request: don't answer just one word of it (weather / task / file / battery...).
         request = re.match(r"^(?:please\s+|hey\s+|ok\s+|okay\s+|can you\s+|could you\s+)?(?:what|what'?s|whats|when|where|which|how|is|are|will|"
@@ -2266,8 +2298,9 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         if cache and not fresh and now - cache[0] < 60:
             return cache[1]
         try:
-            names = [m.model for m in ollama.list().models]
-        except Exception:
+            names = [m.model for m in ollama_call("list", 5.0).models]
+        except Exception as e:
+            log_debug_brain(f"ollama model list: {type(e).__name__}")
             names = cache[1] if cache else []
         self._models_cache = (now, names)
         return names
@@ -2917,32 +2950,30 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                     break
         try:
             import ollama
-            r = ollama.chat(model=model or self.smart_model(), keep_alive="2m",
+            r = ollama_call("chat", self.ollama_timeout(whole_reply=True), model=model or self.smart_model(), keep_alive="2m",
                             options={"temperature": temperature, "num_ctx": 4096}, messages=messages)
             val = (r["message"]["content"] if isinstance(r, dict) else getattr(r, "message", {}).get("content", "")) or ""
             return _coerce_text(val)
-        except Exception:
+        except Exception as e:
+            log_debug_brain(f"local chat: {type(e).__name__}: {e}")
             return ""
+
+    def ollama_timeout(self, whole_reply=False):
+        """Seconds to wait for the next piece of an answer, or for a complete one (not streamed: up to 2 min)."""
+        seconds = float(self.cfg.get("ollama_timeout", 30.0) or 30.0)
+        return max(seconds, 120.0) if whole_reply else seconds
 
     def ollama_chat(self, text, history, on_token=None, system_instruction=None, model=None, images=None):
         """Call local Ollama model (Qwen 3B / Coder 3B). Streams and returns (answer, model_name)."""
         import ollama
         target_model = model or self.pick_model(text)
         opts = {"num_ctx": int(self.cfg.get("chat_context", 4096) or 4096)}
-        timeout = float(self.cfg.get("ollama_timeout", 30.0) or 30.0)
+        timeout = self.ollama_timeout()
         self.__dict__["_last_ollama_error"] = ""
 
         def _invoke_ollama_stream(model_name):
-            # Preserve direct ollama.chat mocks in unit tests while enforcing a timeout on real calls.
-            chat_fn = getattr(ollama, "chat", None)
-            client_cls = getattr(ollama, "Client", None)
-            is_mocked = chat_fn is not None and any(
-                hasattr(chat_fn, attr) for attr in ("assert_called", "call_count", "return_value", "side_effect")
-            )
-            if not is_mocked and callable(client_cls):
-                client = client_cls(timeout=timeout)
-                return client.chat(model=model_name, messages=msgs, stream=True, keep_alive="2m", options=opts)
-            return ollama.chat(model=model_name, messages=msgs, stream=True, keep_alive="2m", options=opts)
+            return ollama_call("chat", timeout, model=model_name, messages=msgs, stream=True,
+                               keep_alive="2m", options=opts)
 
         def _format_ollama_error(exc, model_name):
             exc_name = type(exc).__name__.lower()
@@ -4995,7 +5026,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             out = self.open_with_browser(raw_name)
             if out:
                 return out
-        if re.search(r"\b(diary|journal|document|doc|file|pdf|to-?do|todo|reminders?)\b", clean_name):
+        if clean_name != "file explorer" and re.search(
+                r"\b(diary|journal|document|doc|file|pdf|to-?do|todo|reminders?)\b", clean_name):
             return None
         if re.search(r"\b(lab ?log|lablog|black lock|applock|lag log|lap log|lab lock)\b", clean_name):
             # Always open the local Lab Log window (not the external website)
