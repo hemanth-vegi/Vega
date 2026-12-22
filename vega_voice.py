@@ -106,6 +106,35 @@ def clean_for_speech(text):
 sanitize_for_speech = clean_for_speech
 
 
+def format_for_speech(text, max_sentences=2, max_chars=240, full_speech=False):
+    """Format a reply strictly for spoken TTS output without altering UI/text replies."""
+    try:
+        from voice.friend_voice import format_for_speech as _format_for_speech
+        return _format_for_speech(
+            text, max_sentences=max_sentences, max_chars=max_chars, full_speech=full_speech
+        )
+    except Exception:
+        t = re.sub(r"```[\s\S]*?```", " ", str(text or ""))
+        t = re.sub(r"```[\s\S]*$", " ", t)
+        t = re.sub(r"!\[([^\]]*)\]\([^)\s]+\)", r"\1", t)
+        t = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", t)
+        t = re.sub(r"<https?://[^>]+>", " ", t)
+        t = re.sub(r"https?://\S+", " ", t)
+        t = re.sub(r"\bwww\.\S+", " ", t, flags=re.I)
+        t = re.sub(r"<[^>]+>", " ", t)
+        t = re.sub(r"`([^`]*)`", r"\1", t)
+        t = re.sub(r"^\s*(?:#{1,6}|[-*+•]|\d+[.)])\s+", "", t, flags=re.M)
+        t = re.sub(r"[*_`~#>|•]", " ", t)
+        t = re.sub(r"\s+", " ", t).strip()
+        if not t or full_speech:
+            return re.sub(r"\s*(?:the )?rest is on (?:the )?screen\.?", "", t, flags=re.I).strip()
+        parts = re.split(r"(?<=[.!?])\s+", t)
+        out = " ".join(parts[:max(1, int(max_sentences))]).strip()
+        if max_chars and len(out) > max_chars:
+            out = out[:max_chars].rsplit(" ", 1)[0].rstrip(",;:- ") + "."
+        return out
+
+
 def shorten_for_speech(text, max_sentences=4, max_chars=450, full_speech=False):
     """If full_speech is True, speaks the entire explanation without truncating or saying 'The rest is on screen'."""
     cleaned = clean_for_speech(text)
@@ -492,13 +521,17 @@ class Mouth:
 
     def busy(self):
         """True while speaking, and for a moment after (so the mic doesn't hear Vega)."""
-        return self.speaking.is_set() or (time.time() - self.last_spoke) < SPEECH_ECHO_COOLDOWN_SECONDS
+        return (self.speaking.is_set() or not self.q.empty()
+                or (time.time() - self.last_spoke) < SPEECH_ECHO_COOLDOWN_SECONDS)
 
     def _run(self):
         while True:
             item = self.q.get()
             text, lang = item if isinstance(item, tuple) else (item, None)
-            self.speak_item(text, lang)
+            try:
+                self.speak_item(text, lang)
+            except Exception as e:  # one bad utterance must not end the voice (and leave "speaking" on)
+                log_problem(f"speech worker: {type(e).__name__}: {e}")
 
     def speak_item(self, text, lang=None):
         """Speak one queued utterance (the mouth thread's whole work for that item)."""
@@ -1271,6 +1304,7 @@ class WakeListener(threading.Thread):
         self.on_near_miss = None    # called with what was heard when it *almost* heard "Hey Vega"
         self.on_status = None       # shows "Understanding…" while working on a command
         self.voice_score = None     # voice_score(audio) -> (score, strong, low) or None (set by the app)
+        self.capture_muted = lambda: False  # True while Vega's own voice is playing (set by the app)
         self.direct = lambda: False  # True while Vega's window is open in front: just talk, no "Hey Vega" needed
         self.last_wake = ("", 0.0)  # what woke her last, and when (for "That wasn't for you")
         self.prev_wake = ("", 0.0)
@@ -1587,7 +1621,9 @@ class WakeListener(threading.Thread):
             blocks = queue.Queue()
 
             def cb(indata, frames, t, status):
-                blocks.put(mono_from_input(indata))
+                # Decided while recording: checked later, a slow transcription would let her hear
+                # her own answer. None tells the loop to forget the sentence it was collecting.
+                blocks.put(None if self.capture_muted() else mono_from_input(indata))
 
             with self._stream_lock:
                 if not self.enabled.is_set() or self.paused.is_set():
@@ -1632,7 +1668,7 @@ class WakeListener(threading.Thread):
                 b = blocks.get(timeout=0.5)
             except queue.Empty:
                 continue
-            if self.is_busy():
+            if b is None or self.is_busy():
                 seg, quiet, pre = [], 0.0, []
                 continue
             rms = float(np.sqrt(np.mean(b ** 2)))

@@ -104,6 +104,21 @@ def _is_vega_window(context):
     )
 
 
+def _is_file_explorer_window(hwnd):
+    """True for a folder window (CabinetWClass), False for the taskbar, desktop and other shell parts."""
+    if not hwnd or not IS_WINDOWS:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        user32.GetClassNameW.restype = ctypes.c_int
+        name = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(wintypes.HWND(int(hwnd)), name, 64)
+        return name.value in ("CabinetWClass", "ExploreWClass")
+    except (OSError, TypeError, ValueError, ctypes.ArgumentError):
+        return False
+
+
 def _usable_external_window(context):
     if not context or not context.get("title") or _is_vega_window(context):
         return False
@@ -114,6 +129,8 @@ def _usable_external_window(context):
     }:
         return False
     process_name = ntpath.basename(context.get("process_name", "")).lower()
+    if process_name == "explorer.exe" and _is_file_explorer_window(context.get("hwnd")):
+        return True  # a real folder window; the taskbar and desktop belong to explorer.exe too
     return process_name not in {
         "explorer.exe", "searchhost.exe", "searchapp.exe",
         "startmenuexperiencehost.exe", "shellexperiencehost.exe",

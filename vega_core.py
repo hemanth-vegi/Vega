@@ -284,8 +284,15 @@ def _read_config_for_update():
     """Read settings without treating a damaged or inaccessible file as empty."""
     path = here("config.json")
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        for attempt in range(6):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                break
+            except PermissionError:  # Windows, for an instant, while another process replaces the file
+                if attempt == 5:
+                    raise
+                time.sleep(0.05)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
@@ -414,12 +421,28 @@ EXTRA_ENV_KEYS = {p["env"] for p in EXTRA_PROVIDERS.values()} | {
 
 def log_debug_brain(text):
     """One line in debug_vega.log about the online brains (never the key)."""
+    path = here("debug_vega.log")
+    if os.environ.get("VEGA_CI_MODE") == "1":  # test runs must not write into the live log
+        import tempfile
+        path = os.path.join(tempfile.gettempdir(), "debug_vega.log")
     try:
-        with open(here("debug_vega.log"), "a", encoding="utf-8") as f:
+        with open(path, "a", encoding="utf-8") as f:
             clean = re.sub(r"key=[^&\s]+", "key=***", str(text))[:300]
             f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " [BRAIN] " + clean + "\n")
     except Exception:
         pass
+
+
+def ollama_call(name, timeout, *args, **kwargs):
+    """ollama.<name>(...) with a time limit: the module-level functions wait for ever on a stuck Ollama."""
+    import ollama
+    fn = getattr(ollama, name, None)
+    client_cls = getattr(ollama, "Client", None)
+    # Direct mocks of ollama.chat / ollama.list in unit tests keep working.
+    is_mocked = any(hasattr(fn, attr) for attr in ("assert_called", "call_count", "return_value", "side_effect"))
+    if fn is not None and not is_mocked and callable(client_cls):
+        return getattr(client_cls(timeout=timeout), name)(*args, **kwargs)
+    return fn(*args, **kwargs)
 
 
 def load_env():
@@ -523,6 +546,7 @@ def _load_config_unlocked():
     """Read config.json, filling in anything missing from the defaults and loading keys from .env."""
     load_env()
     user = _read_config_for_update()
+    stored = json.loads(json.dumps(user))
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     env_save_failed = False
     if isinstance(user, dict):
@@ -612,7 +636,7 @@ def _load_config_unlocked():
     save_cfg.pop("gemini_api_key", None)
     for _name in EXTRA_PROVIDERS:
         save_cfg.pop(_name + "_api_key", None)
-    if not env_save_failed:
+    if not env_save_failed and save_cfg != stored:  # nothing new: leave the file alone
         write_json("config.json", save_cfg)
     return cfg
 
@@ -1155,7 +1179,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                 if res and res[0]:
                     text = strip_thinking(_coerce_text(res[0]))
             if not text:
-                r = ollama.chat(model=self.smart_model(), keep_alive="2m", options={"temperature": 0.2},
+                r = ollama_call("chat", self.ollama_timeout(whole_reply=True), model=self.smart_model(), keep_alive="2m",
+                                options={"temperature": 0.2},
                                 messages=[{"role": "user", "content": prompt}])
                 text = strip_thinking((r["message"]["content"] if isinstance(r, dict) else r.message.content) or "")
         except Exception as e:
@@ -1615,6 +1640,14 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         raw = _coerce_text(text).strip()
         if not raw and not images:
             return reply("I didn't catch that.")
+        if spoken and raw:
+            try:
+                from voice.stt_normalizer import normalize_stt_text
+                normalized_raw = normalize_stt_text(raw)
+                if normalized_raw:
+                    raw = normalized_raw
+            except Exception:
+                pass
         awareness = self._awareness_command(raw, source)
         if awareness is not None:
             return awareness
@@ -1936,7 +1969,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                     content = ""
             if not re.search(r'"command"', content or ""):
                 router = self.smart_model() if self.cfg.get("one_brain", True) else self.cfg["model"]
-                r = ollama.chat(model=router, format="json", keep_alive="2m", options={"temperature": 0},
+                r = ollama_call("chat", self.ollama_timeout(), model=router, format="json", keep_alive="2m",
+                                options={"temperature": 0},
                                 messages=[{"role": "system", "content": prompt}, {"role": "user", "content": raw}])
                 content = r["message"]["content"] if isinstance(r, dict) else r.message.content
             clean_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", (content or "").strip(), flags=re.I).strip()
@@ -2054,6 +2088,12 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         talking = self._talking_not_command(t)
         if talking:
             skill_names = [name for name in skill_names if name not in self.ACTION_SKILL_NAMES]
+        else:
+            from vega_control import is_prose_request, is_prose_sentence
+            if is_prose_request(t):  # "start writing a mail" is for the AI, not an app or file name
+                planner = set() if is_prose_sentence(t) else {"pc_agent_skill"}  # it has its own strict gate
+                skill_names = [name for name in skill_names
+                               if name in planner or name not in self.ACTION_SKILL_NAMES]
         # A long normal sentence ("I wanted to go out but the weather ruined my plan and I missed my study task")
         # is talking, not a request: don't answer just one word of it (weather / task / file / battery...).
         request = re.match(r"^(?:please\s+|hey\s+|ok\s+|okay\s+|can you\s+|could you\s+)?(?:what|what'?s|whats|when|where|which|how|is|are|will|"
@@ -2258,8 +2298,9 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         if cache and not fresh and now - cache[0] < 60:
             return cache[1]
         try:
-            names = [m.model for m in ollama.list().models]
-        except Exception:
+            names = [m.model for m in ollama_call("list", 5.0).models]
+        except Exception as e:
+            log_debug_brain(f"ollama model list: {type(e).__name__}")
             names = cache[1] if cache else []
         self._models_cache = (now, names)
         return names
@@ -2909,18 +2950,39 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                     break
         try:
             import ollama
-            r = ollama.chat(model=model or self.smart_model(), keep_alive="2m",
+            r = ollama_call("chat", self.ollama_timeout(whole_reply=True), model=model or self.smart_model(), keep_alive="2m",
                             options={"temperature": temperature, "num_ctx": 4096}, messages=messages)
             val = (r["message"]["content"] if isinstance(r, dict) else getattr(r, "message", {}).get("content", "")) or ""
             return _coerce_text(val)
-        except Exception:
+        except Exception as e:
+            log_debug_brain(f"local chat: {type(e).__name__}: {e}")
             return ""
+
+    def ollama_timeout(self, whole_reply=False):
+        """Seconds to wait for the next piece of an answer, or for a complete one (not streamed: up to 2 min)."""
+        seconds = float(self.cfg.get("ollama_timeout", 30.0) or 30.0)
+        return max(seconds, 120.0) if whole_reply else seconds
 
     def ollama_chat(self, text, history, on_token=None, system_instruction=None, model=None, images=None):
         """Call local Ollama model (Qwen 3B / Coder 3B). Streams and returns (answer, model_name)."""
         import ollama
         target_model = model or self.pick_model(text)
         opts = {"num_ctx": int(self.cfg.get("chat_context", 4096) or 4096)}
+        timeout = self.ollama_timeout()
+        self.__dict__["_last_ollama_error"] = ""
+
+        def _invoke_ollama_stream(model_name):
+            return ollama_call("chat", timeout, model=model_name, messages=msgs, stream=True,
+                               keep_alive="2m", options=opts)
+
+        def _format_ollama_error(exc, model_name):
+            exc_name = type(exc).__name__.lower()
+            raw_msg = " ".join(str(exc or "").splitlines()).strip()
+            low_msg = raw_msg.lower()
+            if isinstance(exc, TimeoutError) or "timeout" in exc_name or "timed out" in low_msg:
+                return f"Ollama timed out after {int(timeout)}s on {model_name}. Check Ollama or click Retry Cloud."
+            detail = (raw_msg or type(exc).__name__)[:140]
+            return f"Ollama error on {model_name}: {detail}"
 
         msgs = [{"role": "system", "content": system_instruction or self.personality()}]
         for m in history:
@@ -2951,7 +3013,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         main_model = self.cfg.get("model") or "qwen2.5:3b"
         active_model = target_model
         try:
-            for part in ollama.chat(model=active_model, messages=msgs, stream=True, keep_alive="2m", options=opts):
+            for part in _invoke_ollama_stream(active_model):
                 piece = part["message"]["content"] if isinstance(part, dict) else part.message.content
                 answer += piece or ""
                 if on_token:
@@ -2963,7 +3025,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             if active_model != main_model:
                 try:
                     active_model = main_model
-                    for part in ollama.chat(model=active_model, messages=msgs, stream=True, keep_alive="2m", options=opts):
+                    for part in _invoke_ollama_stream(active_model):
                         piece = part["message"]["content"] if isinstance(part, dict) else part.message.content
                         answer += piece or ""
                         if on_token:
@@ -2971,9 +3033,13 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                         if self.stop_flag.is_set():
                             break
                 except Exception as e2:
-                    return f"I couldn\'t reach Ollama ({e2}). Is the Ollama app running?", active_model
+                    err_msg = _format_ollama_error(e2, active_model)
+                    self.__dict__["_last_ollama_error"] = err_msg
+                    return err_msg, active_model
             else:
-                return f"I couldn\'t reach Ollama ({e}). Is the Ollama app running?", active_model
+                err_msg = _format_ollama_error(e, active_model)
+                self.__dict__["_last_ollama_error"] = err_msg
+                return err_msg, active_model
 
         return answer, active_model
 
@@ -3023,6 +3089,17 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             answer = ""
             model_used = ""
             source_label = "Online"
+            failed = False
+
+            def _notify_route(route_name):
+                cb = getattr(self, "on_route", None)
+                if callable(cb):
+                    try:
+                        cb(route_name)
+                    except Exception:
+                        pass
+
+            self.__dict__["_last_ollama_error"] = ""
 
             # Direct preferred provider routing if requested by user
             pref_p = preferred_provider or getattr(self, "_preferred_provider", None)
@@ -3032,11 +3109,37 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             if pref_m == "auto":
                 pref_m = None
 
-            if pref_p == "groq" and bool(images):
+            if pref_p == "cloud_failover":
+                _notify_route("cloud")
+                cloud_res = self.cloud_chat(
+                    text, self.history[-keep:], on_token=on_token,
+                    system_instruction=sys_prompt, is_hard_or_code=is_hard_or_code,
+                    images=images,
+                )
+                if cloud_res is not None:
+                    answer, model_used = cloud_res
+                    source_label = "Online"
+                else:
+                    reasons = []
+                    gem_err = " ".join(str(self.__dict__.get("_last_gemini_error") or "").splitlines()).strip()
+                    if gem_err:
+                        reasons.append(gem_err)
+                    for p_name, p_err in (self.__dict__.get("_why") or {}).items():
+                        clean_err = " ".join(str(p_err or "").splitlines()).strip()
+                        if clean_err:
+                            reasons.append(f"{p_name}: {clean_err}")
+                    reason_text = reasons[0] if reasons else "no configured cloud provider responded"
+                    answer = f"Cloud retry failed: {reason_text.rstrip('.')}."
+                    model_used = "Cloud · unavailable"
+                    source_label = "Cloud Error"
+                    failed = True
+            elif pref_p == "groq" and bool(images):
                 answer = "The selected Groq route cannot process image attachments in Vega's current chat path. Select Gemini, NVIDIA, Auto, or Local Ollama for this image."
                 model_used = "Groq · image input unsupported"
                 source_label = "Provider Error"
+                failed = True
             elif pref_p == "groq":
+                _notify_route("cloud")
                 groq_res = self.extra_chat(text, self.history[-keep:], on_token=on_token,
                                            system_instruction=sys_prompt, is_hard_or_code=is_hard_or_code,
                                            only="groq", model=pref_m)
@@ -3044,6 +3147,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                     answer, model_used = groq_res
                     source_label = "Online"
             elif pref_p == "gemini":
+                _notify_route("cloud")
                 gem_res = self.gemini_chat(text, self.history[-keep:], on_token=on_token,
                                           system_instruction=sys_prompt, is_hard_or_code=is_hard_or_code,
                                           images=images, model=pref_m, allow_private=True)
@@ -3054,15 +3158,22 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                     answer = self.__dict__.get("_last_gemini_error") or "Gemini Cloud did not return a response."
                     model_used = pref_m or "gemini"
                     source_label = "Cloud Error"
+                    failed = True
             elif pref_p in ("ollama", "local"):
+                _notify_route("local")
                 local_m = pref_m if pref_m else self.pick_model(text)
                 ol_res = self.ollama_chat(text, self.history[-keep:], on_token=on_token,
                                           system_instruction=sys_prompt, model=local_m,
                                           images=images)
                 if ol_res is not None:
                     answer, model_used = ol_res
-                    source_label = "Offline"
+                    if self.__dict__.get("_last_ollama_error"):
+                        source_label = "Local Error"
+                        failed = True
+                    else:
+                        source_label = "Offline"
             elif pref_p and pref_p in EXTRA_PROVIDERS:
+                _notify_route("cloud")
                 ex_res = self.extra_chat(text, self.history[-keep:], on_token=on_token,
                                          system_instruction=sys_prompt, is_hard_or_code=is_hard_or_code,
                                          only=pref_p, model=pref_m)
@@ -3083,9 +3194,11 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                 answer = f"{label} did not return a response. {why or 'Check that provider’s key and try again.'}"
                 model_used = f"{label} · unavailable"
                 source_label = "Provider Error"
+                failed = True
 
             # Auto tries healthy cloud providers in order, then falls back to local Ollama.
             if not answer and not pref_p and not self.cfg.get("private_mode", False):
+                _notify_route("cloud")
                 gemini_res = self.cloud_chat(text, self.history[-keep:], on_token=on_token,
                                              system_instruction=sys_prompt, is_hard_or_code=is_hard_or_code,
                                              images=images)
@@ -3095,11 +3208,19 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
 
             # 2. Automatic Fallback to Local Ollama model if every online brain failed, offline, or private mode
             if not answer and not pref_p:
-                source_label = "Offline"
+                _notify_route("local")
                 local_model = self.pick_model(text)
                 answer, model_used = self.ollama_chat(text, self.history[-keep:], on_token=on_token,
                                                       system_instruction=sys_prompt, model=local_model,
                                                       images=images)
+                if self.__dict__.get("_last_ollama_error"):
+                    source_label = "Local Error"
+                    failed = True
+                else:
+                    source_label = "Offline"
+
+            if source_label in ("Cloud Error", "Provider Error", "Local Error"):
+                failed = True
 
             answer = strip_thinking(_coerce_text(answer)).strip() or "(no answer)"
             if bool(images) and "can't do that yet" in answer.lower():
@@ -3116,7 +3237,7 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                 answer = f"I\'m right here and listening{user_suffix}! What can I help you with?"
 
             self.last_model = model_used
-            if save:
+            if save and not failed:
                 self.history.append({"role": "user", "content": f"[{stamp}] {shown or text}"})
                 self.history.append({"role": "assistant", "content": answer})
                 self._save_history()
@@ -3124,6 +3245,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             out = reply(answer, answer, kind="chat")
             out["model"] = model_used
             out["source_label"] = source_label
+            out["failed"] = failed
+            out["executed"] = not failed
             if is_explain_req:
                 out["full_speech"] = True
             self._maybe_capture_pending_learn_offer(shown or text, out, source)
@@ -3135,6 +3258,12 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
         r"\bi(?:'m| am| will|'ll|'ve| have)\s+(?:now\s+)?(?:shut(?:ting)? down|shut|restart(?:ing|ed)?|turn(?:ing|ed)? off)\s+"
         r"(?:your|the)\s+(?:laptop|computer|pc|system)\b|"
         r"^(?:shut down|restart|reboot) your (?:laptop|computer|pc|system)\?", re.I)
+
+    FAKE_WINDOW_ACTION = re.compile(
+        r"\b(?:i(?:'ve| have| just)?|done[,!]?\s*(?:i(?:'ve| have| just)?)?)\s+"
+        r"(?:minimized|maximized|restored|closed|snapped)\s+(?:the|that|this|your)\s+(?:window|app|tab)\b",
+        re.I,
+    )
 
     def no_fake_actions(self, answer):
         """The chat brain can't touch the laptop. If it pretends it shut it down (or asks 'are you sure?' itself),
@@ -3148,6 +3277,9 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
                      answer, re.I):
             return ("I didn't change the system volume because only a verified Vega system command can do that. "
                     "Say: set volume to 70.")
+        if self.FAKE_WINDOW_ACTION.search(answer):
+            return ("I didn't perform that window action. Use a direct command like "
+                    "minimize this, close this, or maximize brave.")
         return answer
 
     def stop(self):
@@ -4894,7 +5026,8 @@ class Vega(SystemControlMixin, ControlMixin, LabLogMixin, TracksMixin, SummaryMi
             out = self.open_with_browser(raw_name)
             if out:
                 return out
-        if re.search(r"\b(diary|journal|document|doc|file|pdf|to-?do|todo|reminders?)\b", clean_name):
+        if clean_name != "file explorer" and re.search(
+                r"\b(diary|journal|document|doc|file|pdf|to-?do|todo|reminders?)\b", clean_name):
             return None
         if re.search(r"\b(lab ?log|lablog|black lock|applock|lag log|lap log|lab lock)\b", clean_name):
             # Always open the local Lab Log window (not the external website)
